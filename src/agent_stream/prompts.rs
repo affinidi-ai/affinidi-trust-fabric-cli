@@ -2,8 +2,11 @@
 //!
 //! A template keeps its numbered versions inside one document, and Agent
 //! Stream has no route for a single version and no version check, so every
-//! change reads the template, changes it on this machine, reads it again to
-//! stop if it was saved meanwhile, and sends the whole template back.
+//! change reads the template, changes it on this machine, and saves it
+//! through [`records`], as `members` and `teams` do: read again to stop if it
+//! was saved meanwhile, then send the whole template back. What is particular
+//! to templates stays here: their checks, their versions, and change lists
+//! that name a version by its number and never print its messages.
 
 use std::{
     collections::BTreeSet,
@@ -11,22 +14,31 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgGroup, Args, Subcommand, ValueEnum};
-use reqwest::{Method, StatusCode};
+use clap::{ArgGroup, Args, Subcommand};
+use reqwest::Method;
 use serde_json::{Map, Value, json};
 
+use super::records::{self, Kind, Retry, Status, check_fields, known_names, listed, text_field};
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_multiline},
-    commands::{Output, confirmation_line, entity_path, print_list, print_outcome, read_json},
+    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_multiline},
+    commands::{Output, confirmation_line, print_list, print_outcome, read_json},
     surface_validate,
     tables::{self, Scope},
 };
 
-/// Where Agent Stream serves its prompt templates.
-const PROMPTS_PATH: &str = "/v1/prompts";
-
-/// Longest template id Agent Stream accepts.
-const MAX_ID_LEN: usize = 128;
+/// Where Agent Stream serves its prompt templates, and how messages name
+/// them. A template's id is chosen by its author, within Agent Stream's rule
+/// of 1 to 128 letters, digits, `-` and `_`, which [`records::check_id`]
+/// applies.
+const PROMPTS: Kind = Kind {
+    path: "/v1/prompts",
+    noun: "prompt template",
+    short: "template",
+    group: "prompts",
+    kept: &[],
+    limits: &[],
+    set_by_agent_stream: &["created_at", "updated_at", "tenant_id"],
+};
 
 /// The top-level fields of an Agent Stream prompt template, as Agent Stream
 /// stores and returns it.
@@ -48,13 +60,6 @@ const VERSION_FIELDS: [&str; 4] = ["version", "messages", "label", "created_at"]
 
 /// The fields of one message of a version.
 const MESSAGE_FIELDS: [&str; 2] = ["role", "content"];
-
-/// The fields of an `update --file` document that are replaced with the
-/// stored ones, because Agent Stream keeps its own.
-const KEPT_FROM_STORED: [&str; 3] = ["created_at", "updated_at", "tenant_id"];
-
-/// The end of a dry run in table output.
-const DRY_RUN_NOTE: &str = "\nDry run: nothing was saved.";
 
 #[derive(Debug, Subcommand)]
 pub enum PromptCommand {
@@ -110,8 +115,10 @@ pub enum PromptCommand {
     /// left out of it is removed. A file with no versions is refused by the
     /// CLI, since Agent Stream would save it but could not render it. It must
     /// hold the `updated_at` the template has now, so start it from `prompts
-    /// get`; a copy read before another save is refused. Its `created_at`, `updated_at`, and `tenant_id` are
-    /// replaced with the stored ones.
+    /// get`; a copy read before another save is refused. The fields Agent
+    /// Stream sets, `created_at`, `updated_at`, and `tenant_id`, are replaced
+    /// with the stored ones, with a note for each that differed. When someone else saved the template meanwhile, run a
+    /// flag change again; for --file, start again from a fresh `prompts get`.
     ///
     /// Table output lists each changed field; --output json prints the
     /// template Agent Stream answered the save with. --dry-run shows the
@@ -378,22 +385,6 @@ pub struct RenderArgs {
     vars_file: Option<PathBuf>,
 }
 
-/// The statuses `prompts update --status` can set.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum Status {
-    Enabled,
-    Disabled,
-}
-
-impl Status {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Enabled => "enabled",
-            Self::Disabled => "disabled",
-        }
-    }
-}
-
 /// Runs one `prompts` command. `connect` gives the client of the Agent Stream
 /// to talk to, and is only called for a command that sends something, so
 /// `create --dry-run` needs no saved login.
@@ -417,7 +408,7 @@ pub async fn run(
     match command {
         PromptCommand::List => {
             let templates = client
-                .request(Method::GET, PROMPTS_PATH, None)
+                .request(Method::GET, PROMPTS.path, None)
                 .await?;
             let shown = match output {
                 Output::Table => list_rows(&templates)?,
@@ -426,7 +417,9 @@ pub async fn run(
             print_list(&shown, output, &tables::AGENT_STREAM_PROMPTS, Scope::All)
         }
         PromptCommand::Get { id } => {
-            let template = read_template(&client, &id).await?;
+            let template = PROMPTS
+                .read(&client, &id)
+                .await?;
             println!("{}", pretty_json_for_terminal(&template)?);
             Ok(())
         }
@@ -434,75 +427,49 @@ pub async fn run(
             let template = create_body(args)?;
             let id = text_field(&template, "id").to_owned();
             let answer = client
-                .request(Method::POST, PROMPTS_PATH, Some(template))
+                .request(Method::POST, PROMPTS.path, Some(template))
                 .await
-                .map_err(|error| unanswered_save(error, &id))?;
+                .map_err(|error| records::unanswered_write(error, || records::lost_save_advice(PROMPTS, &id)))?;
             print_outcome(&answer, output, &confirmation_line("Created", "prompt template", &id))
         }
         PromptCommand::Update(args) => {
-            let before = read_template(&client, &args.id).await?;
+            let before = PROMPTS
+                .read(&client, &args.id)
+                .await?;
             let after = updated(&before, &args)?;
-            let retry = if args.file.is_some() {
-                Retry::FreshFile
-            } else {
-                Retry::RunAgain
-            };
+            let retry = Retry::for_file(args.file.is_some());
             save(&client, &args.id, &before, after, args.dry_run, retry, output).await
         }
         PromptCommand::Delete { id } => {
             let answer = client
-                .request(Method::DELETE, &template_path(&id)?, None)
+                .request(Method::DELETE, &PROMPTS.record_path(&id)?, None)
                 .await?;
             print_outcome(&answer, output, &confirmation_line("Deleted", "prompt template", &id))
         }
         PromptCommand::AddVersion(args) => {
             let version = new_version(&args)?;
-            let before = read_template(&client, &args.id).await?;
+            let before = PROMPTS
+                .read(&client, &args.id)
+                .await?;
             let after = with_version(&before, version, args.make_default)?;
             save(&client, &args.id, &before, after, args.dry_run, Retry::RunAgain, output).await
         }
         PromptCommand::SetDefault(args) => {
-            let before = read_template(&client, &args.id).await?;
+            let before = PROMPTS
+                .read(&client, &args.id)
+                .await?;
             let after = with_default(&before, args.version)?;
             save(&client, &args.id, &before, after, args.dry_run, Retry::RunAgain, output).await
         }
         PromptCommand::RemoveVersion(args) => {
-            let before = read_template(&client, &args.id).await?;
+            let before = PROMPTS
+                .read(&client, &args.id)
+                .await?;
             let after = without_version(&before, args.version)?;
             save(&client, &args.id, &before, after, args.dry_run, Retry::RunAgain, output).await
         }
         PromptCommand::Render(args) => render(&client, args, output).await,
     }
-}
-
-/// The API path of the template `id`, once `id` follows Agent Stream's rules.
-fn template_path(id: &str) -> Result<String> {
-    check_id(id)?;
-    Ok(entity_path(PROMPTS_PATH, id))
-}
-
-/// Refuses an id Agent Stream would refuse: empty, longer than
-/// [`MAX_ID_LEN`], or holding anything but ASCII letters, digits, `-` and `_`.
-fn check_id(id: &str) -> Result<()> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if id.is_empty() || id.len() > MAX_ID_LEN || !id.chars().all(allowed) {
-        bail!("template id '{}' must be 1 to {MAX_ID_LEN} letters, digits, '-', or '_'", sanitize_for_terminal(id));
-    }
-    Ok(())
-}
-
-/// Reads the template `id` as Agent Stream has it now.
-async fn read_template(
-    client: &GatewayClient,
-    id: &str,
-) -> Result<Value> {
-    let template = client
-        .request(Method::GET, &template_path(id)?, None)
-        .await?;
-    if !template.is_object() {
-        bail!("Agent Stream did not answer with a prompt template for '{id}'");
-    }
-    Ok(template)
 }
 
 /// The template `prompts create` sends: the --file document, or one built
@@ -536,10 +503,7 @@ fn preview_create(
 ) -> Result<String> {
     match output {
         Output::Table => pretty_json_for_terminal(template),
-        Output::Json => {
-            let changes = template_changes(&json!({}), template);
-            pretty_json_for_terminal(&preview_document(&changes, template))
-        }
+        Output::Json => records::preview(&listed_changes(&template_changes(&json!({}), template)), template, output),
     }
 }
 
@@ -579,7 +543,7 @@ fn updated(
     args: &UpdateArgs,
 ) -> Result<Value> {
     if let Some(file) = &args.file {
-        return replacement(read_json(file)?, before, &args.id);
+        return records::replacement(PROMPTS, read_json(file)?, before, &args.id);
     }
     let mut after = before.clone();
     if let Some(name) = &args.name {
@@ -592,44 +556,6 @@ fn updated(
         after["status"] = Value::String(status.as_str().to_owned());
     }
     Ok(after)
-}
-
-/// The --file document of `update`, refused when it names another template
-/// or was read before the stored template was last saved, with the fields
-/// Agent Stream keeps set back to the stored ones.
-fn replacement(
-    mut document: Value,
-    before: &Value,
-    id: &str,
-) -> Result<Value> {
-    let Some(fields) = document.as_object_mut() else {
-        bail!("the --file document must be a JSON object");
-    };
-    match fields
-        .get("id")
-        .filter(|value| !value.is_null())
-    {
-        None => {
-            fields.insert("id".to_owned(), Value::String(id.to_owned()));
-        }
-        Some(Value::String(given)) if given == id => {}
-        Some(other) => {
-            bail!("the --file document is for template {}, not '{id}'", sanitize_for_terminal(&other.to_string()))
-        }
-    }
-    if present(fields.get("updated_at")) != present(before.get("updated_at")) {
-        bail!(
-            "the --file document's updated_at does not match template '{id}' as stored, so it was read before \
-             another save or is not from `prompts get`; start again from `fabric agent-stream prompts get {id}`"
-        );
-    }
-    for field in KEPT_FROM_STORED {
-        match before.get(field) {
-            Some(value) => fields.insert(field.to_owned(), value.clone()),
-            None => fields.remove(field),
-        };
-    }
-    Ok(document)
 }
 
 /// The version `add-version` adds, from --message flags or --file, with
@@ -787,11 +713,6 @@ fn effective_default(template: &Value) -> Result<Option<u32>> {
     }
 }
 
-/// A field's value, with `null` counted as absent.
-fn present(value: Option<&Value>) -> Option<&Value> {
-    value.filter(|value| !value.is_null())
-}
-
 fn versions_of(template: &Value) -> &[Value] {
     template
         .get("versions")
@@ -803,16 +724,6 @@ fn as_version_number(value: &Value) -> Option<u32> {
     value
         .as_u64()
         .and_then(|number| u32::try_from(number).ok())
-}
-
-fn text_field<'a>(
-    value: &'a Value,
-    field: &str,
-) -> &'a str {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
 }
 
 /// Refuses a template Agent Stream would refuse, would save without a field
@@ -844,7 +755,7 @@ fn check_template(
     let message_known = known_names(&MESSAGE_FIELDS, stored_messages.into_iter());
     check_fields(fields, &template_known, "the template")?;
     match fields.get("id") {
-        Some(Value::String(id)) => check_id(id)?,
+        Some(Value::String(id)) => records::check_id(PROMPTS, id)?,
         _ => bail!("the template needs an `id`"),
     }
     if text_field(template, "name")
@@ -941,65 +852,9 @@ fn check_template(
     Ok(())
 }
 
-/// The field names known at one level: `fields`, and every name the stored
-/// `objects` at that level have.
-fn known_names<'a>(
-    fields: &[&str],
-    objects: impl Iterator<Item = &'a Value>,
-) -> BTreeSet<String> {
-    let mut known: BTreeSet<String> = fields
-        .iter()
-        .map(|field| (*field).to_owned())
-        .collect();
-    for object in objects {
-        if let Some(object) = object.as_object() {
-            known.extend(object.keys().cloned());
-        }
-    }
-    known
-}
-
-/// Refuses a field name outside `known`, naming where it was found.
-fn check_fields(
-    fields: &Map<String, Value>,
-    known: &BTreeSet<String>,
-    place: &str,
-) -> Result<()> {
-    if let Some(unknown) = fields
-        .keys()
-        .find(|name| !known.contains(name.as_str()))
-    {
-        // Known names include ones the stored template has, which come from
-        // Agent Stream, so each is made safe for the terminal.
-        let names: Vec<String> = known
-            .iter()
-            .map(|name| sanitize_for_terminal(name))
-            .collect();
-        bail!(
-            "{place} has a field Agent Stream does not know, '{}', which it would drop without an error; known \
-             fields are {}",
-            sanitize_for_terminal(unknown),
-            names.join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// How to try a change again after someone else saved the template first.
-#[derive(Clone, Copy)]
-enum Retry {
-    /// The change came from flags, so running the command again applies it
-    /// to the template as it is now.
-    RunAgain,
-    /// The change is a whole --file document, which would undo the other
-    /// save, so it has to be made again on a fresh copy.
-    FreshFile,
-}
-
-/// Saves `after` in place of the template `before`, read as `id`: checks it,
-/// shows the changes, and stops with nothing sent on a dry run, on no change,
-/// or when the template was saved by someone else since `before` was read;
-/// `retry` says what to do then.
+/// Saves `after` in place of the template `before`, read as `id`: checks it
+/// as Agent Stream would, then saves it through [`records::save_listed`] with
+/// its changes listed by [`listed_changes`].
 async fn save(
     client: &GatewayClient,
     id: &str,
@@ -1010,62 +865,13 @@ async fn save(
     output: Output,
 ) -> Result<()> {
     check_template(&after, Some(before))?;
-    let changes = template_changes(before, &after);
-    if dry_run {
-        let printed = match output {
-            Output::Json => pretty_json_for_terminal(&preview_document(&changes, &after))?,
-            Output::Table => changes_table(&changes, DRY_RUN_NOTE),
-        };
-        println!("{printed}");
-        return Ok(());
-    }
-    if changes.is_empty() {
-        eprintln!("Prompt template '{id}' already matches, so nothing was sent.");
-        if let Output::Json = output {
-            println!("{}", pretty_json_for_terminal(before)?);
-        }
-        return Ok(());
-    }
-    let current = read_template(client, id).await?;
-    if present(current.get("updated_at")) != present(before.get("updated_at")) {
-        let next = match retry {
-            Retry::RunAgain => "run the command again to apply the change to the template as it is now".to_owned(),
-            Retry::FreshFile => format!(
-                "get a fresh copy with `fabric agent-stream prompts get {id}`, apply the change to it, and update \
-                 again"
-            ),
-        };
-        bail!("prompt template '{id}' was saved by someone else after it was read, so nothing was saved; {next}");
-    }
-    // Agent Stream answers a save with the template as it stored it,
-    // `updated_at` included, so the answer can go straight back to --file.
-    let path = template_path(id)?;
-    let saved = client
-        .request(Method::PUT, &path, Some(after))
-        .await
-        .map_err(|error| unanswered_save(error, id))?;
-    match output {
-        Output::Table => println!("{}", changes_table(&changes, &confirmation_line("Updated", "prompt template", id))),
-        Output::Json => println!("{}", pretty_json_for_terminal(&saved)?),
+    let changes = listed_changes(&template_changes(before, &after));
+    if let Some(text) =
+        records::save_listed(client, PROMPTS, id, before, after, &changes, dry_run, retry, output).await?
+    {
+        println!("{text}");
     }
     Ok(())
-}
-
-/// `error` from a save request, with a warning added when Agent Stream's
-/// answer was lost: no HTTP answer came back, or a proxy in front of Agent
-/// Stream answered 502 or 504. Either can come after Agent Stream saved the
-/// change. A refusal from Agent Stream is left as it is.
-fn unanswered_save(
-    error: anyhow::Error,
-    id: &str,
-) -> anyhow::Error {
-    if !matches!(response_status(&error), None | Some(StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT)) {
-        return error;
-    }
-    error.context(format!(
-        "no answer came back from Agent Stream, so prompt template '{id}' may have been saved; check with `fabric \
-         agent-stream prompts get {id}` before running the command again"
-    ))
 }
 
 /// One change to a template: a field outside `versions`, or one version
@@ -1123,78 +929,41 @@ fn template_changes(
     changes
 }
 
-/// `Changes:`, one line per change, and `last`, as table output prints them on
-/// a dry run and after a save.
-fn changes_table(
-    changes: &[TemplateChange],
-    last: &str,
-) -> String {
-    let mut lines = vec!["Changes:".to_owned()];
-    lines.extend(change_lines(changes));
-    lines.push(last.to_owned());
-    lines.join("\n")
-}
-
-/// One line per change, or `  none`.
-fn change_lines(changes: &[TemplateChange]) -> Vec<String> {
-    if changes.is_empty() {
-        return vec!["  none".to_owned()];
-    }
-    changes
-        .iter()
-        .map(|change| match change {
-            TemplateChange::Field(change) => format!(
-                "  {}: {} -> {}",
-                tables::flatten_capped(&change.path),
-                describe(change.before.as_ref()),
-                describe(change.after.as_ref())
-            ),
-            TemplateChange::VersionAdded(number) => format!("  versions: added version {number}"),
-            TemplateChange::VersionRemoved(number) => format!("  versions: removed version {number}"),
-            TemplateChange::VersionChanged(number) => format!("  versions: changed version {number}"),
-        })
-        .collect()
-}
-
-/// A field's value on one line, safe for the terminal, or `(absent)`.
-fn describe(value: Option<&Value>) -> String {
-    value.map_or_else(|| "(absent)".to_owned(), |value| tables::flatten_capped(&value.to_string()))
-}
-
-/// The --output json of a dry run: `dry_run`, each change, and the whole
-/// template that would be sent.
-fn preview_document(
-    changes: &[TemplateChange],
-    after: &Value,
-) -> Value {
-    let changes: Vec<Value> = changes
-        .iter()
-        .map(|change| match change {
+/// The changes of a template as [`records`] lists them: a field outside
+/// `versions` as `records` lists any field, and a version by its number, as
+/// `  versions: added version 2` and `{"version": 2, "change": "added"}`, so
+/// neither a table nor --output json ever prints a version's messages.
+fn listed_changes(changes: &[TemplateChange]) -> records::Changes {
+    let mut listed = records::Changes::default();
+    for change in changes {
+        let (number, what) = match change {
             TemplateChange::Field(field) => {
-                json!({ "path": field.path, "before": field.before, "after": field.after })
+                let one = records::Changes::of_fields(std::slice::from_ref(field));
+                listed.extend(one);
+                continue;
             }
-            TemplateChange::VersionAdded(number) => json!({ "version": number, "change": "added" }),
-            TemplateChange::VersionRemoved(number) => json!({ "version": number, "change": "removed" }),
-            TemplateChange::VersionChanged(number) => json!({ "version": number, "change": "changed" }),
-        })
-        .collect();
-    json!({ "dry_run": true, "changes": changes, "after": after })
+            TemplateChange::VersionAdded(number) => (number, "added"),
+            TemplateChange::VersionRemoved(number) => (number, "removed"),
+            TemplateChange::VersionChanged(number) => (number, "changed"),
+        };
+        listed.push(format!("  versions: {what} version {number}"), json!({ "version": number, "change": what }));
+    }
+    listed
 }
 
-/// The templates of `prompts list`, refused when Agent Stream did not answer
-/// with a list.
-fn listed(templates: &Value) -> Result<&[Value]> {
-    templates
-        .as_array()
-        .map(Vec::as_slice)
-        .context("Agent Stream did not answer with a list of prompt templates")
+/// One line per change, as table output lists them.
+#[cfg(test)]
+fn change_lines(changes: &[TemplateChange]) -> Vec<String> {
+    listed_changes(changes)
+        .lines()
+        .to_vec()
 }
 
 /// The rows of `prompts list` in table output: each template's own fields
 /// with `version_numbers`, such as `1, 2`, in place of its versions, so never
 /// its messages.
 fn list_rows(templates: &Value) -> Result<Value> {
-    let rows = listed(templates)?
+    let rows = listed(PROMPTS, templates)?
         .iter()
         .map(|template| {
             let numbers: Vec<String> = versions_of(template)
@@ -1218,7 +987,7 @@ fn list_rows(templates: &Value) -> Result<Value> {
 /// The --output json of `prompts list`: each template as Agent Stream sent
 /// it, with the `messages` of every version left out.
 fn without_messages(templates: &Value) -> Result<Value> {
-    let templates = listed(templates)?
+    let templates = listed(PROMPTS, templates)?
         .iter()
         .map(|template| {
             let mut template = template.clone();
@@ -1263,7 +1032,7 @@ async fn render(
     if let Some(version) = args.version {
         body["version"] = json!(version);
     }
-    let path = format!("{}/render", template_path(&args.id)?);
+    let path = format!("{}/render", PROMPTS.record_path(&args.id)?);
     let answer = client
         .request(Method::POST, &path, Some(body))
         .await?;
@@ -1412,7 +1181,9 @@ mod tests {
     #[test]
     fn a_null_id_or_updated_at_in_an_update_file_counts_as_absent() {
         let before = json!({"id":"greeter","name":"G","versions":[]});
-        let after = replacement(json!({"id":null,"name":"New","updated_at":null}), &before, "greeter").unwrap();
+        let after =
+            records::replacement(PROMPTS, json!({"id":null,"name":"New","updated_at":null}), &before, "greeter")
+                .unwrap();
         assert_eq!(after["id"], json!("greeter"));
         assert_eq!(after["name"], json!("New"));
     }

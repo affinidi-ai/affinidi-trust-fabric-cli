@@ -25,9 +25,11 @@ use crate::{
 const TEAMS: Kind = Kind {
     path: "/v1/teams",
     noun: "team",
+    short: "team",
     group: "teams",
     kept: &["monthly_budget_usd", "monthly_token_cap"],
     limits: &["monthly_budget_usd", "monthly_token_cap"],
+    set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
 };
 
 /// The top-level fields of an Agent Stream team, as Agent Stream stores and
@@ -108,6 +110,8 @@ pub enum TeamCommand {
     /// check, so a save that lands in the short gap between that last read
     /// and the send is still overwritten. A change that leaves the team as it
     /// is sends nothing. Use `add-member` and `remove-member` for members.
+    /// When someone else saved the team meanwhile, run a flag change again;
+    /// for --file, start again from a fresh `teams get`.
     ///
     /// --file replaces the whole team, its member list included. It must hold
     /// the `updated_at` the team has now, so start it from `teams get`; a
@@ -480,7 +484,8 @@ pub async fn run(
             records::refuse_deleted(TEAMS, &before, &args.id)?;
             let after = updated(&before, &args)?;
             check_team(&after, Some(&before))?;
-            records::save(&client, TEAMS, &args.id, &before, after, args.dry_run, output).await
+            let retry = records::Retry::for_file(args.file.is_some());
+            records::save(&client, TEAMS, &args.id, &before, after, args.dry_run, retry, output).await
         }
         TeamCommand::Limits { id } => {
             limits_report(&client, &id, output)
@@ -883,13 +888,13 @@ async fn change_member(
         new_ids.push(Value::String(member_id.clone()));
     }
     after["members"] = Value::Array(new_ids);
-    let change = Change {
+    let change = records::Changes::of_fields(&[Change {
         path: "members".to_owned(),
         before: team.get("members").cloned(),
         after: after.get("members").cloned(),
-    };
+    }]);
     if args.dry_run {
-        println!("{}", records::preview(&[change], &after, output)?);
+        println!("{}", records::preview(&change, &after, output)?);
         return Ok(());
     }
     let team_path = TEAMS.record_path(&args.team)?;
@@ -916,7 +921,7 @@ async fn change_member(
     );
     match output {
         Output::Table => {
-            println!("{}\n{confirmation}", records::change_summary(&[change]));
+            println!("{}\n{confirmation}", records::change_summary(&change));
             Ok(())
         }
         Output::Json => print_outcome(&answer, output, &confirmation),
@@ -1890,8 +1895,8 @@ mod tests {
         let text = error_text(result);
         assert!(
             text.starts_with(&format!(
-                "Agent Stream gave no answer, so team '{TEAM_ID}' may have been saved anyway; check it with \
-                 `fabric agent-stream teams get {TEAM_ID}` before running this again: "
+                "no answer came back from Agent Stream, so team '{TEAM_ID}' may have been saved; check with \
+                 `fabric agent-stream teams get {TEAM_ID}` before running the command again: "
             )),
             "{text}"
         );

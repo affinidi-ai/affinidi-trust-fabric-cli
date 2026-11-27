@@ -518,10 +518,11 @@ unique version numbers, at least one message per version, a default that exists)
 refuses field names outside `PROMPT_FIELDS`, `VERSION_FIELDS`, and `MESSAGE_FIELDS`,
 since Agent Stream drops an unknown field without an error. A name the stored template
 already has at the same level counts as known, for a field a newer Agent Stream added.
-It then reads the template again and sends it with `PUT` only when `updated_at` has not
-moved; a `--file` must carry the current `updated_at`. Changes, in table output and in a
-dry run's `--output json`, are listed per field outside `versions` and per version
-number, and `prompts list` leaves out every version's messages in both outputs. Messages
+It then saves through `records::save_listed`, as `members` and `teams` do (see below),
+with the `PROMPTS` `Kind`; the id check, the field-name check, and the `update --file`
+replacement are `records`' too. What stays in `prompts.rs` is the template check, the
+version commands, and `listed_changes`, which lists changes per field outside
+`versions` and per version number, and `prompts list` leaves out every version's messages in both outputs. Messages
 print only where a whole template or a render is shown: `get`, `render`, `create`'s
 `--dry-run` and `--output json`, the `after` of a dry run's `--output json`, and the
 `--output json` of a save or of a change that sends nothing. A save's `--output json` is
@@ -535,13 +536,17 @@ they had. `create --dry-run` runs before any connection is resolved.
 `fabric agent-stream members` and `fabric agent-stream teams` (in
 [`agent_stream/members.rs`](src/agent_stream/members.rs) and
 [`agent_stream/teams.rs`](src/agent_stream/teams.rs)) manage `/v1/members` and
-`/v1/teams`. Both go through [`agent_stream/records.rs`](src/agent_stream/records.rs),
-which holds what they share: `Kind` (a collection's path and how messages name it), the
-id check before an id goes into a path, the field-name check, the `update --file`
-replacement, the limit helpers (`parse_count`, `limit_cell`, the `Limit` trait, `LimitChanges`,
-`save_limits`, and `LimitsReport`), and `save`. Agent Stream replaces the whole record on `PUT` and has no
-version check, so `save` sends the record built on this machine only after a second read
-shows `updated_at` unchanged; Agent Stream stamps `updated_at` on every save and answers
+`/v1/teams`. They and `prompts` go through
+[`agent_stream/records.rs`](src/agent_stream/records.rs), which holds what they share:
+`Kind` (a collection's path and how messages name it), the id check before an id goes
+into a path, the field-name check, the `update --file` replacement with a note for each
+field Agent Stream sets that the file had changed, the limit helpers (`parse_count`, `limit_cell`, the `Limit` trait, `LimitChanges`,
+`save_limits`, and `LimitsReport`), and the save. Agent Stream replaces the
+whole record on `PUT` and has no version check, so `save_listed` sends the record built on
+this machine only after a second read shows `updated_at` unchanged, and when that read
+shows another save, `Retry` says whether to run the command again or, after `--file`, to
+start from a fresh copy. `save_listed` takes the changes as a `Changes` list the caller
+builds, so prompts can name versions by number; `save` lists them field by field; Agent Stream stamps `updated_at` on every save and answers
 the save with the record as stored, which `--output json` prints. Agent Stream checks only
 a member's first identifier against the others, so `members create`, and an `update` that
 changes identifiers, read `GET /v1/members` first and refuse any identifier value another
@@ -621,7 +626,7 @@ Every file in [`src/`](src/) and what it owns.
 | [`config.rs`](src/config.rs) | `Config` and `Connection`, the `config.toml` and `agent-stream.toml` paths and file permissions, host normalisation, the plain-http rules, and legacy token migration. |
 | [`credentials.rs`](src/credentials.rs) | The `CredentialStore` trait, including the bound-host methods, and `OsCredentialStore` over `keyring`, one instance per product's keyring service. |
 | [`product.rs`](src/product.rs) | `Product`, the token prefixes of each product, the anonymous probe of a host's public permission list, `check_product`, which stops a command aimed at the other product in a binary built with the `agent-stream` feature and does nothing in one built without it, `remembering_probes`, which keeps a host's answer for the length of an interactive shell, and the names messages give each product (`message_name`, `message_subject`, `connection_noun`, `surface_noun`). |
-| [`agent_stream/`](src/agent_stream/) | `fabric agent-stream` (feature `agent-stream` only): the clap definitions, global flags, and dispatch in `mod.rs` (`api` and `shell` included), one file per command group (`config.rs`, `login.rs` for `login` and `logout`, `whoami.rs`, `surfaces.rs` with its child `surfaces/features.rs`, `prompts.rs`, `members.rs`, `teams.rs`, `providers.rs` with `providers/connect.rs`, `tokens.rs`, which maps onto the shared access token commands, and `secrets.rs`, `users.rs`, `identities.rs`, `api_keys.rs`, `policies.rs`, `connections.rs`, `connection_points.rs`, `mediators.rs`, `settings.rs`, `user_settings.rs`, `terms.rs`, `notifications.rs`, `tenant_ownership.rs`, `certificates.rs`, `credential_providers.rs`, `jwt_verification_strategies.rs`, `delegation_vault.rs`, `integrations.rs`, `audit.rs`, `metrics.rs`, and `logs.rs`, which map onto the shared commands through `run_shared`: the Agent Gateway enums, or `OwnershipChange`, which both products' `tenant-ownership` map onto, and `governance.rs` and `drift.rs`), the helpers those last two share (`prompt_content.rs` hides prompt content, `request.rs` builds query strings and names the permission a 403 lacked, and `when.rs` reads `--since`, `--until` and `--window`), `records.rs` for what `members` and `teams` share, and `test_support.rs` for what their tests share, including a scripted Agent Stream. |
+| [`agent_stream/`](src/agent_stream/) | `fabric agent-stream` (feature `agent-stream` only): the clap definitions, global flags, and dispatch in `mod.rs` (`api` and `shell` included), one file per command group (`config.rs`, `login.rs` for `login` and `logout`, `whoami.rs`, `surfaces.rs` with its child `surfaces/features.rs`, `prompts.rs`, `members.rs`, `teams.rs`, `providers.rs` with `providers/connect.rs`, `tokens.rs`, which maps onto the shared access token commands, and `secrets.rs`, `users.rs`, `identities.rs`, `api_keys.rs`, `policies.rs`, `connections.rs`, `connection_points.rs`, `mediators.rs`, `settings.rs`, `user_settings.rs`, `terms.rs`, `notifications.rs`, `tenant_ownership.rs`, `certificates.rs`, `credential_providers.rs`, `jwt_verification_strategies.rs`, `delegation_vault.rs`, `integrations.rs`, `audit.rs`, `metrics.rs`, and `logs.rs`, which map onto the shared commands through `run_shared`: the Agent Gateway enums, or `OwnershipChange`, which both products' `tenant-ownership` map onto, and `governance.rs` and `drift.rs`), the helpers those last two share (`prompt_content.rs` hides prompt content, `request.rs` builds query strings and names the permission a 403 lacked, and `when.rs` reads `--since`, `--until` and `--window`), `records.rs` for what `members`, `teams`, and `prompts` share, and `test_support.rs` for what their tests share, including a scripted Agent Stream. |
 | [`browser_login.rs`](src/browser_login.rs) | Loopback listener, PKCE, the callback, and the code exchange. |
 | [`interactive.rs`](src/interactive.rs) | The `shell` command's read loop and line parsing. |
 | [`tables.rs`](src/tables.rs) | `Layout`, `Column`, `Scope`, every list layout, and the cell helpers. |

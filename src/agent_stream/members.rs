@@ -21,6 +21,7 @@ use crate::{
 pub const MEMBERS: Kind = Kind {
     path: "/v1/members",
     noun: "member",
+    short: "member",
     group: "members",
     kept: &[
         "monthly_budget_usd",
@@ -31,6 +32,7 @@ pub const MEMBERS: Kind = Kind {
         "allowed_models",
     ],
     limits: &["requests_per_minute", "tokens_per_minute"],
+    set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
 };
 
 /// The top-level fields of an Agent Stream member, as Agent Stream stores and
@@ -129,6 +131,8 @@ pub enum MemberCommand {
     /// that lands in the short gap between that last read and the send is
     /// still overwritten. A change that leaves the member as it is sends
     /// nothing.
+    /// When someone else saved the member meanwhile, run a flag change again;
+    /// for --file, start again from a fresh `members get`.
     ///
     /// --file replaces the whole member. It must hold the `updated_at` the
     /// member has now, so start it from `members get`; a copy read before
@@ -494,7 +498,8 @@ pub async fn run(
             let after = updated(&before, &args)?;
             check_member(&after, Some(&before))?;
             refuse_identifiers_in_use(&client, &after, Some(&args.id), &identifier_values(&before)).await?;
-            records::save(&client, MEMBERS, &args.id, &before, after, args.dry_run, output).await
+            let retry = records::Retry::for_file(args.file.is_some());
+            records::save(&client, MEMBERS, &args.id, &before, after, args.dry_run, retry, output).await
         }
         MemberCommand::Limits { id } => {
             limits_report(&client, &id, output)
@@ -1439,10 +1444,19 @@ mod tests {
         let before: Value = serde_json::from_str(STORED).unwrap();
         let mut after = before.clone();
         after["status"] = json!("disabled");
-        let text = records::save_text(&client, MEMBERS, MEMBER_ID, &before, after, false, Output::Json)
-            .await
-            .unwrap()
-            .expect("--output json prints the saved member");
+        let text = records::save_text(
+            &client,
+            MEMBERS,
+            MEMBER_ID,
+            &before,
+            after,
+            false,
+            records::Retry::RunAgain,
+            Output::Json,
+        )
+        .await
+        .unwrap()
+        .expect("--output json prints the saved member");
         let printed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(printed["updated_at"], json!("2026-11-09T09:09:09Z"), "{text}");
         assert_eq!(printed["status"], json!("disabled"), "{text}");
@@ -1463,10 +1477,19 @@ mod tests {
         let mut after = before.clone();
         after["status"] = json!("disabled");
         after["name"] = json!("Ada L");
-        let text = records::save_text(&client, MEMBERS, MEMBER_ID, &before, after, false, Output::Table)
-            .await
-            .unwrap()
-            .expect("table output prints the changes");
+        let text = records::save_text(
+            &client,
+            MEMBERS,
+            MEMBER_ID,
+            &before,
+            after,
+            false,
+            records::Retry::RunAgain,
+            Output::Table,
+        )
+        .await
+        .unwrap()
+        .expect("table output prints the changes");
         assert_eq!(
             text,
             format!(
@@ -1480,14 +1503,32 @@ mod tests {
         let before: Value = serde_json::from_str(STORED).unwrap();
         let (host, requests) = scripted_agent_stream(vec![]).await;
         let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
-        let table = records::save_text(&client, MEMBERS, MEMBER_ID, &before, before.clone(), false, Output::Table)
-            .await
-            .unwrap();
+        let table = records::save_text(
+            &client,
+            MEMBERS,
+            MEMBER_ID,
+            &before,
+            before.clone(),
+            false,
+            records::Retry::RunAgain,
+            Output::Table,
+        )
+        .await
+        .unwrap();
         assert_eq!(table, None);
-        let json_text = records::save_text(&client, MEMBERS, MEMBER_ID, &before, before.clone(), false, Output::Json)
-            .await
-            .unwrap()
-            .expect("--output json prints the member as it is");
+        let json_text = records::save_text(
+            &client,
+            MEMBERS,
+            MEMBER_ID,
+            &before,
+            before.clone(),
+            false,
+            records::Retry::RunAgain,
+            Output::Json,
+        )
+        .await
+        .unwrap()
+        .expect("--output json prints the member as it is");
         assert_eq!(serde_json::from_str::<Value>(&json_text).unwrap(), before);
         assert!(start_lines(&requests).is_empty());
     }
@@ -1812,8 +1853,8 @@ mod tests {
         let text = error_text(result);
         assert!(
             text.starts_with(&format!(
-                "Agent Stream gave no answer, so member '{MEMBER_ID}' may have been saved anyway; check it with \
-                 `fabric agent-stream members get {MEMBER_ID}` before running this again: "
+                "no answer came back from Agent Stream, so member '{MEMBER_ID}' may have been saved; check with \
+                 `fabric agent-stream members get {MEMBER_ID}` before running the command again: "
             )),
             "{text}"
         );
@@ -1858,8 +1899,8 @@ mod tests {
         let text = error_text(result);
         assert!(
             text.starts_with(&format!(
-                "Agent Stream gave no answer, so member '{MEMBER_ID}' may have been saved anyway; check it with \
-                 `fabric agent-stream members get {MEMBER_ID}` before running this again: "
+                "no answer came back from Agent Stream, so member '{MEMBER_ID}' may have been saved; check with \
+                 `fabric agent-stream members get {MEMBER_ID}` before running the command again: "
             )),
             "{text}"
         );
