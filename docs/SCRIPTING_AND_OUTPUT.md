@@ -196,11 +196,11 @@ The gateway's own wording tells a role that lacks the permission apart from a pe
 
 | Variable | Used by | Effect |
 | --- | --- | --- |
-| `FABRIC_CONNECTION` | every command | Selects a saved connection, like `--connection` |
-| `FABRIC_HOST` | every command, `login` | Overrides the gateway host, like `--host` |
-| `FABRIC_TOKEN` | every command, `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line |
-| `FABRIC_PAT` | `login --pat` | Supplies the personal access token. Read only when `--pat` is given |
-| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` | HTTP Basic credentials for the Prometheus route. Set both or neither |
+| `FABRIC_CONNECTION` | every `fabric agent-gateway` command | Selects a saved Agent Gateway connection, like `--connection`. `fabric agent-stream` commands don't read it |
+| `FABRIC_HOST` | every command of both products, including `login` | Overrides the appliance host, like `--host` |
+| `FABRIC_TOKEN` | every command of both products, including `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line |
+| `FABRIC_PAT` | `fabric agent-gateway login --pat` | Supplies the personal access token. Read only when `--pat` is given |
+| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` of both products | HTTP Basic credentials for the Prometheus route. Set both or neither. Both products read the same pair, so a password exported for one appliance goes to whichever host the command targets |
 
 > [!IMPORTANT]
 > With a saved connection selected, `FABRIC_HOST`, `FABRIC_TOKEN`, `--host`, and `--token` override its host or token for one command. With no saved connection selected, set **both** `FABRIC_HOST` and `FABRIC_TOKEN` and every command runs without `login` and without the OS credential store, which suits CI and Linux servers with no desktop session. With only one of them, a command fails with `no gateway connection configured`. See [Run without a saved connection](AUTHENTICATION.md#run-without-a-saved-connection).

@@ -9,7 +9,7 @@ All commands start with `fabric agent-stream`. Each step names the guide or help
 - A running Agent Stream and its address, here `https://stream.example.com`. To deploy one, see the hosted [Agent Stream documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-stream/get-started/).
 - An Agent Stream access token (`aspat_...`), or the session token of a browser signed in to Agent Stream, for an account that can manage surfaces, secrets, policies, settings, and the Model catalog, such as an administrator.
 - An API key for a model provider, here OpenAI.
-- `fabric` installed, as in the [README](../../README.md#install).
+- `fabric` installed, as in the [README](../../README.md#install), and `jq`.
 
 ## 1. Sign in
 
@@ -53,12 +53,15 @@ fabric agent-stream policies create --id quickstart-allow --name "Quickstart all
   --policy-type llm --policy-file quickstart-allow.rego
 ```
 
-Then turn on the audit log for policy decisions. `audit_categories` replaces the stored categories, so read them first with `fabric agent-stream settings show` and name every category you want to keep on:
+Then turn on the audit log for policy decisions. `audit_categories` replaces the stored categories whole, so a category left out is switched off. Save the current settings, then send them back with `policies` turned on and the other categories as they were:
 
 ```sh
-echo '{"audit_enabled": true, "audit_categories": {"policies": true}}' \
+fabric agent-stream settings show --output json > settings-before.json
+jq '{audit_enabled: true, audit_categories: ((.audit_categories // {}) + {policies: true})}' settings-before.json \
   | fabric agent-stream settings set --file -
 ```
+
+`settings set` warns that `audit_categories` replaces the stored categories. That is expected here, because the document names every category. Keep `settings-before.json` for [Clean up](#clean-up).
 
 ## 4. Create a surface
 
@@ -71,12 +74,19 @@ fabric agent-stream surfaces create --id quickstart --name "Quickstart" \
   --set pipe_type.provider.model=gpt-4o-mini \
   --set pipe_type.provider.api_key_secret=openai-key \
   --set route=/llm/quickstart \
-  --set 'opa_policy={"enabled":true,"policy_definition_id":"quickstart-allow"}'
+  --set 'opa_policy={"enabled":true,"policy_definition_id":"quickstart-allow"}' \
+  --set 'source_auth={"type":"api_key_provider","agent_id":"quickstart","extraction":{"source":"http_header","field":"X-API-Key"}}'
 ```
 
-- Add `--dry-run` first to see the document without sending it.
-- A surface id can't be used again, even after the surface is deleted, so pick a new `--id` to run this again.
-- This surface sets no `source_auth`, so it takes requests from anyone who can reach its route. Add caller authentication before you expose it.
+`source_auth` makes the surface check each caller's `X-API-Key` header against the API keys issued for the surface, so it refuses every request until it has a key. Create one and keep its secret in a shell variable, because Agent Stream shows it only once:
+
+```sh
+QUICKSTART_KEY=$(fabric agent-stream api-keys create quickstart --client-id quickstart)
+```
+
+- Add `--dry-run` to `surfaces create` first to see the document without sending it.
+- If `surfaces create` fails without a clear answer, such as a timeout, run `fabric agent-stream surfaces get quickstart` before you try again, because the surface may have been saved.
+- A surface id can't be used again, even after the surface is deleted. To run this quickstart again after cleaning up, use a new surface id in place of `quickstart` from this step on, in `agent_id` too.
 
 ## 5. Add a guardrail
 
@@ -97,6 +107,7 @@ Callers send OpenAI-style chat requests to the surface's route. This example ass
 ```sh
 curl https://stream.example.com/llm/quickstart/v1/chat/completions \
   -H 'content-type: application/json' \
+  -H "X-API-Key: $QUICKSTART_KEY" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Write one line to jane@example.com"}]}'
 ```
 
@@ -114,9 +125,13 @@ The newest entry is the policy's decision on the request: `allow`, with the surf
 fabric agent-stream surfaces delete quickstart
 fabric agent-stream policies delete quickstart-allow
 fabric agent-stream secrets delete openai-key
+jq '{audit_enabled, audit_categories}' settings-before.json \
+  | fabric agent-stream settings set --file -
 ```
 
-Delete the surface before the policy, because a surface whose policy is gone refuses every request. `surfaces delete` and `secrets delete` don't ask first, and `policies delete` asks unless you pass `--yes`.
+- Delete the surface before the policy, because a surface whose policy is gone refuses every request. Deleting the surface also deletes its API keys.
+- `surfaces delete` and `secrets delete` don't ask first, and `policies delete` asks unless you pass `--yes`.
+- The last command puts the audit log settings back as they were in `settings-before.json`.
 
 ## Next steps
 

@@ -28,7 +28,7 @@ fabric agent-gateway surfaces list
 fabric agent-stream surfaces list
 ```
 
-`fabric agent-gateway login` signs you in to a gateway and saves it as a named connection, and `fabric agent-stream login` does the same for an Agent Stream. Each product keeps its own saved connections. Later commands use the current connection, so the host and token don't need repeating. Each command makes one or more calls to the gateway's management API and prints the result as a table or as JSON.
+`fabric agent-gateway login` signs you in to a gateway and saves it as a named connection, and `fabric agent-stream login` does the same for an Agent Stream. Each product keeps its own saved connections. Later commands use the current connection, so the host and token don't need repeating. Each command makes one or more calls to the appliance's management API and prints the result as a table or as JSON.
 
 ## What you can manage
 
@@ -73,7 +73,9 @@ Add `--output json` to get JSON instead, for scripts and tools such as `jq`.
 
 ### Before you start
 
-You need access to a running Agent Gateway: its address, such as `https://gateway.example.com`, and an account that can sign in through the browser or a personal access token. To deploy a gateway, see the [hosted Agent Gateway documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/).
+For Agent Gateway, you need access to a running gateway: its address, such as `https://gateway.example.com`, and an account that can sign in through the browser or a personal access token. To deploy a gateway, see the [hosted Agent Gateway documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/).
+
+For Agent Stream, you need its address, such as `https://stream.example.com`, and an Agent Stream access token (`aspat_...`) or the session token of a browser signed in to it, because `fabric agent-stream login` has no browser sign-in. The [Agent Stream quickstart](docs/agent-stream/QUICKSTART.md) walks through the rest.
 
 ### Install
 

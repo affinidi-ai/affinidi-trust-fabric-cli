@@ -35,10 +35,11 @@ The `https://` scheme may be omitted: bare gateway hostnames default to HTTPS.
 
 The flow is:
 
-1. The CLI starts a temporary listener on `127.0.0.1` and opens `/api/auth/cli/authorize` in your browser.
-2. You sign in with passkey or SSO. If you are already signed in, the browser continues immediately.
-3. The gateway redirects back to `http://127.0.0.1:<port>/callback` with a single-use code.
-4. The CLI exchanges the code plus a PKCE verifier for the session token over a direct back channel. The token never appears in a browser URL or history.
+1. The CLI asks the host which product it is, without a token, and stops when it is an Agent Stream (see [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped)).
+2. The CLI starts a temporary listener on `127.0.0.1` and opens `/api/auth/cli/authorize` in your browser.
+3. You sign in with passkey or SSO. If you are already signed in, the browser continues immediately.
+4. The gateway redirects back to `http://127.0.0.1:<port>/callback` with a single-use code.
+5. The CLI exchanges the code plus a PKCE verifier for the session token over a direct back channel. The token never appears in a browser URL or history.
 
 The captured token is validated with `/api/auth/check`, then stored in the OS credential store (see [Tokens live in the OS credential store](#tokens-live-in-the-os-credential-store)).
 
@@ -76,7 +77,7 @@ With none of those, the CLI prompts for it without echoing.
 
 Before storing anything, the CLI checks the token:
 
-- A value without the `agpat_` prefix is refused before anything is sent.
+- A value without the `agpat_` prefix is refused before the token is sent.
 - The token is checked against `/v1/token-info`. Only a `200` passes, so a token the gateway doesn't accept, such as a revoked one, or any other answer saves nothing.
 - A token that passes is saved to the OS credential store under the connection, the same way a session login is.
 
@@ -358,6 +359,7 @@ fabric agent-gateway surfaces list --output json
 - `--connection` (or `FABRIC_CONNECTION`) naming a connection that isn't saved still fails, so a typo can't send the token somewhere unexpected.
 - `login`, `logout`, and `config` work on saved connections, so they still need the credential store.
 - The usual host checks apply: plain `http://` to a host other than this machine needs `--allow-http`, and the CLI prints a note naming the host when both values come from the environment.
+- Because the host was given on this run, the CLI first asks it which product it is, without the token, through the public route `GET /api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused and gets no token. See [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped).
 
 ### Keep tokens out of shell history
 
@@ -428,7 +430,7 @@ Each product has its own saved connections, so both can have one named `default`
 
 Both products answer on similar routes, so a command for one product could otherwise send a token to the other. Before a token is sent, every command checks that it is aimed at the right product:
 
-- A token whose prefix names the other product is refused before any request: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
+- A token whose prefix names the other product is refused before the token is sent: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
 - When the host was given on this run, with `--host` or `FABRIC_HOST`, or the token was given on this run and has no product prefix, such as a browser session token, the CLI first asks the host which product it is. It asks without the token, through the public route `/api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused, and nothing more is sent. `login` on either product asks before it reads the token, and Agent Gateway's before it opens the browser.
 - A saved connection used with its own saved token is not asked, because the host and the token belong to that product's store.
 - When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops with nothing sent.

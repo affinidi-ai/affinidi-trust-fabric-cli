@@ -4,7 +4,7 @@ version = "0.1.5"
 edition = "2024"
 rust-version = "1.85.0"
 publish = false
-description = "Command-line client for Affinidi appliances, starting with Agent Gateway"
+description = "Command-line client for Affinidi Agent Gateway and Agent Stream"
 license = "Apache-2.0"
 
 [[bin]]
