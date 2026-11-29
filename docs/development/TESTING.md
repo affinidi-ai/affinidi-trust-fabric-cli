@@ -207,6 +207,66 @@ unreachable loopback ports, and it asserts only on standard error.
 | `cargo test --no-run` | Compile the tests without running them |
 | `cargo test --no-default-features` | Everything, with the `fabric agent-stream` commands left out. The `agent-stream` feature is on by default, so tests marked `#[cfg(feature = "agent-stream")]` run in a plain `cargo test`, and tests marked `#[cfg(not(feature = "agent-stream"))]` only run here. `tests/agent_stream_feature.rs` checks the build with the feature lists `fabric agent-stream` and the build without it rejects it. |
 
+## End-to-end run against a real Agent Stream
+
+[`scripts/agent-stream-e2e.sh`](../../scripts/agent-stream-e2e.sh) runs the steps of the
+[Agent Stream quickstart](../agent-stream/QUICKSTART.md) with the built binary against a
+running Agent Stream: sign in, create an LLM provider, create a surface with a prompt guard,
+send requests, and read the audit entry. It also checks that an Agent Gateway command aimed at
+the Agent Stream is refused. CI does not run it, because it needs a running Agent Stream and
+writes to it.
+
+Each step prints one line with an id, such as `GR-2`, and `pass`, `fail`, or `judge` (a
+result a person must read). The lines are also saved in `target/e2e/<run id>/results.tsv`,
+with the CLI's standard error in `cli.log` next to it. The script exits non-zero when a step
+fails.
+
+Every record the script creates is named after the run id and deleted when it exits, and the
+audit settings are put back. Sign-in saves a connection named after the run id in your real
+CLI configuration and credential store, as a login does; the script logs it out on exit and
+makes your previous connection current again.
+
+### Against a local debug Agent Stream
+
+A debug build of Agent Stream has a test sign-in route, so the script needs no browser.
+From an Agent Stream checkout, prepare a separate instance and start it in test mode, with
+the mock model's addresses allowed. Agent Stream refuses loopback upstreams otherwise: saving
+the surface checks the base address, and each request checks the full endpoint.
+
+```bash
+./scripts/_prepare.sh debug envs/local-e2e --auto-accept   # prints the instance's ports
+openssl rand -hex 24 > /path/to/test-token
+cd envs/local-e2e
+AS_TEST_MODE=true AS_TEST_TOKEN="$(cat /path/to/test-token)" \
+  AS_TEST_SERVICE_ENDPOINT_ALLOWLIST=http://127.0.0.1:18999,http://127.0.0.1:18999/v1/chat/completions \
+  ../../target/debug/agent-stream --config config/config.toml
+```
+
+Then, from this repository:
+
+```bash
+cargo build
+AS_HOST=https://localhost:<https port> AS_TEST_TOKEN_FILE=/path/to/test-token \
+  ./scripts/agent-stream-e2e.sh
+```
+
+The script signs in through the test route, creates a one-day access token with
+`fabric agent-stream tokens create`, signs in with that token, and revokes it on exit.
+
+### Model
+
+| `MODEL` | Model | Guardrail check |
+| --- | --- | --- |
+| `mock` (default) | [`scripts/e2e/mock-llm.py`](../../scripts/e2e/mock-llm.py), started by the script on `MOCK_PORT` (default 18999). It answers with the text it received. | The model received `<EMAIL>` in place of the address |
+| `openai` | OpenAI's `OPENAI_MODEL` (default `gpt-4o-mini`), with the key in `OPENAI_KEY_FILE` (default `~/.config/fabric-e2e/openai.key`) | The reply does not repeat the address, marked `judge` |
+
+### Against another Agent Stream
+
+Put an access token (`aspat_...`) for an account that can manage surfaces, secrets,
+policies, settings, and the Model catalog in a file, and pass it as `AS_TOKEN_FILE` in place
+of `AS_TEST_TOKEN_FILE`. Use `MODEL=openai`, since a remote Agent Stream cannot reach the mock
+on your machine. The script does not revoke a token it was given.
+
 ## Coverage
 
 CI's `coverage` job fails below 80% coverage, the threshold set in
