@@ -4,9 +4,9 @@
 //! A binary built with the `agent-stream` Cargo feature first asks the host
 //! which product it is, once and without the token, when the host was given
 //! or the given token has no product's prefix, and sends nothing more when the
-//! host answers as the other product. A binary built without the feature, as
-//! every release is, never asks and sends only the command's own requests.
-//! Each test is compiled for one of the two builds only.
+//! host answers as the other product. A binary built without the feature
+//! (`--no-default-features`) never asks and sends only the command's own
+//! requests. Each test is compiled for one of the two builds only.
 
 // The runner and the recording host are taken from `common`, but not its
 // saved-connection helper, which is for Agent Gateway only: a test here that

@@ -3018,8 +3018,8 @@ async fn login(
 /// interactive shell, typed at the shell's own prompt, which comes before this
 /// function and so before the host is asked. A token read afterwards, from
 /// standard input, a prompt, or the browser, is refused when its prefix says
-/// Agent Stream issued it. A binary built without the feature, as every
-/// release is, does none of this.
+/// Agent Stream issued it. A binary built without the feature
+/// (`--no-default-features`) does none of this.
 ///
 /// Returns a note to show the user when the login replaced a connection that
 /// already existed.
@@ -21015,9 +21015,9 @@ mod tests {
         }
     }
 
-    /// A build without the `agent-stream` Cargo feature, as every release is,
-    /// sends what it sent before the stop existed: it asks no host which
-    /// product it is and refuses no token by its prefix.
+    /// A build without the `agent-stream` Cargo feature
+    /// (`--no-default-features`) sends what it sent before the stop existed:
+    /// it asks no host which product it is and refuses no token by its prefix.
     #[cfg(not(feature = "agent-stream"))]
     mod without_the_agent_stream_feature {
         use super::*;

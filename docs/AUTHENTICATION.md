@@ -1,6 +1,6 @@
 # Authentication
 
-Sign in to an Agent Gateway, manage saved connections, and use personal access tokens for automation.
+Sign in to an Agent Gateway or an Agent Stream, manage saved connections, and use personal access tokens for automation.
 
 ## Commands at a glance
 
@@ -19,7 +19,7 @@ Sign in to an Agent Gateway, manage saved connections, and use personal access t
 | [`tokens revoke <id>`](#revoke-a-token) | Revoke a token |
 | [`tokens rotate <id>`](#rotate-a-token) | Replace a token's secret, keeping its ID |
 
-All commands start with `fabric agent-gateway`. Where tokens are stored, which host they go to, and how long sessions and requests last are covered in [How connections and tokens behave](#how-connections-and-tokens-behave).
+All commands in this table start with `fabric agent-gateway`; Agent Stream has its own, in [Agent Stream](#agent-stream). Where tokens are stored, which host they go to, and how long sessions and requests last are covered in [How connections and tokens behave](#how-connections-and-tokens-behave).
 
 ## Login
 
@@ -382,8 +382,67 @@ There is no separate refresh token. Once the session has been idle past the time
 - A plain `http://` host other than this machine, typed with `--host` or set in `FABRIC_HOST` (including on `login`), is refused unless you pass `--allow-http`, because the token would be sent unencrypted. With `--allow-http` the CLI warns on standard error. `--allow-http` is a flag only, with no environment variable.
 - A saved connection that uses plain `http` to a remote host prints a warning once per host in a run.
 
+## Agent Stream
+
+`fabric agent-stream` has its own `login`, `logout`, `whoami`, `config`, and `tokens`, and keeps its connections apart from the Agent Gateway ones.
+
+| Command | What it does |
+| --- | --- |
+| `fabric agent-stream login` | Sign in with a token and save the connection |
+| `fabric agent-stream config list` / `use <name>` / `remove <name>` | List, pick, or forget saved Agent Stream connections, without contacting Agent Stream |
+| `fabric agent-stream logout` | Forget a connection, and end its session on Agent Stream when the saved token is a session token |
+| `fabric agent-stream whoami` | Show the current connection and check its token live |
+| `fabric agent-stream tokens` | List, create, revoke, and rotate Agent Stream access tokens |
+
+### Sign in to an Agent Stream
+
+There is no browser sign-in from the CLI. `login` takes an Agent Stream access token (`aspat_...`, or the older `atgpat_...`), or the session token of a browser signed in to Agent Stream, and checks it with Agent Stream before anything is saved:
+
+```sh
+fabric agent-stream login --host https://stream.example.com
+printf '%s' "$ASPAT" | fabric agent-stream login --host https://stream.example.com --token-stdin
+fabric agent-stream --connection production login --host https://stream.example.com --token-stdin < token.txt
+fabric agent-stream whoami
+```
+
+- With no token given, `login` asks for it on the terminal without echo.
+- The connection is saved under `--connection`, or `default`, and becomes the current Agent Stream connection.
+- `fabric agent-stream logout` cannot revoke an access token, because Agent Stream cannot tell the CLI which token it is. It prints how to revoke it instead.
+
+### Agent Stream connections are saved apart
+
+Each product has its own saved connections, so both can have one named `default` without touching each other:
+
+| | Agent Gateway | Agent Stream |
+| --- | --- | --- |
+| Connections file, beside each other in the configuration directory above | `config.toml` | `agent-stream.toml` |
+| Credential-store service | `affinidi-trust-fabric-cli` | `affinidi-trust-fabric-cli/agent-stream` |
+| Selected with | `--connection` or `FABRIC_CONNECTION` | `--connection` only |
+
+- `fabric agent-stream config` lists and changes only `agent-stream.toml`, and `fabric agent-gateway config` only `config.toml`. An Agent Gateway connection is never used by an Agent Stream command, or the other way around.
+- `FABRIC_CONNECTION` names an Agent Gateway connection, so Agent Stream commands don't read it.
+- `FABRIC_HOST` and `FABRIC_TOKEN` are read by both products. The rules in [How connections and tokens behave](#how-connections-and-tokens-behave), such as a saved token only going to its own host and `--allow-host-override`, apply to Agent Stream commands too.
+- Connections saved before this version are all Agent Gateway connections, in `config.toml`, and stay as they are.
+
+### A command aimed at the other product is stopped
+
+Both products answer on similar routes, so a command for one product could otherwise send a token to the other. Before a token is sent, every command checks that it is aimed at the right product:
+
+- A token whose prefix names the other product is refused before any request: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
+- When the host was given on this run, with `--host` or `FABRIC_HOST`, or the token was given on this run and has no product prefix, such as a browser session token, the CLI first asks the host which product it is. It asks without the token, through the public route `/api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused, and nothing more is sent. `login` on either product asks before it reads the token, and Agent Gateway's before it opens the browser.
+- A saved connection used with its own saved token is not asked, because the host and the token belong to that product's store.
+- When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops with nothing sent.
+- The interactive shell asks a host once for the whole session.
+
+The refusal names the command group to use instead, for example:
+
+```text
+https://stream.example.com is an Agent Stream, not an Agent Gateway; run the command as `fabric agent-stream ...` instead
+```
+
 ## Related
 
 - [Scripting and output](SCRIPTING_AND_OUTPUT.md): environment variables, JSON output, and exit codes
 - [Identity and access](IDENTITY_AND_ACCESS.md): users, API keys, and tenant ownership
 - [Interactive shell](INTERACTIVE_SHELL.md): shell defaults for a connection
+- [Agent Stream quickstart](agent-stream/QUICKSTART.md): sign in to an Agent Stream and put a model behind a surface

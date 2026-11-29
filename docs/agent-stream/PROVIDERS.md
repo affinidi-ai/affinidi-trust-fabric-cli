@@ -2,8 +2,6 @@
 
 Manage the Model catalog of an Agent Stream: the LLM providers it knows, with their endpoints, models, and prices. Agent Stream uses the catalog to route calls and to work out what each call costs.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
-
 ## Commands at a glance
 
 | Command | What it does |

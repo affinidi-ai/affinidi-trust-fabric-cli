@@ -4,7 +4,10 @@ _Manage Affinidi Trust Fabric from your terminal._
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml) [![Documentation](https://img.shields.io/badge/docs-Trust_Fabric-9047ff.svg)](https://docs.affinidi.com/products/affinidi-trust-fabric/) [![GitHub Issues](https://img.shields.io/badge/GitHub-Issues-181717?logo=github)](https://github.com/affinidi-ai/affinidi-trust-fabric-cli/issues)
 
-`fabric` is the command-line client for [Affinidi Trust Fabric](https://www.affinidi.com/trust-fabric), the control layer for AI agents. It manages an [Agent Gateway](https://github.com/affinidi-ai/agent-gateway) through its management API: the same Agent Surfaces, policies, identities, secrets, and settings you see in the dashboard, from a terminal, a script, or a CI job.
+`fabric` is the command-line client for [Affinidi Trust Fabric](https://www.affinidi.com/trust-fabric), the control layer for AI agents. It manages two Trust Fabric products through their management APIs, from a terminal, a script, or a CI job:
+
+- **[Agent Gateway](https://github.com/affinidi-ai/agent-gateway)**: the same Agent Surfaces, policies, identities, secrets, and settings you see in its dashboard.
+- **[Agent Stream](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-stream/get-started/)**: LLM and IDE surfaces with their guardrails and budgets, LLM providers, prompt templates, members and teams, governance records, and the audit log.
 
 > [!IMPORTANT]
 > **Project status:** the CLI is under active development. Commands and output may change between minor releases.
@@ -18,15 +21,18 @@ _Manage Affinidi Trust Fabric from your terminal._
 
 ## How it works
 
-Commands take the shape `fabric <appliance> <command>`. Agent Gateway is the first appliance, under `agent-gateway`:
+Commands take the shape `fabric <appliance> <command>`, with Agent Gateway under `agent-gateway` and Agent Stream under `agent-stream`:
 
 ```sh
 fabric agent-gateway surfaces list
+fabric agent-stream surfaces list
 ```
 
-`fabric agent-gateway login` signs you in to a gateway and saves it as a named connection. Later commands use the current connection, so the host and token don't need repeating. Each command makes one or more calls to the gateway's management API and prints the result as a table or as JSON.
+`fabric agent-gateway login` signs you in to a gateway and saves it as a named connection, and `fabric agent-stream login` does the same for an Agent Stream. Each product keeps its own saved connections. Later commands use the current connection, so the host and token don't need repeating. Each command makes one or more calls to the gateway's management API and prints the result as a table or as JSON.
 
 ## What you can manage
+
+On Agent Gateway:
 
 | Area | Command groups | Guide |
 | --- | --- | --- |
@@ -38,6 +44,17 @@ fabric agent-gateway surfaces list
 | Gateway configuration | `runtime`, `settings`, `user-settings`, `terms`, `notifications` | [Gateway configuration](docs/GATEWAY_CONFIGURATION.md) |
 | Trust and connectivity | `issuers`, `authorities`, `trust-registries`, `mediators`, `connections`, `connection-points`, `mcp-proxies`, `a2a-proxies`, `sts-clients`, `credential-providers`, `integrations` | [Manage other resources](docs/SCRIPTING_AND_OUTPUT.md#manage-other-resources) |
 | Anything else | `api`, `shell` | [Scripting and output](docs/SCRIPTING_AND_OUTPUT.md), [Interactive shell](docs/INTERACTIVE_SHELL.md) |
+
+On Agent Stream, `fabric agent-stream --help` lists every command group. These have a guide:
+
+| Area | Command groups | Guide |
+| --- | --- | --- |
+| Sign-in and tokens | `login`, `logout`, `config`, `whoami`, `tokens` | [Authentication](docs/AUTHENTICATION.md#agent-stream) |
+| Surfaces and their features | `surfaces` | [Surface features](docs/agent-stream/SURFACE_FEATURES.md) |
+| LLM providers | `providers` | [LLM providers](docs/agent-stream/PROVIDERS.md) |
+| Prompt templates | `prompts` | [Prompt templates](docs/agent-stream/PROMPTS.md) |
+| Members and teams | `members`, `teams` | [Members and teams](docs/agent-stream/TEAMS.md) |
+| Governance and drift | `governance`, `drift` | [Governance and drift](docs/agent-stream/GOVERNANCE_AND_DRIFT.md) |
 
 ## What it looks like
 
@@ -185,6 +202,16 @@ fabric agent-gateway surfaces get "Sales Agent" --output json
 
 Run `fabric agent-gateway --help` to list every command group, add `--help` to any command for its options, or run `fabric agent-gateway shell` to work interactively.
 
+### Use it with Agent Stream
+
+Sign in with an Agent Stream access token, then follow the [Agent Stream quickstart](docs/agent-stream/QUICKSTART.md) to put a model behind a surface with a guardrail and read the audit log:
+
+```sh
+printf '%s' "$ASPAT" | fabric agent-stream login --host https://stream.example.com --token-stdin
+fabric agent-stream whoami
+fabric agent-stream surfaces list
+```
+
 ### Use it from your coding agent
 
 The [Agent Gateway skill](https://github.com/affinidi-ai/agent-gateway-skills) lets a coding agent run your gateway with `fabric` for you, such as putting an MCP server behind it or finding out why a call gets a 403. It installs as a plugin in Claude Code and GitHub Copilot CLI:
@@ -206,17 +233,18 @@ Sign in with `fabric` first, because the agent uses your saved login. The [skill
 | Goal | Documentation |
 | --- | --- |
 | Sign in, save connections, and use personal access tokens | [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) |
+| Get started with Agent Stream | [`docs/agent-stream/QUICKSTART.md`](docs/agent-stream/QUICKSTART.md) |
 | Look up a term | [`CONTEXT.md`](CONTEXT.md) |
 | Find the guide for a command group | [`docs/README.md`](docs/README.md) |
 | Use the CLI in scripts: JSON, environment variables, exit codes | [`docs/SCRIPTING_AND_OUTPUT.md`](docs/SCRIPTING_AND_OUTPUT.md) |
 | Understand how the CLI works and where the code is | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Build from source and make a change | [`docs/development/GETTING_STARTED.md`](docs/development/GETTING_STARTED.md) |
 | Contribute a change | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
-| Learn about Trust Fabric and Agent Gateway | [Hosted product documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/) |
+| Learn about Trust Fabric, Agent Gateway, and Agent Stream | [Hosted product documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/) |
 
 ## What is in this repository
 
-One Rust binary, `fabric`, built from [`src/`](src/) with [clap](https://docs.rs/clap) for argument parsing and [reqwest](https://docs.rs/reqwest) for the management API. There is no local state beyond a small configuration file and the tokens in the OS credential store. [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the CLI to the source tree.
+One Rust binary, `fabric`, built from [`src/`](src/) with [clap](https://docs.rs/clap) for argument parsing and [reqwest](https://docs.rs/reqwest) for the management API. There is no local state beyond two small configuration files, one per product, and the tokens in the OS credential store. [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the CLI to the source tree.
 
 ## Contributing and support
 

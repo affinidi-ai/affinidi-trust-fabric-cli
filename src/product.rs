@@ -1,9 +1,10 @@
 //! Telling Agent Gateway and Agent Stream apart, so a command written for one
 //! never sends a token to, or writes anything on, the other.
 //!
-//! The stop only acts in a binary built with the `agent-stream` Cargo feature.
-//! A binary built without it, as every release is, has one product to talk to,
-//! so [`check_product`] returns at once there: it refuses nothing and sends
+//! The stop only acts in a binary built with the `agent-stream` Cargo feature,
+//! which is on by default, so release builds have it. A binary built without
+//! it (`--no-default-features`) has one product to talk to, so
+//! [`check_product`] returns at once there: it refuses nothing and sends
 //! nothing. The whole file is compiled in both builds, so its tests run in
 //! both.
 
@@ -197,8 +198,8 @@ pub struct Given {
 /// anything is sent with the token or written, in a binary built with the
 /// `agent-stream` Cargo feature (see [`stop_if_other_product`] for the rules).
 ///
-/// In a binary built without the feature, as every release is, this returns
-/// `Ok` at once: no token is refused and no host is asked, so an Agent Gateway
+/// In a binary built without the feature (`--no-default-features`), this
+/// returns `Ok` at once: no token is refused and no host is asked, so an Agent Gateway
 /// command sends exactly the requests it sent before the stop existed.
 pub async fn check_product(
     expected: Product,

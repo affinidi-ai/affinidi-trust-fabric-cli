@@ -2,8 +2,6 @@
 
 Create, version, preview, and roll back the prompt templates of an Agent Stream. A model request names a template by its id and fills in its `{{name}}` placeholders, instead of sending the whole prompt text, so a prompt can be changed in one place.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
-
 ## Commands at a glance
 
 | Command | What it does |

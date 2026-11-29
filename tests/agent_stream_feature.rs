@@ -1,6 +1,7 @@
 //! Runs the built `fabric` binary to check that `fabric agent-stream` exists
-//! only when the binary was built with the `agent-stream` Cargo feature, that
-//! its saved connections stay apart from the Agent Gateway ones, what its
+//! when the binary was built with the `agent-stream` Cargo feature, as the
+//! default build is, and not with `--no-default-features`, that its saved
+//! connections stay apart from the Agent Gateway ones, what its
 //! commands send when the host or the token comes from the environment, and,
 //! against an Agent Stream stand-in, that the groups it shares with Agent
 //! Gateway print the same tables and lines, keep secret values hidden, report
@@ -61,12 +62,25 @@ fn stderr(output: &Output) -> String {
 
 #[cfg(not(feature = "agent-stream"))]
 #[test]
-fn the_default_build_does_not_know_agent_stream() {
+fn a_build_without_the_feature_does_not_know_agent_stream() {
     let output = fabric(&["agent-stream"], &[]);
 
     assert_eq!(output.status.code(), Some(USAGE_EXIT_CODE), "{}", stderr(&output));
     assert!(stderr(&output).contains("unrecognized subcommand"), "{}", stderr(&output));
     assert!(!stdout(&fabric(&["--help"], &[])).contains("agent-stream"));
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn a_build_with_the_feature_lists_both_appliances_in_its_help() {
+    let top = fabric(&["--help"], &[]);
+    let stream = fabric(&["agent-stream", "--help"], &[]);
+
+    assert!(top.status.success(), "{}", stderr(&top));
+    assert!(stdout(&top).contains("agent-gateway"), "{}", stdout(&top));
+    assert!(stdout(&top).contains("agent-stream"), "{}", stdout(&top));
+    assert!(stream.status.success(), "{}", stderr(&stream));
+    assert!(stdout(&stream).contains("Usage: fabric agent-stream"), "{}", stdout(&stream));
 }
 
 #[cfg(feature = "agent-stream")]
@@ -1178,9 +1192,9 @@ fn connection_points_create_prints_only_the_id_in_a_table_and_the_answer_in_json
     assert_eq!(printed["connection_point"]["secret"], INVITATION_SECRET);
 }
 
-/// The groups this build adds for an Agent Stream's account settings,
-/// credentials, and integrations, each with a command that would otherwise
-/// parse.
+/// The groups a build with the feature adds for an Agent Stream's account
+/// settings, credentials, and integrations, each with a command that would
+/// parse there.
 #[cfg(not(feature = "agent-stream"))]
 const ACCOUNT_CREDENTIAL_AND_INTEGRATION_COMMANDS: [&[&str]; 10] = [
     &["user-settings", "show"],
@@ -1197,7 +1211,7 @@ const ACCOUNT_CREDENTIAL_AND_INTEGRATION_COMMANDS: [&[&str]; 10] = [
 
 #[cfg(not(feature = "agent-stream"))]
 #[test]
-fn the_default_build_refuses_each_agent_stream_account_credential_and_integration_group() {
+fn a_build_without_the_feature_refuses_each_agent_stream_account_credential_and_integration_group() {
     for words in ACCOUNT_CREDENTIAL_AND_INTEGRATION_COMMANDS {
         let args: Vec<&str> = ["agent-stream"]
             .into_iter()
