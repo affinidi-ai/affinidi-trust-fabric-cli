@@ -191,26 +191,35 @@ pub enum ProviderCommand {
     /// named by its id (see `fabric agent-stream secrets list`); its value is
     /// never read, sent, or printed. Before anything is saved, the CLI refuses a
     /// model that is not in the provider's catalog entry or is disabled there,
-    /// a --secret that looks like an API key, and a --base-url for a provider
-    /// whose surface settings have no base URL (such as `anthropic`), since
-    /// Agent Stream would drop it. Without --model the surface keeps its
-    /// model, which must pass the same check. Providers a surface describes
-    /// with other fields, `azure` and `custom`, are refused; set those with
-    /// `surfaces update`. It warns about a provider that is disabled in the
-    /// catalog, and about a plain http --base-url to a host other than this
-    /// machine, which would carry the API key unencrypted.
+    /// a --secret that looks like an API key, a --base-url with a user name,
+    /// password, or query string, and a --base-url for a provider whose
+    /// surface settings have no base URL (such as `anthropic`), since Agent
+    /// Stream would drop it. Without --model the surface keeps its model: on
+    /// another provider it must pass the same check, and on the same provider
+    /// only a disabled one is refused, with a warning for one the catalog
+    /// doesn't list, such as a fine-tuned model. A custom provider whose id a
+    /// built-in one has in another case is refused, since Agent Stream would
+    /// send the surface's calls to the built-in one. Providers a surface
+    /// describes with other fields, `azure` and `custom`, are refused; set
+    /// those with `surfaces update`. It warns about a provider that is
+    /// disabled in the catalog, and about a plain http --base-url, to which
+    /// Agent Stream would send the API key unencrypted.
     ///
     /// On a surface already on the provider, its other provider settings and
     /// its `pipe_type.endpoint_path` are kept. Moving a surface to another
     /// provider keeps only `temperature`, `max_tokens`, `top_p`,
     /// `frequency_penalty`, and `presence_penalty`, and drops the rest, such
     /// as a base URL or an organization id, which belong to the provider it
-    /// leaves; without --base-url, Agent Stream then uses the catalog's. It
-    /// also sets `pipe_type.endpoint_path`, the upstream path Agent Stream's
-    /// execute API calls, to the new provider's default endpoint in the
-    /// catalog, as the dashboard does: the catalog's `api_version_prefix` and
-    /// the default chat endpoint, such as `/v1/messages`. A provider with no
-    /// endpoint in the catalog leaves it unset, with a warning. Surface
+    /// leaves; without --base-url, Agent Stream then uses its default URL for
+    /// the provider (the catalog's, for a custom provider). For a provider
+    /// whose calls Agent Stream builds by adding a path to the base URL, such
+    /// as `openai` or `ollama`, it also sets `pipe_type.endpoint_path` to the
+    /// provider's default chat endpoint in the catalog, as the dashboard
+    /// chooses it, such as `/v1/chat/completions`; a provider with no
+    /// endpoint in the catalog leaves it unset, with a warning. For a provider
+    /// whose calls go to a fixed URL, such as `anthropic` or `gemini`, it
+    /// removes `pipe_type.endpoint_path`, which that provider ignores, so the
+    /// surface's failover targets don't get the old provider's path. Surface
     /// variants and failover targets that name their own provider are left as
     /// they are.
     ///
@@ -219,7 +228,8 @@ pub enum ProviderCommand {
     /// surface, reads it again and stops if it was saved meanwhile, and
     /// otherwise sends the whole surface. In place of the field-name check of
     /// `surfaces update`, it writes only fields the provider takes. A change
-    /// that leaves the surface as it is sends nothing. Table output lists each changed field;
+    /// that leaves the surface as it is sends nothing. Table output lists each
+    /// changed field;
     /// --output json prints the surface as Agent Stream has it after the
     /// save. --dry-run shows the changes, or with --output json the changes
     /// and the whole new surface, and saves nothing.

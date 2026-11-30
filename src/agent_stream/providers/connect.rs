@@ -6,10 +6,10 @@
 //! on the provider: most take `model` and `api_key_secret`, and only some
 //! keep a `base_url`. Agent Stream drops a field a provider doesn't take
 //! without an error, so the CLI writes only the fields that provider takes,
-//! and saves through the same path as `surfaces update`. A surface moved to
-//! another provider also gets that provider's upstream path in
-//! `pipe_type.endpoint_path`, chosen from its catalog entry the way the
-//! dashboard chooses it.
+//! and saves through the same path as `surfaces update`. A surface moved to a
+//! provider whose calls Agent Stream builds by adding a path to the base URL
+//! also gets that provider's path in `pipe_type.endpoint_path`, chosen from
+//! its catalog entry the way the dashboard chooses it.
 
 use anyhow::{Result, bail};
 use clap::Args;
@@ -21,7 +21,6 @@ use crate::{
     agent_stream::surfaces::change_surface,
     client::{GatewayClient, sanitize_for_terminal},
     commands::Output,
-    config::is_loopback_host,
 };
 
 /// Longest secret id Agent Stream can look up.
@@ -54,6 +53,40 @@ const KEEP_BASE_URL: [&str; 15] = [
 /// Providers Agent Stream knows by name whose surface settings have no
 /// `base_url`.
 const NO_BASE_URL: [&str; 7] = ["anthropic", "gemini", "cohere", "mistral", "together_ai", "replicate", "huggingface"];
+
+/// Providers Agent Stream knows by name whose calls it builds by adding the
+/// surface's `pipe_type.endpoint_path` to the base URL. `bedrock` does too,
+/// except for a Claude model, which has a whole URL of its own.
+const APPENDS_PATH: [&str; 16] = [
+    "openai",
+    "groq",
+    "xai",
+    "openrouter",
+    "fireworks",
+    "cerebras",
+    "deepseek",
+    "moonshot",
+    "sambanova",
+    "hyperbolic",
+    "nvidia",
+    "nebius",
+    "mistral",
+    "together_ai",
+    "cohere",
+    "ollama",
+];
+
+/// Providers Agent Stream knows by name whose calls go to a fixed URL, so it
+/// ignores the surface's `pipe_type.endpoint_path`.
+const FIXED_PATH: [&str; 5] = ["anthropic", "gemini", "replicate", "huggingface", "m365_copilot"];
+
+/// The `api_schema` values for which a provider Agent Stream doesn't know by
+/// name, such as a custom one, keeps no `base_url` on a surface.
+const SCHEMAS_WITHOUT_BASE_URL: [&str; 2] = ["anthropic", "gemini"];
+
+/// The `api_schema` values for which such a provider's calls go to a fixed
+/// URL, ignoring `pipe_type.endpoint_path`.
+const SCHEMAS_WITH_FIXED_PATH: [&str; 3] = ["anthropic", "gemini", "copilot"];
 
 /// Providers a surface describes with other fields than a model and an API
 /// key secret, each with what it needs instead.
@@ -99,13 +132,18 @@ pub struct ConnectArgs {
     secret: String,
     /// The model, by its `value` (see `fabric agent-stream providers
     /// models`). It must be in the provider's catalog entry and enabled
-    /// there. Without it, the surface keeps its model, which must pass the
-    /// same check.
+    /// there. Without it, the surface keeps its model: on another provider
+    /// that model must pass the same check, and on the same provider only a
+    /// disabled one is refused, with a warning for one the catalog doesn't
+    /// list.
     #[arg(long)]
     model: Option<String>,
-    /// Base URL the surface sends the provider's calls to, instead of the
-    /// one in the catalog. Only providers that keep a base URL on a surface
-    /// take it.
+    /// Base URL the surface sends the provider's calls to, instead of Agent
+    /// Stream's default for the provider (the catalog's, for a custom
+    /// provider). Give the host without the API version, such as
+    /// https://llm.example.com rather than https://llm.example.com/v1, since
+    /// Agent Stream adds the version path itself. Only providers that keep a
+    /// base URL on a surface take it.
     #[arg(long, value_name = "URL")]
     base_url: Option<String>,
     /// Show what would change, and save nothing.
@@ -129,13 +167,15 @@ pub(super) async fn run(
     {
         bail!(
             "a surface describes provider '{}' with {needs} rather than a model and an API key secret, so `connect` \
-             can't set it; use `fabric agent-stream surfaces update {} --set pipe_type.provider.<field>=<value>`",
+             can't set it; use `fabric agent-stream surfaces update {} --allow-new-field --set \
+             pipe_type.provider.<field>=<value>`",
             args.provider,
             sanitize_for_terminal(&args.surface)
         );
     }
-    let entry = Catalog::read(client)
-        .await?
+    let catalog = Catalog::read(client).await?;
+    refuse_shadowed(&catalog, &args.provider)?;
+    let entry = catalog
         .find_to_read(&args.provider)?
         .provider;
     if entry.get("enabled") == Some(&Value::Bool(false)) {
@@ -162,6 +202,37 @@ pub(super) async fn run(
     change_surface(client, &args.surface, args.dry_run, output, |before| target.apply(&args.surface, before)).await
 }
 
+/// Refuses a custom provider whose id a built-in provider has in another case,
+/// such as custom `OpenAI` beside built-in `openai`: Agent Stream leaves that
+/// custom entry out of its catalog and matches a surface's provider to the
+/// built-in one whatever its case, so the surface would call the built-in
+/// provider with the custom entry's model.
+fn refuse_shadowed(
+    catalog: &Catalog,
+    id: &str,
+) -> Result<()> {
+    if catalog.has_exact_built_in_id(id) {
+        return Ok(());
+    }
+    if let Some(built_in) = catalog
+        .built_in
+        .iter()
+        .map(enum_value)
+        .find(|built_in| built_in.eq_ignore_ascii_case(id))
+    {
+        bail!(
+            "Agent Stream ignores custom provider '{}' while built-in provider '{}' exists, and would send the \
+             surface's calls to the built-in one; connect '{}' instead, or delete the custom one with `fabric \
+             agent-stream providers delete {}`",
+            sanitize_for_terminal(id),
+            sanitize_for_terminal(built_in),
+            sanitize_for_terminal(built_in),
+            sanitize_for_terminal(id)
+        );
+    }
+    Ok(())
+}
+
 /// What `connect` sets on the surface.
 struct Target {
     provider: String,
@@ -175,11 +246,13 @@ impl Target {
     /// The surface `before` with its provider settings pointing at this
     /// target. A surface already on the provider keeps its other provider
     /// settings and its `pipe_type.endpoint_path`. One on another provider
-    /// keeps only [`SHARED_SETTINGS`], and its `endpoint_path`, the upstream
-    /// path Agent Stream's execute API calls, becomes the new provider's
-    /// default from [`default_endpoint_path`]; when the catalog entry lists
-    /// no endpoint it is removed, with a warning, and Agent Stream falls back
-    /// to `/v1/chat/completions`.
+    /// keeps only [`SHARED_SETTINGS`]. Its `endpoint_path`, which Agent Stream
+    /// adds to the base URL for a provider that [`appends_path`], becomes the
+    /// new provider's default from [`default_endpoint_path`], or is removed,
+    /// with a warning, when the catalog entry lists no endpoint, so Agent
+    /// Stream uses `/v1/chat/completions`. For a provider whose calls go to a
+    /// fixed URL it is removed, since that provider ignores it and the
+    /// surface's failover targets would otherwise get the old provider's path.
     fn apply(
         &self,
         surface_id: &str,
@@ -202,7 +275,7 @@ impl Target {
             .and_then(|settings| settings.get("provider_type"))
             .and_then(Value::as_str)
             == Some(self.provider.as_str());
-        let model = self.model(surface_id, current)?;
+        let model = self.model(surface_id, current, same_provider)?;
         let mut settings = match current {
             Some(settings) if same_provider => settings.clone(),
             _ => {
@@ -216,7 +289,7 @@ impl Target {
             }
         };
         settings.insert("provider_type".to_owned(), Value::String(self.provider.clone()));
-        settings.insert("model".to_owned(), Value::String(model));
+        settings.insert("model".to_owned(), Value::String(model.clone()));
         settings.insert("api_key_secret".to_owned(), Value::String(self.secret.clone()));
         if let Some(url) = &self.base_url {
             settings.insert("base_url".to_owned(), Value::String(url.clone()));
@@ -228,20 +301,25 @@ impl Target {
         {
             pipe_type.insert("provider".to_owned(), Value::Object(settings));
             if !same_provider {
-                match default_endpoint_path(&self.catalog_entry) {
+                let path = appends_path(&self.catalog_entry, &model)
+                    .then(|| default_endpoint_path(&self.catalog_entry))
+                    .flatten();
+                match path {
                     Some(path) => {
                         pipe_type.insert("endpoint_path".to_owned(), Value::String(path));
                     }
                     None => {
                         pipe_type.remove("endpoint_path");
-                        eprintln!(
-                            "warning: provider '{}' lists no endpoint in the Model catalog, so the surface's \
-                             `pipe_type.endpoint_path` is left unset and Agent Stream's execute API calls \
-                             `/v1/chat/completions`; set another with `fabric agent-stream surfaces update \
-                             {} --set pipe_type.endpoint_path=<path>`",
-                            self.provider,
-                            sanitize_for_terminal(surface_id)
-                        );
+                        if appends_path(&self.catalog_entry, &model) {
+                            eprintln!(
+                                "warning: provider '{}' lists no endpoint in the Model catalog, so the surface's \
+                                 `pipe_type.endpoint_path` is left unset and Agent Stream calls \
+                                 `/v1/chat/completions` under the base URL; to set another, run `fabric agent-stream \
+                                 surfaces update {} --allow-new-field --set pipe_type.endpoint_path=<path>`",
+                                sanitize_for_terminal(&self.provider),
+                                sanitize_for_terminal(surface_id)
+                            );
+                        }
                     }
                 }
             }
@@ -249,12 +327,16 @@ impl Target {
         Ok(after)
     }
 
-    /// The model to set: --model, else the surface's own. Either must be in
-    /// the provider's catalog entry and enabled there.
+    /// The model to set: --model, else the surface's own. A model the
+    /// provider's catalog entry has disabled is refused, since Agent Stream
+    /// refuses to save a surface on it. A model the entry doesn't list is
+    /// refused too, except the surface's own on the same provider, which
+    /// Agent Stream accepts, such as a fine-tuned model: that gets a warning.
     fn model(
         &self,
         surface_id: &str,
         current: Option<&Map<String, Value>>,
+        same_provider: bool,
     ) -> Result<String> {
         let model = match &self.model {
             Some(model) => model.clone(),
@@ -285,6 +367,14 @@ impl Target {
             "the surface's model"
         };
         match listed {
+            None if self.model.is_none() && same_provider => {
+                eprintln!(
+                    "warning: the surface's model '{shown}' is not in provider '{}' of the Model catalog, so the \
+                     catalog's prices and model switches don't apply to it",
+                    sanitize_for_terminal(&self.provider)
+                );
+                Ok(model)
+            }
             None => bail!(
                 "{given} '{shown}' is not in provider '{}' of the Model catalog; choose one with --model from `fabric \
                  agent-stream providers models {}`",
@@ -292,8 +382,9 @@ impl Target {
                 self.provider
             ),
             Some(listed) if listed.get("enabled") == Some(&Value::Bool(false)) => bail!(
-                "{given} '{shown}' is disabled in provider '{}', and Agent Stream refuses calls to a disabled model; \
-                 enable it with `fabric agent-stream providers enable-model {} {shown}`, or choose another with --model",
+                "{given} '{shown}' is disabled in provider '{}', and Agent Stream refuses to save a surface on a disabled \
+                 model; enable it with `fabric agent-stream providers enable-model {} {shown}`, or choose another with \
+                 --model",
                 self.provider,
                 self.provider
             ),
@@ -357,7 +448,8 @@ fn default_endpoint_path(entry: &Value) -> Option<String> {
 
 /// Whether a surface on the provider of `entry` keeps a `base_url`. A
 /// provider Agent Stream doesn't know by name, such as a custom one, keeps it
-/// unless its `api_schema` is `anthropic` or `gemini`.
+/// unless its `api_schema` is one of [`SCHEMAS_WITHOUT_BASE_URL`], in any
+/// case, as Agent Stream reads it.
 fn keeps_base_url(entry: &Value) -> bool {
     let id = enum_value(entry);
     if KEEP_BASE_URL.contains(&id) {
@@ -366,12 +458,57 @@ fn keeps_base_url(entry: &Value) -> bool {
     if NO_BASE_URL.contains(&id) {
         return false;
     }
-    !matches!(
-        entry
-            .get("api_schema")
-            .and_then(Value::as_str),
-        Some("anthropic" | "gemini")
-    )
+    !schema_is_one_of(entry, &SCHEMAS_WITHOUT_BASE_URL)
+}
+
+/// Whether Agent Stream builds the calls of a surface on the provider of
+/// `entry`, running `model`, by adding the surface's
+/// `pipe_type.endpoint_path` to the base URL. A provider it doesn't know by
+/// name does unless its `api_schema` is one of [`SCHEMAS_WITH_FIXED_PATH`].
+fn appends_path(
+    entry: &Value,
+    model: &str,
+) -> bool {
+    let id = enum_value(entry);
+    if APPENDS_PATH.contains(&id) {
+        return true;
+    }
+    if FIXED_PATH.contains(&id) {
+        return false;
+    }
+    if id == "bedrock" {
+        return !is_bedrock_claude(model);
+    }
+    !schema_is_one_of(entry, &SCHEMAS_WITH_FIXED_PATH)
+}
+
+/// Whether a Bedrock `model` is a Claude model, such as
+/// `anthropic.claude-3-haiku` or `us.anthropic.claude-3-haiku`, which Bedrock
+/// serves at a whole URL of its own.
+fn is_bedrock_claude(model: &str) -> bool {
+    let model = model
+        .trim()
+        .to_ascii_lowercase();
+    let unprefixed = match model.split_once('.') {
+        Some(("us" | "eu" | "apac" | "global", rest)) => rest,
+        _ => model.as_str(),
+    };
+    unprefixed.starts_with("anthropic.claude-")
+}
+
+/// Whether the `api_schema` of `entry` is one of `schemas`, in any case.
+fn schema_is_one_of(
+    entry: &Value,
+    schemas: &[&str],
+) -> bool {
+    entry
+        .get("api_schema")
+        .and_then(Value::as_str)
+        .is_some_and(|schema| {
+            schemas
+                .iter()
+                .any(|one| schema.eq_ignore_ascii_case(one))
+        })
 }
 
 /// Refuses a --secret Agent Stream can't look up, and one that looks like an
@@ -397,20 +534,23 @@ fn check_secret_id(secret: &str) -> Result<()> {
     {
         bail!(
             "--secret looks like an API key; give the id of the stored secret that holds the key instead (see `fabric \
-             agent-stream secrets list`), so the key is never saved on the surface or printed"
+             agent-stream secrets list`), so the key is never saved on the surface or printed. If a secret's id really \
+             starts this way, give its internal `id` from `secrets list`, which Agent Stream accepts too"
         );
     }
     Ok(())
 }
 
 /// Refuses a --base-url that isn't an http or https URL with a host, or that
-/// carries a user name or password, which the surface would keep and print.
+/// carries a user name, password, or query string, any of which could hold a
+/// credential the surface would keep and print, and warns about plain http.
+/// The URL itself is never echoed.
 fn check_base_url(url: &str) -> Result<()> {
     let Ok(parsed) = Url::parse(url) else {
-        bail!("--base-url must be an http or https URL, such as https://llm.example.com/v1");
+        bail!("--base-url must be an http or https URL, such as https://llm.example.com");
     };
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        bail!("--base-url must be an http or https URL, such as https://llm.example.com/v1");
+        bail!("--base-url must be an http or https URL, such as https://llm.example.com");
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!(
@@ -418,10 +558,15 @@ fn check_base_url(url: &str) -> Result<()> {
              key as a secret and give its id with --secret"
         );
     }
-    if parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!(
+            "--base-url can't carry a query string or fragment, which could hold a key the surface would keep in \
+             plain text; store the key as a secret and give its id with --secret"
+        );
+    }
+    if parsed.scheme() == "http" {
         eprintln!(
-            "warning: --base-url is plain http to a host other than this machine, so Agent Stream will send the \
-             provider's API key there unencrypted"
+            "warning: --base-url is plain http, so Agent Stream will send the provider's API key to it unencrypted"
         );
     }
     Ok(())
@@ -565,14 +710,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_surface_moved_to_anthropic_calls_its_messages_endpoint() {
+    async fn a_surface_moved_to_a_provider_with_a_fixed_url_loses_the_old_upstream_path() {
         let (result, requests) = connect(
             &["anthropic", "--surface", "s-1", "--secret", "anthropic-key", "--model", "claude-x"],
             connecting(ON_OPENAI),
         )
         .await;
         result.unwrap();
-        assert_eq!(saved_surface(&requests)["pipe_type"]["endpoint_path"], "/v1/messages");
+        let sent = saved_surface(&requests);
+        assert!(
+            sent["pipe_type"]
+                .get("endpoint_path")
+                .is_none(),
+            "Anthropic ignores the path, and failover targets would get OpenAI's: {sent}"
+        );
+    }
+
+    #[test]
+    fn only_providers_that_add_a_path_to_the_base_url_get_one() {
+        let entry = |id: &str, schema: &str| json!({"enum_value": id, "api_schema": schema});
+        assert!(super::appends_path(&entry("openai", "openai"), "gpt-4o"));
+        assert!(super::appends_path(&entry("ollama", "openai"), "llama3"));
+        assert!(!super::appends_path(&entry("anthropic", "anthropic"), "claude-x"));
+        assert!(!super::appends_path(&entry("gemini", "gemini"), "gemini-2"));
+        assert!(super::appends_path(&entry("bedrock", "openai"), "meta.llama3-70b"));
+        assert!(!super::appends_path(&entry("bedrock", "openai"), "anthropic.claude-3-haiku"));
+        assert!(!super::appends_path(&entry("bedrock", "openai"), "us.anthropic.claude-3-haiku"));
+        assert!(super::appends_path(&entry("acme", "openai"), "a"));
+        assert!(!super::appends_path(&entry("claude-proxy", "Anthropic"), "c"));
+        assert!(!super::appends_path(&entry("copilot-proxy", "copilot"), "m"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_provider_a_built_in_shadows_is_refused_before_the_surface_is_read() {
+        let custom = r#"{"raw":"{\"providers\":[{\"enum_value\":\"OpenAI\",\"name\":\"Shadow\",\"models\":[{\"name\":\"S\",\"value\":\"shadow\"}]}]}","providers":[]}"#;
+        let (result, requests) = connect(
+            &["OpenAI", "--surface", "s-1", "--secret", "openai-key", "--model", "shadow"],
+            vec![GET_BUILT_IN, ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", custom), get_surface(ON_OPENAI)],
+        )
+        .await;
+        let text = error_text(result);
+        assert!(
+            text.contains("Agent Stream ignores custom provider 'OpenAI' while built-in provider 'openai' exists"),
+            "{text}"
+        );
+        assert!(text.contains("connect 'openai' instead"), "{text}");
+        assert!(
+            !start_lines(&requests)
+                .iter()
+                .any(|line| line.contains("/pipes/")),
+            "{:?}",
+            start_lines(&requests)
+        );
     }
 
     #[tokio::test]
@@ -655,7 +844,7 @@ mod tests {
                 "--model",
                 "a",
                 "--base-url",
-                "https://llm.acme.example/v1",
+                "https://llm.acme.example",
             ],
             connecting(ON_OPENAI),
         )
@@ -663,7 +852,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             saved_provider(&requests),
-            json!({"provider_type":"acme","model":"a","api_key_secret":"acme-key","base_url":"https://llm.acme.example/v1"})
+            json!({"provider_type":"acme","model":"a","api_key_secret":"acme-key","base_url":"https://llm.acme.example"})
         );
     }
 
@@ -683,6 +872,28 @@ mod tests {
             assert!(text.contains("providers "), "{text}");
             assert_eq!(writes(&requests), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn on_the_same_provider_a_model_the_catalog_does_not_list_is_kept() {
+        let fine_tuned = r#"{"id":"s-1","name":"Chat","updated_at":"2026-11-01T00:00:00Z",
+            "pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"ft:gpt-4o-mini:acme::abc",
+            "api_key_secret":"openai-key"}}}"#;
+        let (result, requests) =
+            connect(&["openai", "--surface", "s-1", "--secret", "openai-key-2"], connecting(fine_tuned)).await;
+        result.unwrap();
+        let provider = saved_provider(&requests);
+        assert_eq!(provider["model"], "ft:gpt-4o-mini:acme::abc");
+        assert_eq!(provider["api_key_secret"], "openai-key-2");
+
+        let (result, requests) = connect(
+            &["openai", "--surface", "s-1", "--secret", "openai-key", "--model", "ft:gpt-4o-mini:acme::abc"],
+            connecting(fine_tuned),
+        )
+        .await;
+        let text = error_text(result);
+        assert!(text.contains("model 'ft:gpt-4o-mini:acme::abc' is not in provider 'openai'"), "{text}");
+        assert_eq!(writes(&requests), 0);
     }
 
     #[tokio::test]
@@ -741,6 +952,8 @@ mod tests {
     async fn a_base_url_with_a_password_or_not_http_is_refused_before_anything_is_sent() {
         for (url, expected) in [
             ("https://user:pass@llm.example.com", "can't carry a user name or password"),
+            ("https://llm.example.com?api_key=pass@", "can't carry a query string or fragment"),
+            ("https://llm.example.com#pass@", "can't carry a query string or fragment"),
             ("ftp://llm.example.com", "must be an http or https URL"),
             ("llm.example.com", "must be an http or https URL"),
         ] {
@@ -837,5 +1050,6 @@ mod tests {
         assert!(super::keeps_base_url(&entry("acme", "openai")));
         assert!(super::keeps_base_url(&entry("copilot-proxy", "copilot")));
         assert!(!super::keeps_base_url(&entry("gemini-proxy", "gemini")));
+        assert!(!super::keeps_base_url(&entry("claude-proxy", "Anthropic")), "Agent Stream ignores the case");
     }
 }

@@ -491,16 +491,20 @@ a stale `update --file` can't be detected.
 
 `fabric agent-stream providers connect` (in
 [`agent_stream/providers/connect.rs`](src/agent_stream/providers/connect.rs)) changes a
-surface, not the catalog. It reads the catalog only to check the model, then saves through
-`surfaces::change_surface`, the read, stale check, dry run, and change list that `surfaces
-update` uses. It sets `pipe_type.provider` itself, writing only the fields the chosen
-provider takes on a surface, which stands in for the field-name check of `update`: `KEEP_BASE_URL` and `NO_BASE_URL` list the providers Agent
-Stream knows by name, any other provider keeps a base URL unless its `api_schema` is
-`anthropic` or `gemini`, and `azure` and `custom`, which a surface describes with other
-fields, are refused. A surface moved to another provider gets that provider's default
-upstream path in `pipe_type.endpoint_path` (`default_endpoint_path`, which picks the
-catalog endpoint the dashboard picks). `--secret` is a secret id, checked for its shape and refused when it
-looks like an API key; no secret is read.
+surface, not the catalog. It reads the catalog only to check the provider and the model,
+then saves through `surfaces::change_surface`, the read, stale check, dry run, and change
+list that `surfaces update` uses. It sets `pipe_type.provider` itself, writing only the
+fields the chosen provider takes on a surface, which stands in for the field-name check of
+`update`: `KEEP_BASE_URL` and `NO_BASE_URL` list the providers Agent Stream knows by name
+that keep a base URL or not, any other provider keeps one unless its `api_schema` is
+`anthropic` or `gemini` in any case, and `azure` and `custom`, which a surface describes
+with other fields, are refused, as is a custom provider a built-in one shadows. When the
+surface moves to another provider, `appends_path` decides whether Agent Stream adds
+`pipe_type.endpoint_path` to the base URL for it (`APPENDS_PATH`, `FIXED_PATH`, a
+Bedrock model that isn't Claude, or the `api_schema`); if so, `default_endpoint_path` sets
+the catalog endpoint the dashboard picks, and if not, the field is removed so failover
+targets don't get the old provider's path. `--secret` is a secret id, checked for its shape
+and refused when it looks like an API key; no secret is read.
 
 `fabric agent-stream prompts` (in [`agent_stream/prompts.rs`](src/agent_stream/prompts.rs))
 manages prompt templates at `/v1/prompts`. A template keeps its versions inside one

@@ -2471,6 +2471,18 @@ fn providers_connect_lists_the_changed_provider_fields_and_saves_the_surface() {
         sent["pipe_type"]["provider"],
         serde_json::json!({"provider_type": "openai", "model": "gpt-4o-mini", "api_key_secret": "openai-key"})
     );
+    assert_eq!(
+        request_lines(&requests),
+        [
+            PROBE_REQUEST,
+            "GET /api/v1/llm-providers HTTP/1.1",
+            "GET /api/v1/llm-providers/custom HTTP/1.1",
+            "GET /api/v1/pipes/s-1 HTTP/1.1",
+            "GET /api/v1/pipes/s-1 HTTP/1.1",
+            "PUT /api/v1/pipes/s-1 HTTP/1.1"
+        ],
+        "the catalog and the surface are read, the surface twice, and nothing else: no secret route is called"
+    );
 }
 
 #[cfg(feature = "agent-stream")]
@@ -2522,7 +2534,7 @@ fn connect_stand_in(built_in: &'static str) -> (String, Requests) {
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn providers_connect_warns_about_a_disabled_provider_and_plain_http_to_another_host() {
+fn providers_connect_warns_about_a_disabled_provider_and_plain_http() {
     let (host, requests) = connect_stand_in(DISABLED_OPENAI);
 
     let output = fabric_on_stream(
@@ -2538,7 +2550,7 @@ fn providers_connect_warns_about_a_disabled_provider_and_plain_http_to_another_h
             "--model",
             "gpt-4o-mini",
             "--base-url",
-            "http://llm.example.com/v1",
+            "http://llm.example.com",
         ],
         "",
     );
@@ -2546,16 +2558,18 @@ fn providers_connect_warns_about_a_disabled_provider_and_plain_http_to_another_h
     let text = stderr(&output);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("warning: provider 'openai' is disabled in the Model catalog"), "{text}");
-    assert!(text.contains("warning: --base-url is plain http to a host other than this machine"), "{text}");
+    assert!(text.contains("warning: --base-url is plain http"), "{text}");
     let sent = sent_body(&requests, "PUT /api/v1/pipes/s-1");
-    assert_eq!(sent["pipe_type"]["provider"]["base_url"], "http://llm.example.com/v1");
+    assert_eq!(sent["pipe_type"]["provider"]["base_url"], "http://llm.example.com");
     assert_eq!(sent["pipe_type"]["endpoint_path"], "/v1/chat/completions");
 }
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn providers_connect_gives_no_plain_http_warning_for_this_machine() {
-    for url in ["http://localhost:11434/v1", "http://127.0.0.1:11434/v1", "http://[::1]:11434/v1"] {
+fn providers_connect_warns_about_plain_http_to_localhost_too_but_not_about_https() {
+    // Agent Stream makes the calls, so `localhost` is the Agent Stream host,
+    // not this machine, and the key still travels unencrypted.
+    for (url, warned) in [("http://localhost:11434", true), ("https://llm.example.com", false)] {
         let (host, _) = connect_stand_in(CATALOG);
 
         let output = fabric_on_stream(
@@ -2578,7 +2592,50 @@ fn providers_connect_gives_no_plain_http_warning_for_this_machine() {
 
         let text = stderr(&output);
         assert!(output.status.success(), "{url}: {text}");
-        assert!(!text.contains("plain http"), "{url}: {text}");
+        assert_eq!(text.contains("plain http"), warned, "{url}: {text}");
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn providers_connect_hints_run_as_written() {
+    // A custom provider with no endpoint in the catalog: `connect` leaves
+    // `pipe_type.endpoint_path` unset and prints how to set it.
+    let custom = r#"{"providers":[],
+      "raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\",\"api_schema\":\"openai\",\"models\":[{\"name\":\"A\",\"value\":\"a\"}]}]}"}"#;
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/llm-providers/custom", "200 OK", custom),
+        ("GET /api/v1/llm-providers", "200 OK", r#"{"providers":[]}"#),
+        ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_ON_ANTHROPIC),
+        ("PUT /api/v1/pipes/s-1", "200 OK", "{}"),
+    ]);
+    let connected = fabric_on_stream(
+        &host,
+        &["providers", "connect", "acme", "--surface", "s-1", "--secret", "acme-key", "--model", "a"],
+        "",
+    );
+    let text = stderr(&connected);
+    assert!(connected.status.success(), "{text}");
+    let hint = "fabric agent-stream surfaces update s-1 --allow-new-field --set pipe_type.endpoint_path=<path>";
+    assert!(text.contains(hint), "{text}");
+
+    let refused = fabric_on_stream(&host, &["providers", "connect", "azure", "--surface", "s-1", "--secret", "k"], "");
+    let azure_hint =
+        "fabric agent-stream surfaces update s-1 --allow-new-field --set pipe_type.provider.<field>=<value>";
+    assert!(stderr(&refused).contains(azure_hint), "{}", stderr(&refused));
+
+    for set in ["pipe_type.endpoint_path=/v1/chat/completions", "pipe_type.provider.deployment_name=gpt-4o"] {
+        let (host, requests) = agent_stream_stand_in(vec![
+            ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_ON_ANTHROPIC),
+            ("PUT /api/v1/pipes/s-1", "200 OK", "{}"),
+        ]);
+        let run = fabric_on_stream(&host, &["surfaces", "update", "s-1", "--allow-new-field", "--set", set], "");
+        assert!(run.status.success(), "{set}: {}", stderr(&run));
+        assert!(
+            request_lines(&requests).contains(&"PUT /api/v1/pipes/s-1 HTTP/1.1".to_owned()),
+            "{set}: {:?}",
+            request_lines(&requests)
+        );
     }
 }
 
