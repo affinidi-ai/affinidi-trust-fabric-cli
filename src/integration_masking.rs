@@ -89,7 +89,9 @@ const COUNT_WORDS: &[&str] = &["max", "min", "num", "count", "limit", "total"];
 
 /// Keys that describe a credential rather than hold it, such as the `type`
 /// and `header` of an `api_key` object, the `client_id` and `token_url` of an
-/// OAuth client, or the `kid` of a JWK. A key matches when its [`key_parts`]
+/// OAuth client, or the `kid` of a JWK. A bare `id` is not one, because
+/// under a `token` or `auth` key it can hold the token itself, as the `id` of
+/// an OpenStack Keystone `token` does. A key matches when its [`key_parts`]
 /// joined by `_` equal one, so `clientId` and `CLIENT_ID` match `client_id`.
 /// Below a credential-looking key, a number under one is kept, and so is a
 /// string unless [`is_secret_text`] counts it.
@@ -105,7 +107,6 @@ const CREDENTIAL_DESCRIPTION_KEYS: &[&str] = &[
     "alg",
     "format",
     "encoding",
-    "id",
     "kid",
     "key_id",
     "client_id",
@@ -824,7 +825,12 @@ fn is_secret_text(text: &str) -> bool {
 /// [`is_integration_credential_header`] counts and whose value holds a
 /// secret, such as `Authorization: Bearer abc` or `X-Api-Key: abc`. The name
 /// is made of letters, digits, `-`, and `_`, so a URL or an address is not
-/// one. A value that is empty or only `${VARIABLE}` placeholders, after an
+/// one. A line with no white space after the colon counts only when its
+/// value starts with a `Bearer` or `Basic` scheme, or its name holds a `-`
+/// and its value is not a port of 1 to 5 digits, so `X-Auth-Token:abc` and
+/// `Authorization:Bearer abc` are one, while a `host:port` such as
+/// `keycloak:8080` or `kafka-auth:9092`, and a `topic:subject` such as
+/// `session:events`, are not. A value that is empty or only `${VARIABLE}` placeholders, after an
 /// optional `Bearer` or `Basic` scheme, holds no secret, so a header name
 /// alone, `X-Api-Key:`, and `Authorization: Bearer ${TOKEN}` are not one.
 fn has_credential_header_line(text: &str) -> bool {
@@ -832,15 +838,23 @@ fn has_credential_header_line(text: &str) -> bool {
         .filter_map(|line| line.split_once(':'))
         .any(|(name, value)| {
             let name = name.trim();
+            let spaced = value.starts_with(char::is_whitespace);
             let value = value.trim();
-            let credential = value
+            let port = (1..=5).contains(&value.len())
+                && value
+                    .chars()
+                    .all(|character| character.is_ascii_digit());
+            let scheme_credential = value
                 .split_once(char::is_whitespace)
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
-                .map_or(value, |(_, credential)| credential);
+                .map(|(_, credential)| credential);
+            let compact_header = scheme_credential.is_some() || (name.contains('-') && !port);
+            let credential = scheme_credential.unwrap_or(value);
             !name.is_empty()
                 && name
                     .chars()
                     .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+                && (spaced || compact_header)
                 && is_integration_credential_header(name)
                 && holds_setting_secret(credential)
         })

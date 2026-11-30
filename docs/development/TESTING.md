@@ -10,7 +10,7 @@ which helpers to reuse.
 
 | Layer | Lives in | Covers | Needs |
 | --- | --- | --- | --- |
-| Unit | `#[cfg(test)] mod tests` inline in each file under [`src/`](../../src/) | A function, a type, or a whole command run through `dispatch_with` against a local scripted server | Nothing |
+| Unit | `#[cfg(test)] mod tests` inline in each file under [`src/`](../../src/), or in `<module>/tests.rs` for a large module | A function, a type, or a whole command run through `dispatch_with` against a local scripted server | Nothing |
 | Integration | [`tests/`](../../tests/) | The built `fabric` binary as a user runs it: arguments, environment, standard output, standard error, and exit status | Nothing beyond `cargo test`, which builds the binary |
 
 The crate is a binary with no library target, so unit tests compile into the binary's
@@ -39,7 +39,9 @@ request, or only the lookups you expect.
 
 ## Unit tests
 
-Inline, in the module they cover:
+Inline, in the module they cover, unless the module is large: then its tests may sit
+in `<module>/tests.rs`, declared from the module under `#[cfg(test)]`, as
+[`integration_masking`](../../src/integration_masking/tests.rs) does.
 
 ```rust
 #[cfg(test)]

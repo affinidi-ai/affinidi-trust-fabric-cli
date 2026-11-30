@@ -408,6 +408,8 @@ fn a_secret_shaped_value_gets_the_placeholder_under_any_key() {
         "redis0:6380,password=hunter2,ssl=True",
         "Authorization: Bearer sk_live_abc",
         "X-Api-Key: sk_live_abc",
+        "X-Api-Key: 12345",
+        "Authorization:Bearer sk_live_abc",
         "Accept: */*\nX-Auth-Token:abc",
     ];
     for text in values {
@@ -468,7 +470,11 @@ fn a_login_name_address_or_path_that_only_resembles_user_info_is_kept() {
         "header": "X-Api-Key",
         "empty_header": "X-Api-Key:",
         "templated_header": "Authorization: Bearer ${TOKEN}",
-        "time": "10:30"
+        "time": "10:30",
+        "brokers": "kafka-auth:9092",
+        "host": "keycloak:8080",
+        "smtp_host": "mail-auth:25",
+        "topic": "session:events"
     });
 
     let (kept, hidden) = hide_configuration(configuration.clone());
@@ -681,7 +687,6 @@ fn descriptive_fields_under_a_credential_are_kept_unless_shaped_like_one_and_a_u
     let (configuration, hidden) = hide_configuration(json!({
         "x": {
             "client_credentials": {
-                "id": "a-1",
                 "kid": "k-1",
                 "key_id": "k-2",
                 "clientId": "c-1",
@@ -704,7 +709,6 @@ fn descriptive_fields_under_a_credential_are_kept_unless_shaped_like_one_and_a_u
         json!({
             "x": {
                 "client_credentials": {
-                    "id": "a-1",
                     "kid": "k-1",
                     "key_id": "k-2",
                     "clientId": "c-1",
@@ -729,6 +733,40 @@ fn descriptive_fields_under_a_credential_are_kept_unless_shaped_like_one_and_a_u
             "configuration.x.auth.token_url",
             "configuration.x.client_credentials.client_secret",
             "configuration.x.client_credentials.username",
+        ],
+        "{hidden:?}"
+    );
+}
+
+#[test]
+fn a_bare_id_under_a_credential_is_masked_while_kid_key_id_and_client_id_are_kept() {
+    let (configuration, hidden) = hide_configuration(json!({
+        "a": {"token": {"id": "t-1"}},
+        "x": {
+            "token": {"id": "gAAAAABkKeystoneToken"},
+            "auth": {"id": "ghp_abc"},
+            "api_key": {"id": "sk_live_abc", "kid": "k-1", "key_id": "k-2", "client_id": "c-1"}
+        }
+    }));
+
+    assert_eq!(
+        configuration,
+        json!({
+            "a": {"token": {"id": PUT_BACK}},
+            "x": {
+                "token": {"id": PUT_BACK},
+                "auth": {"id": PUT_BACK},
+                "api_key": {"id": PUT_BACK, "kid": "k-1", "key_id": "k-2", "client_id": "c-1"}
+            }
+        })
+    );
+    assert_eq!(
+        hidden.masked,
+        [
+            "configuration.a.token.id",
+            "configuration.x.api_key.id",
+            "configuration.x.auth.id",
+            "configuration.x.token.id",
         ],
         "{hidden:?}"
     );
