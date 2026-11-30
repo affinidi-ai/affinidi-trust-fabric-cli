@@ -88,13 +88,11 @@ const COUNT_KEY_PARTS: &[&str] = &["tokens", "keys"];
 const CREDENTIAL_DESCRIPTION_KEYS: &[&str] =
     &["type", "kind", "scheme", "header", "header_name", "name", "in", "algorithm", "alg", "format", "encoding"];
 
-/// URL query parameters that carry a credential although their name does
-/// not look like one, such as the `sig` of a shared access signature.
-const SECRET_QUERY_PARAMETERS: &[&str] = &["sig", "signature"];
-
-/// `name=value` names in a connection string that carry its password, such
-/// as `Server=db;User Id=app;Password=hunter2` or `host=db password=hunter2`.
-const CONNECTION_STRING_PASSWORD_NAMES: &[&str] = &["password", "pwd"];
+/// Setting names, in a URL query or a connection string, that carry a
+/// credential although they do not look like one, such as the `sig` of a
+/// shared access signature, or the `SharedAccessSignature` setting of an
+/// Azure connection string.
+const SECRET_SETTING_NAMES: &[&str] = &["sig", "signature", "sharedaccesssignature"];
 
 /// URL schemes whose user info, when it has no password, is a login name
 /// rather than a token, such as the `git` in `ssh://git@host`.
@@ -612,18 +610,29 @@ fn key_parts(key: &str) -> Vec<String> {
     parts
 }
 
-/// The [`key_parts`] of `key` without the last ones that say how its value
-/// is written: one of [`KEY_ENCODING_PARTS`], a `v` followed by digits, or
-/// digits alone, keeping at least one part, so `signing_key_v2` and
-/// `hmac_key_hex` end in `key`.
+/// The [`key_parts`] of `key` without what says how its value is written:
+/// last parts that are one of [`KEY_ENCODING_PARTS`], a `v` followed by
+/// digits, or digits alone, keeping at least one part, and digits ending a
+/// last part that is not one of those, keeping its letters. So
+/// `signing_key_v2`, `hmac_key_hex`, and `key2` end in `key`, while
+/// `base64` and `v2` stay whole.
 fn meaningful_key_parts(key: &str) -> Vec<String> {
     let mut parts = key_parts(key);
-    while parts.len() > 1
-        && parts
-            .last()
-            .is_some_and(|last| is_encoding_part(last))
-    {
-        parts.pop();
+    while let Some(last) = parts.last_mut() {
+        if is_encoding_part(last) {
+            if parts.len() == 1 {
+                break;
+            }
+            parts.pop();
+        } else {
+            let letters = last
+                .trim_end_matches(|character: char| character.is_ascii_digit())
+                .len();
+            if letters == last.len() {
+                break;
+            }
+            last.truncate(letters);
+        }
     }
     parts
 }
@@ -710,14 +719,15 @@ fn is_secret_value(value: &Value) -> bool {
 /// Whether `text` holds a credential whatever key it sits under: a URL or
 /// `user:password@host` login carrying one ([`is_secret_url`]), a PEM private
 /// key, an `Authorization` value with the `Bearer` or `Basic` scheme, a
-/// connection string with a `Password=` or `Pwd=` part, or a URL whose query
-/// carries a credential, such as `?token=`, `&sig=`, or `&password=`.
+/// connection string with a credential setting, such as `Password=` or
+/// `AccountKey=`, or a URL whose query carries a credential, such as
+/// `?token=`, `&sig=`, or `&password=`.
 fn is_secret_text(text: &str) -> bool {
     let text = text.trim();
     is_secret_url(text)
         || is_private_key_pem(text)
         || is_authorization_credential(text)
-        || has_connection_string_password(text)
+        || has_connection_string_secret(text)
         || has_secret_query_parameter(text)
 }
 
@@ -756,13 +766,15 @@ fn holds_setting_secret(value: &str) -> bool {
 }
 
 /// Whether `text` is a connection string, its `name=value` settings split at
-/// `;` or white space, with a password setting
-/// ([`CONNECTION_STRING_PASSWORD_NAMES`], in any letter case), such as
-/// `Server=db;User Id=app;Password=hunter2`,
+/// `;` or white space, with a setting whose name [`is_secret_setting_name`]
+/// counts, such as `Server=db;User Id=app;Password=hunter2`, the Azure
+/// `AccountName=app;AccountKey=abc` or `SharedAccessKeyName=app;SharedAccessKey=abc`,
 /// `jdbc:sqlserver://db:1433;user=app;password=hunter2`, or the libpq
-/// `host=db user=app password=hunter2`. White space around an `=` belongs
-/// to its setting, so `PWD = hunter2` counts too.
-fn has_connection_string_password(text: &str) -> bool {
+/// `host=db user=app sslpassword=hunter2`. A setting name is made of
+/// letters, digits, `_`, `-`, and `.`, so a URL such as `https://h/in?token=`
+/// is left to [`has_secret_query_parameter`]. White space around an `=`
+/// belongs to its setting, so `PWD = hunter2` counts too.
+fn has_connection_string_secret(text: &str) -> bool {
     let mut settings = String::with_capacity(text.len());
     let mut after_equals = false;
     for character in text.chars() {
@@ -781,18 +793,16 @@ fn has_connection_string_password(text: &str) -> bool {
         .filter_map(|setting| setting.split_once('='))
         .any(|(name, value)| {
             let name = name.trim();
-            CONNECTION_STRING_PASSWORD_NAMES
-                .iter()
-                .any(|password| name.eq_ignore_ascii_case(password))
+            name.chars()
+                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+                && is_secret_setting_name(name)
                 && holds_setting_secret(value)
         })
 }
 
 /// Whether the query of `text`, after its first `?`, carries a credential:
-/// a parameter whose name [`is_integration_credential_key`] or
-/// [`looks_like_a_credential_key`] counts, or one of
-/// [`SECRET_QUERY_PARAMETERS`], such as `?token=`, `&key=`, `&sig=`, or
-/// `&password=`.
+/// a parameter whose name [`is_secret_setting_name`] counts, such as
+/// `?token=`, `&key=`, `&sig=`, or `&password=`.
 fn has_secret_query_parameter(text: &str) -> bool {
     let Some((_, query)) = text.split_once('?') else {
         return false;
@@ -804,13 +814,18 @@ fn has_secret_query_parameter(text: &str) -> bool {
     query
         .split(['&', ';'])
         .filter_map(|parameter| parameter.split_once('='))
-        .any(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            (SECRET_QUERY_PARAMETERS.contains(&lower.as_str())
-                || is_integration_credential_key(&lower)
-                || looks_like_a_credential_key(name))
-                && holds_setting_secret(value)
-        })
+        .any(|(name, value)| is_secret_setting_name(name) && holds_setting_secret(value))
+}
+
+/// Whether `name`, the name of a `name=value` setting in a URL query or a
+/// connection string, names a credential: one that
+/// [`is_integration_credential_key`] or [`looks_like_a_credential_key`]
+/// counts, or one of [`SECRET_SETTING_NAMES`], in any letter case.
+fn is_secret_setting_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SECRET_SETTING_NAMES.contains(&lower.as_str())
+        || is_integration_credential_key(&lower)
+        || looks_like_a_credential_key(name)
 }
 
 /// Whether `text` is a URL whose user info holds a secret, such as
@@ -1171,13 +1186,19 @@ pub(crate) mod tests {
             "publicKeys": ["pk-1"],
             "partition_key": "user_id",
             "partition_key_v2": "tenant_id",
+            "partition_key2": "region",
+            "public_key2": "ssh-ed25519 AAAB",
             "routing_key": "alerts.high",
             "prompt_cache_key": "agent-1",
             "keyword": "deploy",
             "monkey": "george",
             "key_id": "kid-1",
             "auth_type": "sasl",
-            "certificate_pem": "-----BEGIN CERTIFICATE-----"
+            "certificate_pem": "-----BEGIN CERTIFICATE-----",
+            "http2": "enabled",
+            "s3": "bucket-1",
+            "ipv4": "10.0.0.1",
+            "sha256": "9f86d081"
         });
         let mut value = json!({"id": "in-1", "configuration": configuration});
 
@@ -1245,7 +1266,12 @@ pub(crate) mod tests {
             "hmac_key_hex": "0a1b",
             "token_2": "t-3",
             "public_key_passphrase": "p-4",
-            "public_jwt": "eyJ0"
+            "public_jwt": "eyJ0",
+            "key1": "k-19",
+            "key2": "k-20",
+            "password2": "p-5",
+            "apiKey2": "a-4",
+            "secret1": "s-2"
         }));
 
         assert_eq!(
@@ -1286,7 +1312,12 @@ pub(crate) mod tests {
                 "hmac_key_hex": PUT_BACK,
                 "token_2": PUT_BACK,
                 "public_key_passphrase": PUT_BACK,
-                "public_jwt": PUT_BACK
+                "public_jwt": PUT_BACK,
+                "key1": PUT_BACK,
+                "key2": PUT_BACK,
+                "password2": PUT_BACK,
+                "apiKey2": PUT_BACK,
+                "secret1": PUT_BACK
             })
         );
         assert!(hidden.removed.is_empty(), "{hidden:?}");
@@ -1304,6 +1335,10 @@ pub(crate) mod tests {
         assert_eq!(meaningful_key_parts("private_key_pem"), ["private", "key"]);
         assert_eq!(meaningful_key_parts("v2"), ["v2"]);
         assert_eq!(meaningful_key_parts("version"), ["version"]);
+        assert_eq!(meaningful_key_parts("apiKey2"), ["api", "key"]);
+        assert_eq!(meaningful_key_parts("signing_key2_hex"), ["signing", "key"]);
+        assert_eq!(meaningful_key_parts("base64"), ["base64"]);
+        assert_eq!(meaningful_key_parts("sha256"), ["sha"]);
     }
 
     #[test]
@@ -1319,6 +1354,11 @@ pub(crate) mod tests {
             "host=db user=app password=hunter2",
             "host=db\tuser=app\npassword = hunter2",
             "jdbc:sqlserver://db:1433;user=app;password=hunter2",
+            "DefaultEndpointsProtocol=https;AccountName=app;AccountKey=abc==;EndpointSuffix=core.windows.net",
+            "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=abc=",
+            "host=db user=app sslmode=verify-full sslpassword=hunter2",
+            "BlobEndpoint=https://a.blob.core.windows.net/;SharedAccessSignature=sv=2020-08-04&ss=b&sig=abc%3D",
+            "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessSignature=SharedAccessSignature sr=x&sig=abc&se=1&skn=n",
             "https://hooks.example.com/in?token=abc",
             "https://store.example.com/blob?sv=2024&sig=abc%3D",
             "https://hooks.example.com/in?user=app&password=hunter2#top",
@@ -1371,6 +1411,9 @@ pub(crate) mod tests {
             "broker_url": "jdbc:postgresql://${DB_USER}:${DB_PASSWORD}@db/app",
             "dsn": "Server=db;Password=${DB_PASSWORD}",
             "libpq": "host=db user=app password=${DB_PASSWORD} sslmode=require",
+            "storage": "DefaultEndpointsProtocol=https;AccountName=app;EndpointSuffix=core.windows.net",
+            "bus": "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey",
+            "sql": "Server=db;User Id=app;Database=orders",
             "note": "Bearer ${TOKEN}",
             "plan": "basic",
             "query": "https://hooks.example.com/in?token=${TOKEN}&sig="
