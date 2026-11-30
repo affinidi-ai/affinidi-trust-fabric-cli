@@ -17,6 +17,7 @@ use crate::{
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
+    integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
     product::{self, Given, Product},
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
@@ -2256,6 +2257,13 @@ pub(crate) enum SharedCommand {
         command: DelegationVaultCommand,
         ask_first: bool,
     },
+    /// Agent Stream answers integrations in its own model, so a
+    /// secret-looking `configuration` value that appears is hidden, with a
+    /// note.
+    Integrations {
+        command: SharedIntegrationCommand,
+        ask_first: bool,
+    },
     Audit(AuditCommand),
     Metrics(MetricsCommand),
     Logs(LogsCommand),
@@ -2496,6 +2504,12 @@ impl SharedCommand {
                 "JWT verification strategy",
                 entity_path(JWT_STRATEGIES_PATH, id),
             )),
+            Self::Integrations {
+                command: SharedIntegrationCommand::Crud(CrudCommand::Delete { id }),
+                ask_first: true,
+            } => {
+                Some(Confirmation::delete(id, "Delete integration", "Integration", entity_path(INTEGRATIONS_PATH, id)))
+            }
             Self::DelegationVault {
                 command: DelegationVaultCommand::Revoke { id },
                 ask_first: true,
@@ -2609,6 +2623,21 @@ async fn run_shared_command(
         SharedCommand::CredentialProviders { command, .. } => Command::CredentialProviders { command },
         SharedCommand::JwtVerificationStrategies { command, .. } => Command::JwtVerificationStrategies { command },
         SharedCommand::DelegationVault { command, .. } => Command::DelegationVault { command },
+        SharedCommand::Integrations { command, .. } => match command {
+            SharedIntegrationCommand::Crud(command) => Command::Integrations { command },
+            SharedIntegrationCommand::Config => {
+                let value = client
+                    .request(Method::GET, INTEGRATIONS_CONFIG_PATH, None)
+                    .await?;
+                return print_value(&value, output);
+            }
+            SharedIntegrationCommand::RuntimeVariables => {
+                let value = client
+                    .request(Method::GET, INTEGRATIONS_RUNTIME_VARIABLES_PATH, None)
+                    .await?;
+                return print_value(&value, output);
+            }
+        },
         SharedCommand::Audit(command) => Command::Audit { command },
         SharedCommand::Metrics(command) => Command::Metrics { command },
         SharedCommand::Logs(command) => Command::Logs { command },
@@ -2703,7 +2732,7 @@ async fn run_and_print(
             Some(value) => value,
             None => return Ok(()),
         },
-        Command::Integrations { command } => run_crud(client, "/v1/integrations", command).await?,
+        Command::Integrations { command } => run_integrations(client, command, output).await?,
         Command::Users { command } => run_users(client, command).await?,
         Command::Identities { command } => run_identities(client, command).await?,
         // API keys print themselves, since create and rotate answer with
@@ -9349,9 +9378,60 @@ const SURFACES_PATH: &str = "/v1/surfaces";
 const DELEGATION_VAULT_PATH: &str = "/v1/delegation-vault";
 const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/credential-providers";
 const JWT_STRATEGIES_PATH: &str = "/v1/jwt-verification-strategies";
+const INTEGRATIONS_PATH: &str = "/v1/integrations";
+#[cfg(feature = "agent-stream")]
+const INTEGRATIONS_CONFIG_PATH: &str = "/v1/integrations/config";
+#[cfg(feature = "agent-stream")]
+const INTEGRATIONS_RUNTIME_VARIABLES_PATH: &str = "/v1/integrations/runtime-variables";
 
 /// Stand-in printed in place of a credential the caller did not ask to see.
 pub(crate) const MASKED_VALUE: &str = "<hidden; pass --reveal to show>";
+
+/// Stand-in printed in place of a credential in an Agent Stream integration's
+/// `configuration` that Agent Stream would not keep if an update left it out,
+/// such as one nested below the top level, so it must be put back by hand
+/// before the document is sent again.
+pub(crate) const INTEGRATION_CREDENTIAL_PLACEHOLDER: &str = "<hidden; put the real value back before sending>";
+
+/// How to read the value an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] stands
+/// for when it is [`ReadBack::Returned`]: `integrations` has no --reveal, but
+/// Agent Stream answers a value it does not keep on update as it is stored,
+/// and `api` prints the answer unchanged.
+const INTEGRATION_STORED_VALUE_HINT: &str =
+    "`fabric agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it";
+
+/// What to do about a placeholder that is [`ReadBack::EnterAgain`].
+const INTEGRATION_ENTER_AGAIN_HINT: &str = "Agent Stream does not return the stored value there, so enter it again";
+
+/// What to do about a placeholder that is [`ReadBack::InSecrets`].
+const INTEGRATION_IN_SECRETS_HINT: &str = "Agent Stream does not return a credential header there and will not take \
+     one inline, so store the value in Secrets and reference it in `headers_secret_id`, as {\"<header>\": \"<secret \
+     ID>\"}, instead; the webhook sends only a lowercase `headers`";
+
+/// How the value behind an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] can be had
+/// again on Agent Stream, which [`agent_stream_read_back`] decides by path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadBack {
+    /// Agent Stream answers it as stored, so `api get` reads it.
+    Returned,
+    /// Agent Stream leaves it out of its answers but takes it inline, so it
+    /// is entered again.
+    EnterAgain,
+    /// Agent Stream leaves it out of its answers and refuses it inline, as a
+    /// credential header, so it goes in Secrets behind `headers_secret_id`.
+    InSecrets,
+}
+
+impl ReadBack {
+    /// What the put-back note and the Agent Stream refusal say about it.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Returned => INTEGRATION_STORED_VALUE_HINT,
+            Self::EnterAgain => INTEGRATION_ENTER_AGAIN_HINT,
+            Self::InSecrets => INTEGRATION_IN_SECRETS_HINT,
+        }
+    }
+}
 
 /// Where the CLI looks up an entity the caller named by its `id` (the field
 /// called `id_field`) or by any of `names`, for a collection whose entity
@@ -9753,15 +9833,90 @@ fn check_secret_update(
 }
 
 /// Refuses a request body carrying [`MASKED_VALUE`] with a
-/// [`MaskedPlaceholderError`]. A document captured from `get` and replayed
-/// through `create` or `update` would otherwise store the placeholder as the
-/// credential itself, and the masked response would look exactly as it did
-/// before.
+/// [`MaskedPlaceholderError`], and one carrying
+/// [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] with an
+/// [`IntegrationPlaceholderError`] naming the path of the first one, since
+/// removing that field deletes it. A document captured from `get` and
+/// replayed through `create` or `update` would otherwise store the
+/// placeholder as the credential itself, and the masked response would look
+/// exactly as it did before.
 fn reject_masked_values(value: &Value) -> Result<()> {
-    if contains_masked_value(value) {
+    if placeholder_segments(value, MASKED_VALUE).is_some() {
         return Err(MaskedPlaceholderError.into());
     }
+    if let Some(segments) = placeholder_segments(value, INTEGRATION_CREDENTIAL_PLACEHOLDER) {
+        return Err(IntegrationPlaceholderError {
+            path: sanitize_for_terminal(&segments.join(".")),
+            read_back: agent_stream_read_back(&segments),
+            names_stored_value: false,
+        }
+        .into());
+    }
     Ok(())
+}
+
+/// How the value at `segments` of an integration document can be had again
+/// on Agent Stream. It leaves out of its answers a `configuration.headers`,
+/// in any letter case, that is not an object, which it still takes inline,
+/// and the credential-named entries of one that is, which it refuses inline
+/// in any letter case. It answers every other value as it is stored.
+pub(crate) fn agent_stream_read_back(segments: &[&str]) -> ReadBack {
+    match segments {
+        ["configuration", headers] if headers.eq_ignore_ascii_case(HEADERS) => ReadBack::EnterAgain,
+        ["configuration", headers, name]
+            if headers.eq_ignore_ascii_case(HEADERS) && is_integration_credential_header(name) =>
+        {
+            ReadBack::InSecrets
+        }
+        _ => ReadBack::Returned,
+    }
+}
+
+/// A request body still carries [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] at
+/// `path`. The refusal names no product, since every request body is checked
+/// on both; [`with_stored_value_hint`] adds, on Agent Stream, the only product
+/// that prints the placeholder, the hint of its [`ReadBack`].
+#[derive(Debug)]
+struct IntegrationPlaceholderError {
+    path: String,
+    read_back: ReadBack,
+    names_stored_value: bool,
+}
+
+impl std::fmt::Display for IntegrationPlaceholderError {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the request body still carries the placeholder {INTEGRATION_CREDENTIAL_PLACEHOLDER} at '{}'; put the real value back in its place, because removing the field deletes it from the integration.",
+            self.path
+        )?;
+        if self.names_stored_value {
+            write!(formatter, " {}.", self.read_back.hint())?;
+        }
+        write!(formatter, " Nothing was sent")
+    }
+}
+
+impl std::error::Error for IntegrationPlaceholderError {}
+
+/// Adds to an [`IntegrationPlaceholderError`] the hint of its [`ReadBack`]:
+/// how Agent Stream's `api` reads the stored value, or, when Agent Stream does
+/// not return it, to enter it again or store it in Secrets. Any other error is
+/// returned as it is.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn with_stored_value_hint(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<IntegrationPlaceholderError>() {
+        Some(refusal) if !refusal.names_stored_value => IntegrationPlaceholderError {
+            path: refusal.path.clone(),
+            read_back: refusal.read_back,
+            names_stored_value: true,
+        }
+        .into(),
+        _ => error,
+    }
 }
 
 /// A request body still carries [`MASKED_VALUE`]. It reads as the refusal of
@@ -9801,16 +9956,29 @@ pub(crate) fn without_reveal_hint(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
-fn contains_masked_value(value: &Value) -> bool {
+/// The object keys leading to the first string `placeholder` in `value`, at
+/// any depth, such as `configuration`, `auth`, `api_key`, or `None` when
+/// there is none. An array adds nothing to the path, the way the `note: hid`
+/// lines name a value, and a placeholder that is the whole body has no keys.
+fn placeholder_segments<'a>(
+    value: &'a Value,
+    placeholder: &str,
+) -> Option<Vec<&'a str>> {
     match value {
-        Value::String(text) => text == MASKED_VALUE,
+        Value::String(text) => (text == placeholder).then(Vec::new),
         Value::Object(object) => object
-            .values()
-            .any(contains_masked_value),
+            .iter()
+            .find_map(|(key, child)| {
+                placeholder_segments(child, placeholder).map(|rest| {
+                    let mut segments = vec![key.as_str()];
+                    segments.extend(rest);
+                    segments
+                })
+            }),
         Value::Array(items) => items
             .iter()
-            .any(contains_masked_value),
-        _ => false,
+            .find_map(|child| placeholder_segments(child, placeholder)),
+        _ => None,
     }
 }
 
@@ -10088,7 +10256,7 @@ fn note_hidden_fields(fields: &[&str]) {
     }
 }
 
-fn hidden_fields_note(fields: &[&str]) -> Option<String> {
+pub(crate) fn hidden_fields_note(fields: &[&str]) -> Option<String> {
     if fields.is_empty() {
         return None;
     }
@@ -10097,6 +10265,263 @@ fn hidden_fields_note(fields: &[&str]) -> Option<String> {
         .map(|field| format!("'{field}'"))
         .collect();
     Some(format!("note: hid {}.", named.join(", ")))
+}
+
+/// Runs the integrations commands through the shared CRUD flow. Agent Stream
+/// leaves stored credentials out of its integration answers, and the CLI also
+/// hides any secret-looking `configuration` value that appears anyway,
+/// through [`hide_integration_credentials`], with a note on standard error
+/// naming each one. When the answer's configuration is printed, which `get`
+/// and any `--output json` do, a value replaced with the placeholder gets a
+/// second note, since it must be put back by hand before the answer is sent
+/// again. Agent Gateway's answers are printed as they come.
+async fn run_integrations(
+    client: &GatewayClient,
+    command: CrudCommand,
+    output: Output,
+) -> Result<Value> {
+    let prints_configuration = matches!(output, Output::Json) || matches!(command, CrudCommand::Get { .. });
+    let mut value = run_crud(client, INTEGRATIONS_PATH, command).await?;
+    if client.product() == Product::AgentStream {
+        let hidden = hide_integration_credentials(&mut value);
+        note_hidden_fields(&hidden.names());
+        if let Some(note) = hidden
+            .put_back_note()
+            .filter(|_| prints_configuration)
+        {
+            eprintln!("{note}");
+        }
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod integrations_tests {
+    use clap::CommandFactory;
+
+    use super::secrets_certs_tests::scripted_server;
+    use super::*;
+    use crate::integration_masking::tests::PUT_BACK;
+
+    #[test]
+    fn the_placeholder_is_refused_naming_no_flag_and_no_product() {
+        let document = json!({"configuration": {"region": "eu", "auth": [{"provider": {"API_KEY": PUT_BACK}}]}});
+
+        let refusal = checked_body(document).expect_err("the placeholder is refused");
+
+        assert_eq!(
+            refusal.to_string(),
+            "the request body still carries the placeholder <hidden; put the real value back before sending> at \
+             'configuration.auth.provider.API_KEY'; put the real value back in its place, because removing the \
+             field deletes it from the integration. Nothing was sent"
+        );
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn on_agent_stream_the_placeholder_refusal_says_how_to_read_the_stored_value() {
+        let refusal = reject_masked_values(&json!({"configuration": {"auth": {"API_KEY": PUT_BACK}}}))
+            .expect_err("the placeholder is refused");
+
+        let hinted = with_stored_value_hint(without_reveal_hint(refusal));
+
+        let expected = "the request body still carries the placeholder <hidden; put the real value back before \
+                        sending> at 'configuration.auth.API_KEY'; put the real value back in its place, because \
+                        removing the field deletes it from the integration. `fabric agent-stream api get \
+                        /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Nothing \
+                        was sent";
+        assert_eq!(hinted.to_string(), expected);
+        assert_eq!(with_stored_value_hint(hinted).to_string(), expected);
+        let other = with_stored_value_hint(anyhow::anyhow!("unrelated"));
+        assert_eq!(other.to_string(), "unrelated");
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn on_agent_stream_the_refusal_of_a_value_it_does_not_return_gives_its_own_hint_instead_of_api_get() {
+        let enter_again = "removing the field deletes it from the integration. Agent Stream does not return the stored \
+                           value there, so enter it again. Nothing was sent";
+        let in_secrets = "removing the field deletes it from the integration. Agent Stream does not return a \
+                          credential header there and will not take one inline, so store the value in Secrets and \
+                          reference it in `headers_secret_id`, as {\"<header>\": \"<secret ID>\"}, instead; the \
+                          webhook sends only a lowercase `headers`. Nothing was sent";
+        for (document, ending) in [
+            (json!({"configuration": {"headers": PUT_BACK}}), enter_again),
+            (json!([{"configuration": {"Headers": [PUT_BACK]}}]), enter_again),
+            (json!({"configuration": {"Headers": {"Authorization": PUT_BACK}}}), in_secrets),
+            (json!([{"configuration": {"HEADERS": {"X-Api-Key": PUT_BACK}}}]), in_secrets),
+        ] {
+            let refusal = reject_masked_values(&document).expect_err("the placeholder is refused");
+
+            let hinted = with_stored_value_hint(without_reveal_hint(refusal)).to_string();
+
+            assert!(hinted.ends_with(ending), "{hinted}");
+            assert!(!hinted.contains("api get"), "{hinted}");
+        }
+    }
+
+    #[test]
+    fn a_document_carrying_the_reveal_placeholder_keeps_its_refusal() {
+        let refusal = reject_masked_values(&json!({"value": MASKED_VALUE, "auth": {"API_KEY": PUT_BACK}}))
+            .expect_err("a masked document");
+
+        assert_eq!(refusal.to_string(), super::secrets_certs_tests::masked_refusal());
+    }
+
+    #[tokio::test]
+    async fn agent_gateway_integration_answers_are_printed_as_they_come() {
+        let body = r#"{"id":"in-1","configuration":{"smtp_password":"hunter2"}}"#;
+        let (host, requests) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::new(host, "token").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value["configuration"]["smtp_password"], json!("hunter2"));
+        assert_eq!(*requests.lock().unwrap(), ["GET /api/v1/integrations/in-1 HTTP/1.1"]);
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn agent_stream_integration_answers_lose_their_credentials() {
+        let body = r#"{"id":"in-1","configuration":{"smtp_host":"smtp.example.com","smtp_password":"hunter2"}}"#;
+        let (host, _) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::for_agent_stream(host, "aspat_test").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value, json!({"id": "in-1", "configuration": {"smtp_host": "smtp.example.com"}}));
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn agent_stream_integration_answers_mask_a_nested_credential() {
+        let body = r#"{"id":"in-1","configuration":{"provider":{"API_KEY":"k-1","region":"eu"}}}"#;
+        let (host, _) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::for_agent_stream(host, "aspat_test").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value, json!({"id": "in-1", "configuration": {"provider": {"API_KEY": PUT_BACK, "region": "eu"}}}));
+    }
+
+    /// The long help of `command`, as `--help` prints it at 100 columns, up
+    /// to the options shared by every command, followed by the help of each
+    /// option of its own and by its after-help, so the text the command owns
+    /// is compared whole and the shared options are left to their own tests.
+    fn own_long_help(command: &clap::Command) -> String {
+        let rendered = command
+            .clone()
+            .term_width(100)
+            .render_long_help()
+            .to_string();
+        let (head, _) = rendered
+            .split_once("\nOptions:\n")
+            .expect("every command has options");
+        let mut help = head.to_owned();
+        for argument in command
+            .get_arguments()
+            .filter(|argument| !argument.is_global_set() && !argument.is_positional() && argument.get_id() != "help")
+        {
+            let text = argument
+                .get_long_help()
+                .or_else(|| argument.get_help())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            help.push_str(&format!("\n--{}: {text}", argument.get_id()));
+        }
+        if let Some(after) = command.get_after_long_help() {
+            help.push_str(&format!("\n{after}"));
+        }
+        help
+    }
+
+    #[test]
+    fn agent_gateway_integrations_help_reads_word_for_word() {
+        let mut cli = Cli::command();
+        cli.build();
+        let group = cli
+            .find_subcommand("agent-gateway")
+            .and_then(|gateway| gateway.find_subcommand("integrations"))
+            .expect("agent-gateway integrations");
+        let subcommand = |name: &str| {
+            own_long_help(
+                group
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("integrations {name}")),
+            )
+        };
+
+        assert_eq!(
+            own_long_help(group),
+            "Manage integrations, such as the email, Slack or webhook senders the gateway notifies through.\n\n\
+             Each integration has a type, a category that sets which runtime variables its message can use, its\n\
+             connection settings, and the message content with ${VARIABLE} placeholders. The types and categories\n\
+             on offer come from the gateway's configuration.\n\n\
+             Usage: fabric agent-gateway integrations [OPTIONS] <COMMAND>\n\n\
+             Commands:\n  \
+             list    List integrations\n  \
+             get     Get an integration by ID\n  \
+             create  Create an integration from a JSON document\n  \
+             update  Update an integration from a JSON document\n  \
+             delete  Delete an integration by ID\n  \
+             help    Print this message or the help of the given subcommand(s)\n"
+        );
+        assert_eq!(
+            subcommand("list"),
+            "List integrations\n\nUsage: fabric agent-gateway integrations list [OPTIONS]\n"
+        );
+        assert_eq!(
+            subcommand("get"),
+            "Get an integration by ID.\n\n\
+             The ID is the ID column of `fabric agent-gateway integrations list`. It is sent as given: a name is\n\
+             not looked up.\n\n\
+             Usage: fabric agent-gateway integrations get [OPTIONS] <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n"
+        );
+        assert_eq!(
+            subcommand("create"),
+            "Create an integration from a JSON document.\n\n\
+             `fabric agent-gateway integrations get <ID> --output json` prints an existing integration, which\n\
+             shows the fields the gateway stores. Use `--file -` to read the document from standard input.\n\n\
+             Usage: fabric agent-gateway integrations create [OPTIONS] --file <FILE>\n\n\
+             --file: JSON request body. Use '-' to read from standard input"
+        );
+        assert_eq!(
+            subcommand("update"),
+            "Update an integration from a JSON document.\n\n\
+             The document is sent as an HTTP PUT and replaces the whole integration: a field it leaves out is\n\
+             cleared. Start from the current integration:\n\n  \
+             fabric agent-gateway integrations get <ID> \\\n    \
+             --output json > record.json\n  \
+             fabric agent-gateway integrations update <ID> \\\n    \
+             --file record.json\n\n\
+             Use `--file -` to read the document from standard input.\n\n\
+             Usage: fabric agent-gateway integrations update [OPTIONS] --file <FILE> <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n\n\
+             --file: JSON document to send. Use '-' to read from standard input"
+        );
+        assert_eq!(
+            subcommand("delete"),
+            "Delete an integration by ID.\n\n\
+             The request is sent as soon as the command runs: there is no confirmation prompt and no --yes flag.\n\
+             The ID is sent as given: a name is not looked up.\n\n\
+             Usage: fabric agent-gateway integrations delete [OPTIONS] <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n"
+        );
+        assert!(
+            Cli::try_parse_from(["fabric", "agent-gateway", "integrations", "delete", "in-1", "--yes"]).is_err(),
+            "Agent Gateway's integrations delete takes no --yes"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10164,7 +10589,9 @@ mod secrets_certs_tests {
     /// the recording instead of failing to connect unseen. `connection: close`
     /// makes the client open a new connection per request, so a name lookup's
     /// list and the call that follows it arrive as two accepts.
-    async fn scripted_server(responses: &[(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(super) async fn scripted_server(
+        responses: &[(&'static str, &'static str)]
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -11176,7 +11603,7 @@ mod secrets_certs_tests {
 
     /// The full refusal of a masked document on a command that offers
     /// --reveal, pinned so the Agent Gateway text cannot change unnoticed.
-    fn masked_refusal() -> String {
+    pub(super) fn masked_refusal() -> String {
         format!(
             "the request body still carries the masked placeholder {MASKED_VALUE}; re-read the entity with --reveal, or remove the masked field to leave the stored credential untouched"
         )
@@ -11255,8 +11682,14 @@ mod secrets_certs_tests {
 
     #[test]
     fn masked_values_are_found_at_any_depth() {
-        assert!(contains_masked_value(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}])));
-        assert!(!contains_masked_value(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}])));
+        assert_eq!(
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}]), MASKED_VALUE),
+            Some(vec!["certificate", "private_key_pem"])
+        );
+        assert_eq!(
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}]), MASKED_VALUE),
+            None
+        );
     }
 
     #[test]
@@ -12375,6 +12808,18 @@ impl OwnershipKind {
             Self::StsClients => "sts-clients",
         }
     }
+}
+
+/// An Agent Stream `integrations` command: the shared CRUD commands, or one
+/// of the two read-only routes only Agent Stream has.
+#[cfg(feature = "agent-stream")]
+pub(crate) enum SharedIntegrationCommand {
+    Crud(CrudCommand),
+    /// `GET /v1/integrations/config`: the types and categories on offer.
+    Config,
+    /// `GET /v1/integrations/runtime-variables`: the variables each category's
+    /// content can use.
+    RuntimeVariables,
 }
 
 #[derive(Debug, Subcommand)]
