@@ -198,7 +198,7 @@ Two Agent Stream instances serving at once can each spend up to a team's budget 
 
 | Flag | Meaning |
 | --- | --- |
-| `--monthly-budget-usd USD` | Monthly budget in US dollars, such as `250` or `99.50`, at least `0.01` |
+| `--monthly-budget-usd USD` | Monthly budget in US dollars, such as `250` or `99.50`, above 0 and in whole cents |
 | `--monthly-token-cap TOKENS` | Monthly token cap |
 | `--clear budget` or `--clear token-cap` | Remove a limit, so the team has none. Repeatable |
 | `--dry-run` | Show the changes and save nothing |
@@ -241,7 +241,7 @@ Agent Stream reads 0 differently from one limit to the next, so `set-limits` ref
 | Team budget or token cap | Treats it as no limit | `--clear budget` or `--clear token-cap` |
 | Member requests or tokens per minute | Refuses every call from the member, on a surface that checks limits | `--clear requests-per-minute` or `--clear tokens-per-minute` to remove the limit, or `members update <id> --status disabled` to block the member |
 
-A negative budget, a budget under one cent (it would show as `$0.00`), a budget that is not a number, and a whole number too large for its field are refused too. Every refusal comes before anything is sent.
+A negative budget, a budget with more than two decimals (it would show rounded to the cent), a budget that is not a number, and a whole number too large for its field are refused too. Every refusal comes before anything is sent.
 
 ### How limits are saved
 

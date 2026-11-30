@@ -574,7 +574,8 @@ impl LimitChanges {
     /// `before` with each `set` field given its value and each `clear` field
     /// removed, so Agent Stream stores no limit for it. A value equal to the
     /// stored one by [`same_value`], such as `100` for a stored `100.0`,
-    /// keeps the stored one, so it is not counted as a change.
+    /// keeps the stored one, and a `clear` field stored as `null` is kept
+    /// as it is, so neither is counted as a change.
     fn applied_to(
         &self,
         before: &Value,
@@ -587,7 +588,9 @@ impl LimitChanges {
                 }
             }
             for field in &self.clear {
-                fields.remove(*field);
+                if present(fields.get(*field)).is_some() {
+                    fields.remove(*field);
+                }
             }
         }
         after

@@ -1882,7 +1882,11 @@ fn teams_set_limits_dry_run_prints_the_change_and_sends_no_save() {
 
     let text = stdout(&output);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(text.contains("monthly_budget_usd: 100 -> 250"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "monthly_budget_usd: 100 -> 250.0"),
+        "{text}"
+    );
     assert_eq!(request_lines(&requests), [PROBE_REQUEST, "GET /api/v1/teams/t-research HTTP/1.1"]);
 }
 

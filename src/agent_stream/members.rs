@@ -892,6 +892,29 @@ mod tests {
         "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-03T00:00:00Z"}"#;
 
     const GET_STORED: Route = ("GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED);
+
+    #[test]
+    fn the_limits_set_limits_changes_are_the_ones_update_file_points_to_it_for() {
+        let fields: Vec<&str> = <MemberLimit as clap::ValueEnum>::value_variants()
+            .iter()
+            .map(|limit| limit.field())
+            .collect();
+        assert_eq!(MEMBERS.limits, fields);
+    }
+
+    #[test]
+    fn update_file_changing_a_rate_limit_points_to_set_limits_and_a_budget_does_not() {
+        let stored: Value = serde_json::from_str(STORED).unwrap();
+        let mut document = stored.clone();
+        document["requests_per_minute"] = json!(60);
+        let text = format!("{:#}", records::replacement(MEMBERS, document, &stored, MEMBER_ID).unwrap_err());
+        assert!(text.ends_with(", and change it with `fabric agent-stream members set-limits`"), "{text}");
+
+        let mut document = stored.clone();
+        document["monthly_budget_usd"] = json!(75);
+        let text = format!("{:#}", records::replacement(MEMBERS, document, &stored, MEMBER_ID).unwrap_err());
+        assert!(!text.contains("set-limits"), "{text}");
+    }
     const PUT_OK: Route = ("PUT /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED);
 
     /// The member list: this member and Bob, known by the name of his API key.

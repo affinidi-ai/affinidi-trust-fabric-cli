@@ -244,7 +244,7 @@ const LIMITS_EXAMPLES: &str = r#"Examples:
 
   Print how much of its budget a team has left, for a script:
     fabric agent-stream teams limits 0b7e4a52-0000-4000-8000-000000000001 --output json \
-      | jq '(.monthly_budget_usd // empty) - .total_cost'"#;
+      | jq '(.monthly_budget_usd | select(. != null and . > 0)) - .total_cost'"#;
 
 /// Examples shown at the bottom of `teams set-limits --help`.
 const SET_LIMITS_EXAMPLES: &str = r#"Examples:
@@ -331,8 +331,8 @@ pub struct UpdateArgs {
 pub struct SetLimitsArgs {
     /// Id of the team (see `fabric agent-stream teams list`).
     id: String,
-    /// New monthly budget in US dollars, such as 250 or 99.50. Must be at
-    /// least 0.01.
+    /// New monthly budget in US dollars, such as 250 or 99.50. Must be above
+    /// 0, in whole cents.
     #[arg(long, value_name = "USD", value_parser = parse_budget, allow_negative_numbers = true)]
     monthly_budget_usd: Option<f64>,
     /// New monthly token cap. Must be above 0.
@@ -601,10 +601,12 @@ async fn limits_report(
     if !usage.is_object() {
         bail!("Agent Stream did not answer with the usage of team '{id}'");
     }
-    let listed_members = usage
+    let Some(listed_members) = usage
         .get("members")
         .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+    else {
+        bail!("Agent Stream did not answer with the usage of each member of team '{id}'");
+    };
     let mut notes = Vec::new();
     if status == "disabled" {
         notes.push(format!("note: team '{id}' is disabled, so Agent Stream does not check its limits"));
@@ -731,8 +733,8 @@ fn explain_member_refusal(
     )
 }
 
-/// The value of --monthly-budget-usd: a number of US dollars, at least one
-/// cent, so it never shows as `$0.00`.
+/// The value of --monthly-budget-usd: a number of US dollars above 0, in
+/// whole cents, so the budget shown is the budget stored.
 fn parse_budget(text: &str) -> std::result::Result<f64, String> {
     const NOT_DOLLARS: &str = "must be a number of US dollars, such as 250 or 99.50";
     let budget: f64 = text
@@ -752,8 +754,9 @@ fn parse_budget(text: &str) -> std::result::Result<f64, String> {
                     the budget"
             .to_owned());
     }
-    if budget < 0.01 {
-        return Err("a budget under one cent is refused, since it shows as $0.00; give at least 0.01".to_owned());
+    let cents = budget * 100.0;
+    if (cents - cents.round()).abs() > 1e-6 {
+        return Err("a budget is in whole cents, so give at most two decimals, such as 99.50".to_owned());
     }
     Ok(budget)
 }
@@ -1025,6 +1028,15 @@ mod tests {
     use crate::config::Config;
 
     const TEAM_ID: &str = "0b7e4a52-0000-4000-8000-000000000001";
+
+    #[test]
+    fn the_limits_set_limits_changes_are_the_ones_update_file_points_to_it_for() {
+        let fields: Vec<&str> = <TeamLimit as clap::ValueEnum>::value_variants()
+            .iter()
+            .map(|limit| limit.field())
+            .collect();
+        assert_eq!(TEAMS.limits, fields);
+    }
 
     const STORED: &str = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","status":"enabled",
         "system":false,"members":["m-ada"],"monthly_budget_usd":100.0,"monthly_token_cap":5000,
@@ -1658,22 +1670,27 @@ mod tests {
             result.unwrap();
             assert_eq!(start_lines(&requests), [TEAM_LINE], "{words:?}");
         }
-        let unlimited = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","members":[],
+        let unset = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","members":[],
             "updated_at":"2026-11-02T00:00:00Z"}"#;
-        let (result, requests) = run_teams(
-            &["teams", "set-limits", TEAM_ID, "--clear", "budget"],
-            vec![("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", unlimited), PUT_OK],
-        )
-        .await;
-        result.unwrap();
-        assert_eq!(start_lines(&requests), [TEAM_LINE]);
+        let null = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","members":[],
+            "monthly_budget_usd":null,"monthly_token_cap":null,"updated_at":"2026-11-02T00:00:00Z"}"#;
+        for stored in [unset, null] {
+            let (result, requests) = run_teams(
+                &["teams", "set-limits", TEAM_ID, "--clear", "budget", "--clear", "token-cap"],
+                vec![("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", stored), PUT_OK],
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(start_lines(&requests), [TEAM_LINE], "{stored}");
+        }
     }
 
     #[test]
     fn set_limits_refuses_bad_values_and_a_missing_change_while_reading_its_arguments() {
-        let cases: [(&[&str], &str); 8] = [
+        let cases: [(&[&str], &str); 9] = [
             (&["--monthly-budget-usd", "0"], "Agent Stream reads a budget of 0 as no budget; use `--clear budget`"),
-            (&["--monthly-budget-usd", "0.004"], "a budget under one cent is refused, since it shows as $0.00"),
+            (&["--monthly-budget-usd", "0.004"], "a budget is in whole cents, so give at most two decimals"),
+            (&["--monthly-budget-usd", "99.999"], "a budget is in whole cents, so give at most two decimals"),
             (&["--monthly-budget-usd", "-5"], "a budget can't be negative"),
             (&["--monthly-budget-usd", "NaN"], "must be a number of US dollars"),
             (&["--monthly-budget-usd", "inf"], "must be a number of US dollars"),
