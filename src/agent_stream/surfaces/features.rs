@@ -1007,12 +1007,7 @@ fn budget_lines(
              `enabled` set to true, a `monthly_budget_usd` above 0, and an `alert_threshold_percent`."
         )];
     }
-    let dollars = |key: &str| {
-        answer
-            .get(key)
-            .and_then(Value::as_f64)
-            .map_or_else(|| "-".to_owned(), |amount| format!("${amount:.2}"))
-    };
+    let dollars = |key: &str| tables::dollars(answer.get(key));
     let percent = answer
         .get("usage_percentage")
         .and_then(Value::as_f64)

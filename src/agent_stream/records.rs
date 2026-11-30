@@ -1,6 +1,6 @@
 //! What the Agent Stream member and team commands share: checking an id
-//! before it goes into a path, checking field names, and the save every
-//! change goes through.
+//! before it goes into a path, checking field names, reading and writing
+//! limits, and the save every change goes through.
 //!
 //! Agent Stream replaces a whole member or team on each save and has no
 //! version check, so a change reads the record, makes the change on this
@@ -42,10 +42,12 @@ pub struct Kind {
     pub noun: &'static str,
     /// The command group, such as `members`.
     pub group: &'static str,
-    /// The fields these commands never change, such as a member's budget and
-    /// limits: `update` keeps them, `update --file` refuses a change to them,
-    /// and `create` refuses them.
+    /// The fields `create` and `update` never change, such as a member's
+    /// budget and limits: `update` keeps them, `update --file` refuses a
+    /// change to them, and `create` refuses them.
     pub kept: &'static [&'static str],
+    /// The fields of `kept` that `set-limits` changes.
+    pub limits: &'static [&'static str],
 }
 
 impl Kind {
@@ -57,6 +59,16 @@ impl Kind {
     ) -> Result<String> {
         check_id(self, id)?;
         Ok(entity_path(self.path, id))
+    }
+
+    /// The command that sets `field`, when it is one of [`Kind::limits`].
+    fn limits_command(
+        self,
+        field: &str,
+    ) -> Option<String> {
+        self.limits
+            .contains(&field)
+            .then(|| format!("fabric agent-stream {} set-limits", self.group))
     }
 
     /// Reads the record `id` as Agent Stream has it now.
@@ -187,7 +199,9 @@ pub fn replacement(
         if given.is_some() && !same_value(given, before.get(*field)) {
             bail!(
                 "update --file can't change the {noun}'s `{field}`; budgets and limits are kept as stored, so set it \
-                 back to the value `{group} get` shows",
+                 back to the value `{group} get` shows{}",
+                kind.limits_command(field)
+                    .map_or_else(String::new, |command| format!(", and change it with `{command}`")),
                 noun = kind.noun,
                 group = kind.group
             );
@@ -223,9 +237,13 @@ pub fn refuse_kept_on_create(
         .find(|field| present(record.get(**field)).is_some())
     {
         bail!(
-            "`{field}` can't be set when a {} is created; budgets and limits are not set by `fabric agent-stream {}`",
-            kind.noun,
-            kind.group
+            "`{field}` can't be set when a {noun} is created; {}",
+            kind.limits_command(field)
+                .map_or_else(
+                    || "the CLI does not set it".to_owned(),
+                    |command| format!("set it with `{command}` once the {} exists", kind.noun)
+                ),
+            noun = kind.noun
         );
     }
     Ok(())
@@ -453,6 +471,151 @@ fn change_lines(changes: &[Change]) -> Vec<String> {
 /// A field's value on one line, safe for the terminal, or `(absent)`.
 fn describe(value: Option<&Value>) -> String {
     value.map_or_else(|| "(absent)".to_owned(), |value| tables::flatten_capped(&value.to_string()))
+}
+
+/// A whole-number limit given on the command line, from 1 to `max`, the
+/// largest `T` holds. 0 is refused with `zero_advice`, which says what to run
+/// instead, because Agent Stream reads 0 differently from one limit to the
+/// next.
+pub fn parse_count<T: TryFrom<u64>>(
+    text: &str,
+    max: u64,
+    zero_advice: &str,
+) -> std::result::Result<T, String> {
+    let out_of_range = || format!("must be a whole number from 1 to {max}");
+    let count = text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| out_of_range())?;
+    if count == 0 {
+        return Err(format!("0 is refused: {zero_advice}"));
+    }
+    if count > max {
+        return Err(out_of_range());
+    }
+    T::try_from(count).map_err(|_| out_of_range())
+}
+
+/// A limit's value in table output: the number, or `none` when it is not
+/// set.
+pub fn limit_cell(value: Option<&Value>) -> String {
+    present(value).map_or_else(|| "none".to_owned(), |value| tables::table_cell(&value.to_string()))
+}
+
+/// What a `limits` command prints: the text for standard output, and the
+/// notes for standard error.
+#[derive(Debug)]
+pub struct LimitsReport {
+    pub stdout: String,
+    pub notes: Vec<String>,
+}
+
+impl LimitsReport {
+    /// Prints the notes to standard error, then the text to standard output.
+    pub fn print(&self) {
+        for note in &self.notes {
+            eprintln!("{note}");
+        }
+        println!("{}", self.stdout);
+    }
+}
+
+/// A limit `set-limits` changes, named three ways: the record field that
+/// holds it, the flag that sets it, and the name `--clear` takes for it.
+pub trait Limit: Copy + PartialEq {
+    fn field(self) -> &'static str;
+    fn flag(self) -> &'static str;
+    fn name(self) -> &'static str;
+}
+
+/// The changes `set-limits` makes to a record: the fields to set, with
+/// their values, and the fields to clear.
+#[derive(Debug)]
+pub struct LimitChanges {
+    set: Vec<(&'static str, Value)>,
+    clear: Vec<&'static str>,
+}
+
+impl LimitChanges {
+    /// The changes of one `set-limits` run, from each limit with the value
+    /// its flag gave (`None` when the flag was left out), and the limits
+    /// given to `--clear`. Refuses a flag and a `--clear` of the same limit.
+    pub fn new<L: Limit>(
+        given: &[(L, Option<Value>)],
+        clear: &[L],
+    ) -> Result<Self> {
+        let is_set = |limit: L| {
+            given
+                .iter()
+                .any(|(set, value)| *set == limit && value.is_some())
+        };
+        if let Some(limit) = clear
+            .iter()
+            .find(|limit| is_set(**limit))
+        {
+            bail!("{} and --clear {} both change the same limit; give one of them", limit.flag(), limit.name());
+        }
+        Ok(Self {
+            set: given
+                .iter()
+                .filter_map(|(limit, value)| {
+                    value
+                        .clone()
+                        .map(|value| (limit.field(), value))
+                })
+                .collect(),
+            clear: clear
+                .iter()
+                .map(|limit| limit.field())
+                .collect(),
+        })
+    }
+
+    /// `before` with each `set` field given its value and each `clear` field
+    /// removed, so Agent Stream stores no limit for it. A value equal to the
+    /// stored one by [`same_value`], such as `100` for a stored `100.0`,
+    /// keeps the stored one, and a `clear` field stored as `null` is kept
+    /// as it is, so neither is counted as a change.
+    fn applied_to(
+        &self,
+        before: &Value,
+    ) -> Value {
+        let mut after = before.clone();
+        if let Some(fields) = after.as_object_mut() {
+            for (field, value) in &self.set {
+                if !same_value(Some(value), fields.get(*field)) {
+                    fields.insert((*field).to_owned(), value.clone());
+                }
+            }
+            for field in &self.clear {
+                if present(fields.get(*field)).is_some() {
+                    fields.remove(*field);
+                }
+            }
+        }
+        after
+    }
+}
+
+/// `set-limits` without the printing: reads the record `id`, refuses a
+/// deleted one, and saves it with `changes` applied through [`save_text`],
+/// which gives the text to print. A failed save's error goes through
+/// `explain`, with the record as it was read, which can add advice.
+pub async fn save_limits(
+    kind: Kind,
+    client: &GatewayClient,
+    id: &str,
+    changes: &LimitChanges,
+    dry_run: bool,
+    output: Output,
+    explain: impl FnOnce(anyhow::Error, &Value) -> anyhow::Error,
+) -> Result<Option<String>> {
+    let before = kind.read(client, id).await?;
+    refuse_deleted(kind, &before, id)?;
+    let after = changes.applied_to(&before);
+    save_text(client, kind, id, &before, after, dry_run, output)
+        .await
+        .map_err(|error| explain(error, &before))
 }
 
 fn capitalised(noun: &str) -> String {

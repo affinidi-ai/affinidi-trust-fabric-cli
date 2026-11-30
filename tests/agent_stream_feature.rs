@@ -2067,6 +2067,64 @@ fn members_delete_shows_agent_stream_refusal_and_exits_non_zero() {
     assert_eq!(request_lines(&requests), [PROBE_REQUEST, "DELETE /api/v1/members/m-ada HTTP/1.1"]);
 }
 
+/// The team `t-research` as Agent Stream stores it, with two members.
+#[cfg(feature = "agent-stream")]
+const TEAM: &str = r#"{"id":"t-research","name":"Research","status":"enabled","members":["m-ada","m-bob"],
+  "monthly_budget_usd":100,"updated_at":"2026-11-02T00:00:00Z"}"#;
+
+/// The usage of `t-research` as a login that can't see `m-bob` gets it.
+#[cfg(feature = "agent-stream")]
+const TEAM_USAGE: &str = r#"{"team_id":"t-research","name":"Research","total_cost":12.5,"total_tokens":1200,
+  "monthly_budget_usd":100,"members":[{"member_id":"m-ada","label":"Ada","total_cost":12.5,"total_tokens":1200}]}"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn teams_limits_with_json_output_prints_only_json_and_notes_a_hidden_member_on_standard_error() {
+    let (host, requests) = agent_stream_stand_in(vec![
+        ("GET /api/v1/teams/t-research", "200 OK", TEAM),
+        ("GET /api/v1/teams/t-research/usage", "200 OK", TEAM_USAGE),
+    ]);
+
+    let output = fabric_in_fresh_home(
+        &["agent-stream", "teams", "limits", "t-research", "--output", "json"],
+        &[],
+        &[("FABRIC_HOST", &host), ("FABRIC_TOKEN", ACCESS_TOKEN), UNREACHABLE_DBUS],
+        "",
+    );
+
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    let printed: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("only JSON on standard output");
+    assert_eq!(printed, serde_json::from_str::<serde_json::Value>(TEAM_USAGE).unwrap());
+    assert!(text.contains("note: this login can't see 1 of the team's 2 members"), "{text}");
+    assert_eq!(
+        request_lines(&requests),
+        [PROBE_REQUEST, "GET /api/v1/teams/t-research HTTP/1.1", "GET /api/v1/teams/t-research/usage HTTP/1.1"]
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn teams_set_limits_dry_run_prints_the_change_and_sends_no_save() {
+    let (host, requests) = agent_stream_stand_in(vec![("GET /api/v1/teams/t-research", "200 OK", TEAM)]);
+
+    let output = fabric_in_fresh_home(
+        &["agent-stream", "teams", "set-limits", "t-research", "--monthly-budget-usd", "250", "--dry-run"],
+        &[],
+        &[("FABRIC_HOST", &host), ("FABRIC_TOKEN", ACCESS_TOKEN), UNREACHABLE_DBUS],
+        "",
+    );
+
+    let text = stdout(&output);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "monthly_budget_usd: 100 -> 250.0"),
+        "{text}"
+    );
+    assert_eq!(request_lines(&requests), [PROBE_REQUEST, "GET /api/v1/teams/t-research HTTP/1.1"]);
+}
+
 /// One answer that serves both catalog reads: built-in providers under
 /// `providers`, and the custom catalog's text under `raw`.
 #[cfg(feature = "agent-stream")]

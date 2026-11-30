@@ -1,6 +1,6 @@
 # Agent Stream members and teams
 
-Register the callers of an Agent Stream as members, and group them into teams. Agent Stream counts usage, limits, and spend against the member a call comes from and against its teams.
+Register the callers of an Agent Stream as members, group them into teams, and set their limits. Agent Stream counts usage, limits, and spend against the member a call comes from and against its teams.
 
 `fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
 
@@ -12,18 +12,22 @@ Register the callers of an Agent Stream as members, and group them into teams. A
 | [`members get <id>`](#read-members) | Show one member, limits included |
 | [`members create`](#create-a-member) | Create a member from identifiers or a JSON document |
 | [`members update <id>`](#change-a-member) | Change the name, description, status, or identifiers, or replace the whole member |
+| [`members limits <id>`](#member-rate-limits) | Show a member's requests per minute and tokens per minute |
+| [`members set-limits <id>`](#member-rate-limits) | Set or clear a member's rate limits |
 | [`members delete <id>`](#delete-a-member) | Delete a member that is in no team |
 | [`teams list`](#read-teams) | List teams with their number of members |
 | [`teams get <id>`](#read-teams) | Show one team and a table of its members |
 | [`teams create`](#create-a-team) | Create a team, with members named by id or identifier |
 | [`teams update <id>`](#change-a-team) | Change the name, description, or status, or replace the whole team |
+| [`teams limits <id>`](#team-budget-and-token-cap) | Show a team's budget and token cap, and what it and its members used this month |
+| [`teams set-limits <id>`](#team-budget-and-token-cap) | Set or clear a team's budget and token cap |
 | [`teams add-member <team> <member>`](#add-and-remove-members) | Add a member to a team |
 | [`teams remove-member <team> <member>`](#add-and-remove-members) | Remove a member from a team |
 | [`teams delete <id>`](#delete-a-team) | Delete a team |
 
-All commands start with `fabric agent-stream`. Reading members needs the `members.view` permission, creating and changing them `members.edit`, and deleting them `members.delete`. Teams work the same way with `teams.view`, `teams.edit` (adding and removing members included), and `teams.delete`. By default only administrators have any of them. `members create` reads the member list to check identifiers, and `members update`, `teams update`, `teams add-member`, and `teams remove-member` read the record first, so they need the view permission too. Naming a member by identifier in a `teams` command, and the members table of `teams get`, need `members.view`.
+All commands start with `fabric agent-stream`. Reading members needs the `members.view` permission, creating and changing them `members.edit`, and deleting them `members.delete`. Teams work the same way with `teams.view`, `teams.edit` (adding and removing members included), and `teams.delete`. By default only administrators have any of them. `members create` reads the member list to check identifiers, and `members update`, `members set-limits`, `teams update`, `teams set-limits`, `teams add-member`, and `teams remove-member` read the record first, so they need the view permission too. Naming a member by identifier in a `teams` command, and the members table of `teams get`, need `members.view`.
 
-Budgets, token caps, rate limits, and allowed models are not set by these commands. `update` keeps them as they are, `update --file` refuses a document that changes them, and `create` refuses a document that sets them.
+A team's budget and token cap, and a member's rate limits, are set with `set-limits`; see [Limits](#limits). A member's budget, token cap, budget period, and allowed models are not set by the CLI. `update` keeps all of these as they are, `update --file` refuses a document that changes them, and `create` refuses a document that sets them.
 
 ## Members
 
@@ -152,12 +156,105 @@ fabric agent-stream teams delete 0b7e4a52-0000-4000-8000-000000000001
 
 Its members stay, and its usage history is dropped. A built-in team, such as `anonymous`, can't be deleted; disable it instead. There is no confirmation prompt.
 
+## Limits
+
+### Team budget and token cap
+
+```sh
+fabric agent-stream teams limits 0b7e4a52-0000-4000-8000-000000000001
+
+fabric agent-stream teams set-limits 0b7e4a52-0000-4000-8000-000000000001 --monthly-budget-usd 250 --dry-run
+fabric agent-stream teams set-limits 0b7e4a52-0000-4000-8000-000000000001 \
+  --monthly-token-cap 2000000 --clear budget
+```
+
+`teams limits` prints the team's spend and tokens this month against its limits, then what each member used:
+
+```text
+THIS MONTH  USED    LIMIT
+spend       $12.50  $100.00
+tokens      1200    none
+
+Members:
+ID     NAME  SPENT   TOKENS
+m-ada  Ada   $12.50  1200
+```
+
+- The team's spend and tokens count from the 1st of the month (UTC). A member's spend and tokens count all its calls, in every team, over its own budget period, so together they can come to more than the team's.
+- `none` means no limit is set. `none (stored as 0)` means the team stores 0 (set outside the CLI), which Agent Stream also reads as no limit.
+- Agent Stream leaves out a member this login can't see. A note on standard error then says how many were left out, and that this login can't save the team's limits; the team's totals still count them.
+- A disabled team gets a note on standard error, since Agent Stream does not check its limits.
+- `--output json` prints Agent Stream's usage answer as it is.
+- A deleted team is refused, since Agent Stream no longer applies its limits.
+
+Once a team has reached its budget or its token cap for the month, Agent Stream refuses its members' calls, with four exceptions:
+
+- Agent Stream checks limits only on a surface whose `team_attribution` has `enabled` and `enforce` set, both off by default. On any other surface the calls run.
+- The budget counts only the cost Agent Stream bills, so a spent budget refuses only calls on a platform key. A call on the caller's own key or the customer's stored key still runs. The token cap counts every token.
+- Agent Stream does not check the limits of a disabled team.
+- Agent Stream checks a limit once per request, so a request already running when the limit is reached finishes and can go past it.
+
+Two Agent Stream instances serving at once can each spend up to a team's budget or token cap before seeing the other's spend.
+
+| Flag | Meaning |
+| --- | --- |
+| `--monthly-budget-usd USD` | Monthly budget in US dollars, such as `250` or `99.50`, above 0 and in whole cents |
+| `--monthly-token-cap TOKENS` | Monthly token cap |
+| `--clear budget` or `--clear token-cap` | Remove a limit, so the team has none. Repeatable |
+| `--dry-run` | Show the changes and save nothing |
+
+### Member rate limits
+
+```sh
+fabric agent-stream members limits 6f1c2d3e-0000-4000-8000-000000000001
+
+fabric agent-stream members set-limits 6f1c2d3e-0000-4000-8000-000000000001 --requests-per-minute 60
+fabric agent-stream members set-limits 6f1c2d3e-0000-4000-8000-000000000001 \
+  --tokens-per-minute 100000 --clear requests-per-minute
+```
+
+`members limits` prints:
+
+```text
+LIMIT                VALUE
+requests per minute  60
+tokens per minute    none
+```
+
+With `--output json` it prints `{ "id": "...", "requests_per_minute": 60, "tokens_per_minute": null }`, with `null` for a limit that is not set. A limit of 0, set outside the CLI, gets a note on standard error, since it refuses every call from the member on a surface that checks limits. The member's budget, token cap, and allowed models are in `members get`. A deleted member is refused.
+
+Agent Stream refuses a call from the member once it has made that many requests, or used that many tokens, in the last 60 seconds. Each Agent Stream instance counts on its own and starts again from 0 when it restarts, so with two instances serving, a member can get about twice the limit. Agent Stream checks rate limits only on a surface whose `team_attribution` has `enabled` and `enforce` set, both off by default; on any other surface the calls run. `set-limits` keeps the member's budget, token cap, budget period, and allowed models as they are.
+
+| Flag | Meaning |
+| --- | --- |
+| `--requests-per-minute REQUESTS` | Requests a minute, up to 4294967295 |
+| `--tokens-per-minute TOKENS` | Tokens a minute |
+| `--clear requests-per-minute` or `--clear tokens-per-minute` | Remove a limit, so the member has none. Repeatable |
+| `--dry-run` | Show the changes and save nothing |
+
+### Why 0 is refused
+
+Agent Stream reads 0 differently from one limit to the next, so `set-limits` refuses 0 for every limit and says what to run instead:
+
+| Limit | What Agent Stream does with 0 | Run instead |
+| --- | --- | --- |
+| Team budget or token cap | Treats it as no limit | `--clear budget` or `--clear token-cap` |
+| Member requests or tokens per minute | Refuses every call from the member, on a surface that checks limits | `--clear requests-per-minute` or `--clear tokens-per-minute` to remove the limit, or `members update <id> --status disabled` to block the member |
+
+A negative budget, a budget with more than two decimals (it would show rounded to the cent), a budget over 1000000000000 US dollars, a budget written with an exponent such as `1e3` or that is not a number, and a whole number too large for its field are refused too. Every refusal comes before anything is sent.
+
+### How limits are saved
+
+`set-limits` saves the change the way `update` does, described in [How changes are saved](#how-changes-are-saved): it reads the record, changes only the limits, reads it again and stops if someone else saved it meanwhile, and sends the whole record. `--clear` leaves the field out of the record sent, which Agent Stream stores as no limit. Limits the record already has send nothing. A flag and a `--clear` of the same limit are refused. Reading needs the view permission and saving the edit permission, as for `update`.
+
+Agent Stream checks every member of a team on each save, so `teams set-limits` works only when every member of the team still exists, belongs to no tenant other than the team's, and is visible to this login. Otherwise Agent Stream answers `Member reference is not accessible`, and the CLI adds to that error why the save was refused. `teams limits` notes how many members this login can't see.
+
 ## How changes are saved
 
-Agent Stream replaces the whole member or team on every save and has no version check. So `members update` and `teams update` work like this:
+Agent Stream replaces the whole member or team on every save and has no version check. So `update` and `set-limits` work like this:
 
 1. The CLI reads the record and makes the change on this machine.
-2. It checks the result the way Agent Stream would, and refuses a field name Agent Stream does not know, because Agent Stream would drop it without an error.
+2. For `update`, it checks the result the way Agent Stream would, and refuses a field name Agent Stream does not know, because Agent Stream would drop it without an error. `set-limits` changes only limit values it has already checked.
 3. It reads the record again, and stops with nothing saved if someone else saved it in the meantime. A save that lands in the short gap before the send is still overwritten.
 4. It sends the whole record. A change that leaves the record as it was sends nothing.
 

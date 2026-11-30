@@ -665,6 +665,15 @@ pub fn whole_cell(text: &str) -> String {
     dash_if_blank(flatten(text))
 }
 
+/// An amount in US dollars to the cent, such as `$12.50`, or `-` when it is
+/// not a number.
+#[cfg(feature = "agent-stream")]
+pub fn dollars(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_f64)
+        .map_or_else(|| "-".to_owned(), |amount| format!("${amount:.2}"))
+}
+
 fn dash_if_blank(cell: String) -> String {
     if cell.trim().is_empty() {
         "-".to_owned()
