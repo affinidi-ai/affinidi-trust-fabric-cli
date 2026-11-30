@@ -6,19 +6,33 @@
 # the Agent Stream is refused, that wrong and revoked caller keys and a deny
 # policy are refused, and, with the mock model, how Agent Stream passes on a
 # streamed reply, a tool call, a model error, broken JSON, a slow model, and
-# repeated failures that open the circuit breaker. Every record it creates carries the run id and
-# is deleted again on exit, and the audit settings are put back.
+# repeated failures that open the circuit breaker. Every record it creates carries the run id
+# and is deleted again on exit, and the audit settings are put back. When a cleanup step fails,
+# the script says which record is left and exits non-zero.
+#
+# Some things stay behind on purpose, because Agent Stream keeps them or the CLI cannot
+# remove them:
+#   - the deleted surfaces, which Agent Stream keeps as records with status deleted
+#   - the audit entries the requests left
+#   - with AS_TEST_TOKEN_FILE, the Administrator user the debug test sign-in creates, named
+#     after the run id, and its sign-in session. Agent Stream refuses to delete an
+#     administrator or the caller's own account
 #
 # Not run by CI: it needs a running Agent Stream and writes to it.
 #
+# FABRIC_HOST, FABRIC_TOKEN, and FABRIC_CONNECTION are cleared at the start, because they
+# would override the connection the script signs in with.
+#
 # Settings (environment):
-#   AS_HOST          Agent Stream address, for example https://localhost:8624 (required)
+#   AS_HOST          Agent Stream address, for example https://localhost:8624 (required,
+#                    https:// only)
 #   AS_TOKEN_FILE    file holding an access token (aspat_...) for an account that can
 #                    manage surfaces, secrets, policies, settings, and the Model catalog
 #   AS_TEST_TOKEN_FILE  instead of AS_TOKEN_FILE, for a local debug Agent Stream started
 #                    with AS_TEST_MODE=true: the file holding its AS_TEST_TOKEN. The
 #                    script signs in through the debug test sign-in route, then creates
-#                    a one-day access token with the CLI and revokes it on exit
+#                    a two-hour access token with the CLI and revokes it on exit. The
+#                    token gets only the scopes the run needs (run_scopes below)
 #   MODEL            mock (default) or openai
 #   MOCK_PORT        port for scripts/e2e/mock-llm.py with MODEL=mock (default 18999).
 #                    Agent Stream refuses loopback upstreams, so a debug Agent Stream
@@ -40,6 +54,7 @@
 # Tokens and keys are kept in shell variables and passed on standard input or
 # in FABRIC_TOKEN, never as arguments or in the logs.
 set -uo pipefail
+unset FABRIC_HOST FABRIC_TOKEN FABRIC_CONNECTION
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${AS_HOST:?set AS_HOST to the Agent Stream address}"
@@ -49,7 +64,8 @@ slow_seconds="${SLOW_SECONDS:-12}"
 openai_key_file="${OPENAI_KEY_FILE:-${HOME}/.config/fabric-e2e/openai.key}"
 openai_model="${OPENAI_MODEL:-gpt-4o-mini}"
 fabric="${FABRIC_BIN:-${root}/target/debug/fabric}"
-run_id="e2e-$(date -u +%Y%m%d%H%M%S)"
+# Lowercase letters, digits, and '-' only, so it is valid in every id built from it.
+run_id="e2e-$(date -u +%Y%m%d%H%M%S)-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)"
 out_dir="${OUT_DIR:-${root}/target/e2e/${run_id}}"
 results="${out_dir}/results.tsv"
 
@@ -61,6 +77,8 @@ case "${model}" in
   mock | openai) ;;
   *) echo "MODEL must be mock or openai" >&2; exit 2 ;;
 esac
+# Agent Stream serves HTTPS only, and the script sends credentials to AS_HOST.
+[[ "${AS_HOST}" == https://* ]] || { echo "AS_HOST must start with https://" >&2; exit 2; }
 
 mkdir -p "${out_dir}"
 umask 077
@@ -80,7 +98,11 @@ fake_surface="${run_id}-fakekey"
 fake_secret="${run_id}-fake-key"
 mock_pid=""
 previous_connection=""
+# What cleanup undoes, newest last. A record is added before its create call, so
+# a run stopped during the call still deletes it; not_created names the records
+# whose create call failed, where a failed delete is expected.
 created=()
+not_created=" "
 
 record() { # id capability scenario result(pass|fail|judge) detail
   printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" >>"${results}"
@@ -92,43 +114,95 @@ record() { # id capability scenario result(pass|fail|judge) detail
 # Runs the CLI on the saved connection; stdout to the caller, stderr to the step log.
 as() { "${fabric}" agent-stream -c "${connection}" "$@" 2>>"${out_dir}/cli.log"; }
 
+# Notes that a record's create call failed, so cleanup expects its delete to fail.
+create_failed() { # item
+  not_created+="$1 "
+}
+
+# Puts back the audit settings saved before the run.
+restore_settings() {
+  jq '{audit_enabled, audit_categories}' "${out_dir}/settings-before.json" |
+    as settings set --file - >/dev/null
+}
+
+# The scopes the run's own access token gets with AS_TEST_TOKEN_FILE: only what
+# the steps below use, not the signed-in Administrator's whole role.
+run_scopes=(
+  surfaces.view surfaces.edit surfaces.delete pipes.view pipes.edit pipes.delete
+  secrets.view secrets.edit secrets.delete api_keys.view api_keys.edit api_keys.delete
+  policies.view policies.edit policies.delete settings.view settings.edit audit.view
+  llm_catalog.edit
+)
+
+# Revokes the access token the run created, with the debug sign-in session.
+revoke_minted_token() {
+  FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${session}" "${fabric}" agent-stream \
+    tokens revoke "${minted_token_id}" --yes >/dev/null 2>>"${out_dir}/cli.log"
+}
+
+# Logs out of the run's connection and makes the previous one current again.
+log_out() {
+  as logout >/dev/null || return 1
+  [[ -z "${previous_connection}" ]] ||
+    "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>>"${out_dir}/cli.log"
+}
+
 cleanup() {
+  local rc=$? item what verb act step_rc cleanup_failed=0
   set +e
   echo "--- cleanup"
-  local item
   for ((i = ${#created[@]} - 1; i >= 0; i--)); do
     item="${created[i]}"
+    verb="removed" act="remove"
     case "${item}" in
-      surface) as surfaces delete "${surface}" >/dev/null ;;
-      fake-surface) as surfaces delete "${fake_surface}" >/dev/null ;;
-      fake-secret) as secrets delete "${fake_secret}" >/dev/null ;;
-      revoked-key) as api-keys delete "${revoked_key_id}" --agent-id "${surface}" --yes >/dev/null ;;
-      policy) as policies delete "${policy}" --yes >/dev/null ;;
-      secret) as secrets delete "${secret}" >/dev/null ;;
-      provider) as providers delete "${provider}" </dev/null >/dev/null ;;
-      settings)
-        jq '{audit_enabled, audit_categories}' "${out_dir}/settings-before.json" |
-          as settings set --file - >/dev/null 2>&1
+      surface) what="surface ${surface}"; as surfaces delete "${surface}" >/dev/null ;;
+      fake-surface) what="surface ${fake_surface}"; as surfaces delete "${fake_surface}" >/dev/null ;;
+      fake-secret) what="secret ${fake_secret}"; as secrets delete "${fake_secret}" >/dev/null ;;
+      revoked-key)
+        what="caller key ${revoked_key_id}"
+        as api-keys delete "${revoked_key_id}" --agent-id "${surface}" --yes >/dev/null
         ;;
+      policy) what="policy ${policy}"; as policies delete "${policy}" --yes >/dev/null ;;
+      secret) what="secret ${secret}"; as secrets delete "${secret}" >/dev/null ;;
+      provider) what="provider ${provider}"; as providers delete "${provider}" </dev/null >/dev/null ;;
+      settings) verb="put back" act="put back"; what="the audit settings"; restore_settings ;;
       login)
-        if [[ -n "${minted_token_id}" ]]; then
-          as tokens revoke "${minted_token_id}" --yes >/dev/null &&
-            echo "revoked access token ${minted_token_id}"
-        elif [[ -n "${session}" ]]; then
-          echo "could not find the access token ${run_id} to revoke it" >&2
+        # The saved connection can revoke the token before logout; if it
+        # cannot, the token step below tries again with the session.
+        if [[ -n "${minted_token_id}" ]] && as tokens revoke "${minted_token_id}" --yes >/dev/null; then
+          echo "revoked access token ${minted_token_id}"
+          minted_token_id=""
         fi
-        as logout >/dev/null
-        if [[ -n "${previous_connection}" ]]; then
-          "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>&1
-        fi
+        verb="logged out of" act="log out of"; what="connection ${connection}"
+        log_out
         ;;
+      token)
+        [[ -n "${minted_token_id}" ]] || continue
+        verb="revoked" act="revoke"; what="access token ${minted_token_id}"
+        revoke_minted_token
+        ;;
+      *) continue ;;
     esac
-    echo "removed ${item}"
+    step_rc=$?
+    if [[ ${step_rc} -eq 0 ]]; then
+      echo "${verb} ${what}"
+    elif [[ "${not_created}" == *" ${item} "* ]]; then
+      echo "did not ${act} ${what}: its create call failed, so it may not exist"
+    else
+      echo "could not ${act} ${what}, see cli.log" >&2
+      cleanup_failed=1
+    fi
   done
   [[ -n "${mock_pid}" ]] && kill "${mock_pid}" 2>/dev/null
   echo "results: ${results}"
+  if [[ ${rc} -eq 0 && ${cleanup_failed} -ne 0 ]]; then
+    rc=1
+  fi
+  exit "${rc}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "run ${run_id} against ${AS_HOST} with model ${model}; binary $("${fabric}" --version)"
 
@@ -136,13 +210,21 @@ echo "run ${run_id} against ${AS_HOST} with model ${model}; binary $("${fabric}"
 if [[ -n "${AS_TOKEN_FILE:-}" ]]; then
   access_token="$(tr -d '[:space:]' <"${AS_TOKEN_FILE}")"
 elif [[ -n "${AS_TEST_TOKEN_FILE:-}" ]]; then
-  session="$(curl -sS --max-time 20 -X POST "${AS_HOST}/api/internal/test-support/auth/login" \
-    -H "X-Test-Token: $(tr -d '[:space:]' <"${AS_TEST_TOKEN_FILE}")" \
-    -H 'content-type: application/json' -d "{\"username\":\"${run_id}\"}" | jq -r '.session_token // empty')"
+  session="$(printf 'X-Test-Token: %s\n' "$(tr -d '[:space:]' <"${AS_TEST_TOKEN_FILE}")" |
+    curl -sS --max-time 20 -X POST "${AS_HOST}/api/internal/test-support/auth/login" -H @- \
+      -H 'content-type: application/json' -d "{\"username\":\"${run_id}\"}" | jq -r '.session_token // empty')"
   [[ -n "${session}" ]] || { echo "the debug test sign-in gave no session; is AS_TEST_MODE on?" >&2; exit 1; }
-  expires="$(date -u -v+1d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)"
-  access_token="$(FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${session}" "${fabric}" agent-stream tokens create \
-    --name "${run_id}" --description "end-to-end run" --full-role --expires-at "${expires}" 2>>"${out_dir}/cli.log")"
+  expires="$(date -u -v+2H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)"
+  # The JSON answer holds the secret as `token` and its id as `id`.
+  scope_args=()
+  for scope in "${run_scopes[@]}"; do scope_args+=(--scope "${scope}"); done
+  minted="$(FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${session}" "${fabric}" agent-stream tokens create \
+    --name "${run_id}" --description "end-to-end run" "${scope_args[@]}" --expires-at "${expires}" -o json \
+    2>>"${out_dir}/cli.log")"
+  minted_token_id="$(printf '%s' "${minted}" | jq -r '.id // empty' 2>/dev/null)"
+  [[ -n "${minted_token_id}" ]] && created+=(token)
+  access_token="$(printf '%s' "${minted}" | jq -r '.token // empty' 2>/dev/null)"
+  minted=""
 else
   echo "set AS_TOKEN_FILE or AS_TEST_TOKEN_FILE" >&2
   exit 2
@@ -160,10 +242,6 @@ if printf '%s' "${access_token}" |
 else
   record SI-1 sign-in "login with an access token on stdin" fail "see cli.log"
   exit 1
-fi
-if [[ -n "${session}" ]]; then
-  minted_token_id="$(as tokens list -o json | jq -r --arg n "${run_id}" \
-    '[.access_tokens[] | select(.name == $n) | .id][0] // empty')"
 fi
 whoami="$(as whoami -o json)"
 if jq -e --arg h "${AS_HOST}" 'tostring | contains($h)' <<<"${whoami}" >/dev/null; then
@@ -199,20 +277,27 @@ fi
 if [[ "${model}" == mock ]]; then
   SLOW_SECONDS="${slow_seconds}" python3 -I "${root}/scripts/e2e/mock-llm.py" "${mock_port}" 2>"${out_dir}/mock-llm.log" &
   mock_pid=$!
+  mock_ready=""
   for _ in $(seq 1 25); do
-    curl -sf "http://127.0.0.1:${mock_port}/v1/models" >/dev/null && break
+    curl -sf "http://127.0.0.1:${mock_port}/v1/models" >/dev/null && { mock_ready=1; break; }
     sleep 0.2
   done
+  # Another process on the port could answer in its place, so the mock itself must be running.
+  if [[ -z "${mock_ready}" ]] || ! kill -0 "${mock_pid}" 2>/dev/null; then
+    echo "the mock model did not start on port ${mock_port}; see mock-llm.log" >&2
+    exit 1
+  fi
   # The catalog only takes a public base URL; the surface points at the mock.
+  created+=(provider)
   if as providers create --id "${provider}" --name "E2E mock ${run_id}" \
     --base-url https://example.com --api-schema openai >/dev/null; then
-    created+=(provider)
     if as providers get "${provider}" -o json | jq -e '.api_schema == "openai"' >/dev/null; then
       record PR-1 provider "create a custom LLM provider in the Model catalog" pass "${provider}"
     else
       record PR-1 provider "create a custom LLM provider in the Model catalog" fail "get did not return it"
     fi
   else
+    create_failed provider
     record PR-1 provider "create a custom LLM provider in the Model catalog" fail "see cli.log"
   fi
   provider_type="${provider}"
@@ -231,21 +316,23 @@ else
   model_name="${openai_model}"
   provider_sets=()
 fi
+created+=(secret)
 if printf '%s' "${model_key}" | as secrets create --name "E2E ${run_id}" --secret-id "${secret}" \
   --value-stdin --type ApiKey >/dev/null; then
-  created+=(secret)
   record PR-2 provider "save the model key as a secret" pass "${secret}"
 else
+  create_failed secret
   record PR-2 provider "save the model key as a secret" fail "see cli.log"
 fi
 
 # ---- 4. Policy and audit settings ------------------------------------------
 printf 'package llm.policy\n\ndefault allow := true\n' >"${out_dir}/allow.rego"
+created+=(policy)
 if as policies create --id "${policy}" --name "E2E allow ${run_id}" --policy-type llm \
   --policy-file "${out_dir}/allow.rego" >/dev/null; then
-  created+=(policy)
   record PO-1 audit "create an allow-all LLM policy" pass "${policy}"
 else
+  create_failed policy
   record PO-1 audit "create an allow-all LLM policy" fail "see cli.log"
 fi
 if as settings show --output json >"${out_dir}/settings-before.json"; then
@@ -262,19 +349,20 @@ else
 fi
 
 # ---- 5. Surface with a guardrail -------------------------------------------
+created+=(surface)
 if as surfaces create --id "${surface}" --name "E2E ${run_id}" \
   --set pipe_type.type=llm \
   --set "pipe_type.provider.provider_type=${provider_type}" \
   --set "pipe_type.provider.model=${model_name}" \
   --set "pipe_type.provider.api_key_secret=${secret}" \
-  "${provider_sets[@]}" \
+  ${provider_sets[@]+"${provider_sets[@]}"} \
   --set "route=/llm/${surface}" \
   --set "opa_policy={\"enabled\":true,\"policy_definition_id\":\"${policy}\"}" \
   --set "source_auth={\"type\":\"api_key_provider\",\"agent_id\":\"${surface}\",\"extraction\":{\"source\":\"http_header\",\"field\":\"X-API-Key\"}}" \
   >/dev/null; then
-  created+=(surface)
   record SU-1 surface "create an LLM surface with a policy and caller keys" pass "/llm/${surface}"
 else
+  create_failed surface
   record SU-1 surface "create an LLM surface with a policy and caller keys" fail "see cli.log"
   exit 1
 fi
@@ -292,60 +380,7 @@ else
   record GR-1 guardrail "add a prompt guard that masks email addresses" fail "see cli.log"
 fi
 
-# ---- 6. Requests -----------------------------------------------------------
-endpoint="${AS_HOST}/llm/${surface}/v1/chat/completions"
-email="jane@example.com"
-body="$(jq -nc --arg m "${model_name}" --arg e "${email}" \
-  '{model: $m, max_tokens: 60, messages: [{role: "user", content: ("Repeat this text exactly, nothing else: Write one line to " + $e)}]}')"
-status="$(curl -sS --max-time 60 -o "${out_dir}/reply.json" -w '%{http_code}' "${endpoint}" \
-  -H 'content-type: application/json' -H "X-API-Key: ${caller_key}" -d "${body}")"
-reply="$(jq -r '.choices[0].message.content // empty' "${out_dir}/reply.json" 2>/dev/null)"
-if [[ "${status}" == 200 && -n "${reply}" ]]; then
-  record RQ-1 request "a request with the caller key gets a model reply" pass "HTTP 200"
-else
-  record RQ-1 request "a request with the caller key gets a model reply" fail "HTTP ${status}: $(head -c 200 "${out_dir}/reply.json")"
-fi
-if [[ "${model}" == mock ]]; then
-  # The mock echoes what it received, so the reply shows what the model saw.
-  if [[ "${reply}" != *"${email}"* && "${reply}" == *"<EMAIL>"* ]]; then
-    record GR-2 guardrail "the model receives the email masked" pass "model saw: ${reply}"
-  else
-    record GR-2 guardrail "the model receives the email masked" fail "model saw: ${reply}"
-  fi
-elif [[ -n "${reply}" ]]; then
-  if [[ "${reply}" != *"${email}"* ]]; then
-    record GR-2 guardrail "the email is not in the model reply" judge "reply: $(head -c 120 <<<"${reply}")"
-  else
-    record GR-2 guardrail "the email is not in the model reply" fail "reply repeats the email"
-  fi
-fi
-status="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "${endpoint}" \
-  -H 'content-type: application/json' -d "${body}")"
-if [[ "${status}" == 401 || "${status}" == 403 ]]; then
-  record RQ-2 request "a request without a caller key is refused" pass "HTTP ${status}"
-else
-  record RQ-2 request "a request without a caller key is refused" fail "HTTP ${status}"
-fi
-
-# ---- 7. Audit entry --------------------------------------------------------
-entry="$(as audit list --category policy_decision --scope pipe --limit 5 -o json |
-  jq -c --arg s "${surface}" '[.events[] | select(.surface_id == $s)][0] // empty')"
-if jq -e '.event.policy_decision.decision == "allow"' <<<"${entry}" >/dev/null 2>&1; then
-  record AU-1 audit "read the policy decision the request left" pass \
-    "$(jq -r '.event.policy_decision | "\(.decision) by \(.policy_definition_id) via \(.caller_auth_method)"' <<<"${entry}")"
-else
-  record AU-1 audit "read the policy decision the request left" fail "no allow entry for ${surface}"
-fi
-if [[ -n "${entry}" && "${entry}" != *"${email}"* && "${entry}" != *"${caller_key}"* ]]; then
-  record AU-2 audit "the audit entry holds no request body or caller key" pass "checked the entry text"
-else
-  record AU-2 audit "the audit entry holds no request body or caller key" fail "entry missing or holds request data"
-fi
-if [[ -n "${entry}" ]]; then
-  jq . <<<"${entry}" >"${out_dir}/audit-entry.json"
-fi
-
-# ---- 8. Helpers for the scenarios below ------------------------------------
+# ---- Helpers for the requests below ----------------------------------------
 # Sends a chat body to the surface. The caller key goes to curl on standard
 # input, not as an argument. The answer is saved as NAME.json, its headers as
 # NAME.headers, and "status seconds" as NAME.status in out_dir; prints the
@@ -378,6 +413,19 @@ mock_hits() { # mode
   printf '%s\n' "${count:-0}"
 }
 
+# The newest policy decision with this outcome for the run's surface. Asks up to
+# five times, a second apart, so an entry written just after the answer is found.
+audit_decision() { # allow|deny
+  local found="" _
+  for _ in 1 2 3 4 5; do
+    found="$(as audit list --category policy_decision --scope pipe --decision "$1" --filter "${surface}" \
+      --limit 50 -o json | jq -c --arg s "${surface}" '[.events[]? | select(.surface_id == $s)][0] // empty' 2>/dev/null)"
+    [[ -n "${found}" ]] && break
+    sleep 1
+  done
+  printf '%s' "${found}"
+}
+
 # True with MODEL=mock; otherwise prints that the scenarios were skipped.
 mock_only() { # ids
   [[ "${model}" == mock ]] && return 0
@@ -385,7 +433,58 @@ mock_only() { # ids
   return 1
 }
 
-# ---- 9. Streaming and tool calls -------------------------------------------
+# ---- 6. Requests -----------------------------------------------------------
+endpoint="${AS_HOST}/llm/${surface}/v1/chat/completions"
+email="jane@example.com"
+body="$(jq -nc --arg m "${model_name}" --arg e "${email}" \
+  '{model: $m, max_tokens: 60, messages: [{role: "user", content: ("Repeat this text exactly, nothing else: Write one line to " + $e)}]}')"
+status="$(chat reply "${caller_key}" "${body}")"
+reply="$(jq -r '.choices[0].message.content // empty' "${out_dir}/reply.json" 2>/dev/null)"
+if [[ "${status}" == 200 && -n "${reply}" ]]; then
+  record RQ-1 request "a request with the caller key gets a model reply" pass "HTTP 200"
+else
+  record RQ-1 request "a request with the caller key gets a model reply" fail "HTTP ${status}: $(head -c 200 "${out_dir}/reply.json")"
+fi
+if [[ "${model}" == mock ]]; then
+  # The mock echoes what it received, so the reply shows what the model saw.
+  if [[ "${reply}" != *"${email}"* && "${reply}" == *"<EMAIL>"* ]]; then
+    record GR-2 guardrail "the model receives the email masked" pass "model saw: ${reply}"
+  else
+    record GR-2 guardrail "the model receives the email masked" fail "model saw: ${reply}"
+  fi
+elif [[ -n "${reply}" ]]; then
+  if [[ "${reply}" != *"${email}"* ]]; then
+    record GR-2 guardrail "the email is not in the model reply" judge "reply: $(head -c 120 <<<"${reply}")"
+  else
+    record GR-2 guardrail "the email is not in the model reply" fail "reply repeats the email"
+  fi
+fi
+status="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "${endpoint}" \
+  -H 'content-type: application/json' -d "${body}")"
+if [[ "${status}" == 401 || "${status}" == 403 ]]; then
+  record RQ-2 request "a request without a caller key is refused" pass "HTTP ${status}"
+else
+  record RQ-2 request "a request without a caller key is refused" fail "HTTP ${status}"
+fi
+
+# ---- 7. Audit entry --------------------------------------------------------
+entry="$(audit_decision allow)"
+if jq -e '.event.policy_decision.decision == "allow"' <<<"${entry}" >/dev/null 2>&1; then
+  record AU-1 audit "read the policy decision the request left" pass \
+    "$(jq -r '.event.policy_decision | "\(.decision) by \(.policy_definition_id) via \(.caller_auth_method)"' <<<"${entry}")"
+else
+  record AU-1 audit "read the policy decision the request left" fail "no allow entry for ${surface}"
+fi
+if [[ -n "${entry}" && "${entry}" != *"${email}"* && "${entry}" != *"${caller_key}"* ]]; then
+  record AU-2 audit "the audit entry holds no request body or caller key" pass "checked the entry text"
+else
+  record AU-2 audit "the audit entry holds no request body or caller key" fail "entry missing or holds request data"
+fi
+if [[ -n "${entry}" ]]; then
+  jq . <<<"${entry}" >"${out_dir}/audit-entry.json"
+fi
+
+# ---- 8. Streaming and tool calls -------------------------------------------
 stream_before="$(mock_hits stream)"
 status="$(chat stream "${caller_key}" "$(jq -c '. + {stream: true}' <<<"${body}")" -N)"
 events="$(tr -d '\r' <"${out_dir}/stream.json" | sed -n 's/^data: //p')"
@@ -426,7 +525,7 @@ if mock_only "MB-2"; then
   fi
 fi
 
-# ---- 10. Wrong and revoked caller keys -------------------------------------
+# ---- 9. Wrong and revoked caller keys -------------------------------------
 status="$(chat wrong-key "e2e-wrong-key-${run_id}" "${body}")"
 if [[ "${status}" == 401 || "${status}" == 403 ]]; then
   record RQ-3 request "a wrong caller key is refused" pass "HTTP ${status}"
@@ -454,7 +553,7 @@ else
   fi
 fi
 
-# ---- 11. Deny policy -------------------------------------------------------
+# ---- 10. Deny policy -------------------------------------------------------
 # Replaces the Rego source of the run's policy, keeping the rest of it.
 set_policy() { # rego
   as policies get "${policy}" -o json | jq --arg r "$1" '.policy = $r' |
@@ -472,8 +571,7 @@ if set_policy $'package llm.policy\n\ndefault allow := false\n'; then
   else
     record PO-3 audit "a deny policy refuses the request" fail "HTTP ${status}, model called ${model_calls} times"
   fi
-  denied="$(as audit list --category policy_decision --scope pipe --limit 10 -o json |
-    jq -c --arg s "${surface}" '[.events[] | select(.surface_id == $s and .event.policy_decision.decision == "deny")][0] // empty')"
+  denied="$(audit_decision deny)"
   if [[ -n "${denied}" ]]; then
     record AU-3 audit "the audit log records the deny" pass \
       "$(jq -r '.event.policy_decision | "\(.decision) by \(.policy_definition_id) via \(.caller_auth_method)"' <<<"${denied}")"
@@ -491,7 +589,7 @@ else
   record PO-3 audit "a deny policy refuses the request" fail "policy update failed, see cli.log"
 fi
 
-# ---- 12. Model failures ----------------------------------------------------
+# ---- 11. Model failures ----------------------------------------------------
 # Failures feed the circuit breaker, so the breaker scenario runs last: once it
 # opens, the surface refuses requests for its timeout.
 if mock_only "MB-3 to MB-6"; then
@@ -500,18 +598,23 @@ if mock_only "MB-3 to MB-6"; then
   status="$(chat model-error "${caller_key}" "${fail_body}")"
   model_calls=$(($(mock_hits fail) - fail_before))
   answer="$(<"${out_dir}/model-error.json")"
-  if [[ "${status}" == 502 && "$(error_code model-error)" == provider_error && "${answer}" != *"${caller_key}"* ]]; then
+  if [[ "${status}" == 502 && "$(error_code model-error)" == provider_error && "${answer}" != *"${caller_key}"* &&
+    ${model_calls} -ge 1 ]]; then
     record MB-3 model-behaviour "a model error becomes a clean 502" pass "HTTP 502 provider_error, model called ${model_calls} times"
   else
     record MB-3 model-behaviour "a model error becomes a clean 502" fail \
       "HTTP ${status} $(error_code model-error), model called ${model_calls} times"
   fi
 
+  badjson_before="$(mock_hits badjson)"
   status="$(chat bad-json "${caller_key}" "$(chat_body "[e2e:badjson] Say hello")")"
-  if [[ "${status}" == 502 ]]; then
-    record MB-4 model-behaviour "a model that sends broken JSON becomes a 502" pass "HTTP 502 $(error_code bad-json)"
+  model_calls=$(($(mock_hits badjson) - badjson_before))
+  if [[ "${status}" == 502 && ${model_calls} -ge 1 ]]; then
+    record MB-4 model-behaviour "a model that sends broken JSON becomes a 502" pass \
+      "HTTP 502 $(error_code bad-json), model called ${model_calls} times"
   else
-    record MB-4 model-behaviour "a model that sends broken JSON becomes a 502" fail "HTTP ${status} $(error_code bad-json)"
+    record MB-4 model-behaviour "a model that sends broken JSON becomes a 502" fail \
+      "HTTP ${status} $(error_code bad-json), model called ${model_calls} times"
   fi
 
   if as surfaces update "${surface}" --set request_timeout_seconds=5 >/dev/null; then
@@ -519,7 +622,7 @@ if mock_only "MB-3 to MB-6"; then
     status="$(chat slow "${caller_key}" "$(chat_body "[e2e:slow] Say hello")" --max-time 40)"
     elapsed="$(cut -d' ' -f2 "${out_dir}/slow.status")"
     model_calls=$(($(mock_hits slow) - slow_before))
-    if [[ "${status}" == 504 && "$(error_code slow)" == provider_timeout ]] &&
+    if [[ "${status}" == 504 && "$(error_code slow)" == provider_timeout && ${model_calls} -ge 1 ]] &&
       awk -v e="${elapsed}" -v s="${slow_seconds}" 'BEGIN { exit !(e < s) }'; then
       record MB-5 model-behaviour "a slow model times out with 504" pass \
         "HTTP 504 provider_timeout after ${elapsed}s, model takes ${slow_seconds}s, model called ${model_calls} times"
@@ -545,9 +648,12 @@ if mock_only "MB-3 to MB-6"; then
         break
       fi
     done
-    if [[ -n "${opened_after}" ]]; then
+    if [[ "${opened_after}" == 5 ]]; then
       record MB-6 model-behaviour "repeated model errors open the circuit breaker" pass \
         "opened after ${opened_after} failures; the next request got HTTP ${status} $(error_code "breaker-${attempt}") without reaching the model"
+    elif [[ -n "${opened_after}" ]]; then
+      record MB-6 model-behaviour "repeated model errors open the circuit breaker" judge \
+        "request ${attempt} did not reach the model after ${opened_after} failures, not the 5 the breaker is set to (HTTP ${statuses% })"
     else
       record MB-6 model-behaviour "repeated model errors open the circuit breaker" judge \
         "the model was called on all 8 requests (HTTP ${statuses% }); breaker not confirmed"
@@ -557,16 +663,16 @@ if mock_only "MB-3 to MB-6"; then
   fi
 fi
 
-# ---- 13. A provider that refuses the stored key ----------------------------
+# ---- 12. A provider that refuses the stored key ----------------------------
 # A second surface on the real OpenAI API with a made-up stored key. OpenAI
 # refuses it, and a provider can echo part of a refused key in its error, so
 # the caller must get a 502 that holds no part of the key. This needs internet
 # access to api.openai.com, but no OpenAI account.
 fake_key="sk-e2efake$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 38)"
-if printf '%s' "${fake_key}" | as secrets create --name "E2E fake key ${run_id}" --secret-id "${fake_secret}" \
-  --value-stdin --type ApiKey >/dev/null; then
-  created+=(fake-secret)
-fi
+created+=(fake-secret)
+printf '%s' "${fake_key}" | as secrets create --name "E2E fake key ${run_id}" --secret-id "${fake_secret}" \
+  --value-stdin --type ApiKey >/dev/null || create_failed fake-secret
+created+=(fake-surface)
 if as surfaces create --id "${fake_surface}" --name "E2E fake key ${run_id}" \
   --set pipe_type.type=llm \
   --set pipe_type.provider.provider_type=openai \
@@ -575,12 +681,13 @@ if as surfaces create --id "${fake_surface}" --name "E2E fake key ${run_id}" \
   --set "route=/llm/${fake_surface}" \
   --set "source_auth={\"type\":\"api_key_provider\",\"agent_id\":\"${fake_surface}\",\"extraction\":{\"source\":\"http_header\",\"field\":\"X-API-Key\"}}" \
   >/dev/null; then
-  created+=(fake-surface)
   fake_caller_key="$(as api-keys create "${fake_surface}" --client-id "${fake_surface}")"
   status="$(endpoint="${AS_HOST}/llm/${fake_surface}/v1/chat/completions" \
     chat fake-key "${fake_caller_key}" "$(jq -nc '{model: "gpt-4o-mini", messages: [{role: "user", content: "hi"}]}')")"
   upstream="$(jq -r '.error.upstream_status // empty' "${out_dir}/fake-key.json" 2>/dev/null)"
-  if grep -qF -e "${fake_key:0:10}" -e "${fake_key: -4}" "${out_dir}/fake-key.json"; then
+  # Parts of the random tail, compared in the shell so the key is never an argument.
+  fake_reply="$(cat "${out_dir}/fake-key.json" 2>/dev/null)"
+  if [[ "${fake_reply}" == *"${fake_key:10:8}"* || "${fake_reply}" == *"${fake_key: -4}"* ]]; then
     record PR-3 provider "a refused stored key does not reach the caller" fail "HTTP ${status}: the reply holds part of the key"
   elif [[ "${status}" == 502 && "${upstream}" == 401 ]]; then
     record PR-3 provider "a refused stored key does not reach the caller" pass \
@@ -590,6 +697,7 @@ if as surfaces create --id "${fake_surface}" --name "E2E fake key ${run_id}" \
       "HTTP ${status}, upstream ${upstream:-none}; is api.openai.com reachable? see fake-key.json"
   fi
 else
+  create_failed fake-surface
   record PR-3 provider "a refused stored key does not reach the caller" fail "could not create the surface, see cli.log"
 fi
 

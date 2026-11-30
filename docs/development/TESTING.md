@@ -217,14 +217,27 @@ the Agent Stream is refused, and runs the scenarios in [Scenarios](#scenarios). 
 run it, because it needs a running Agent Stream and writes to it.
 
 Each step prints one line with an id, such as `GR-2`, and `pass`, `fail`, or `judge` (a
-result a person must read). The lines are also saved in `target/e2e/<run id>/results.tsv`,
-with the CLI's standard error in `cli.log` next to it. The script exits non-zero when a step
-fails.
+result a person must read). The lines are also saved in `results.tsv` in `OUT_DIR` (default
+`target/e2e/<run id>`), with the CLI's standard error in `cli.log` next to it. The script
+tests the binary in `FABRIC_BIN` (default `target/debug/fabric`), and refuses an `AS_HOST`
+that does not start with `https://`. It clears `FABRIC_HOST`, `FABRIC_TOKEN`, and
+`FABRIC_CONNECTION` first, because they would override the connection it signs in with.
+The script exits non-zero when a step fails or the mock model does not start.
 
 Every record the script creates is named after the run id and deleted when it exits, and the
-audit settings are put back. Sign-in saves a connection named after the run id in your real
-CLI configuration and credential store, as a login does; the script logs it out on exit and
+audit settings are put back. When a cleanup step fails, the script names the record it left
+and exits non-zero. Sign-in saves a connection named after the run id in your real CLI
+configuration and credential store, as a login does; the script logs it out on exit and
 makes your previous connection current again.
+
+These stay on the Agent Stream after the run, because Agent Stream keeps them or the CLI
+cannot remove them:
+
+- The deleted surfaces, which Agent Stream keeps as records with status `deleted`.
+- The audit entries the requests left.
+- With `AS_TEST_TOKEN_FILE`, the Administrator user the test sign-in creates, named after the
+  run id, and its sign-in session. Agent Stream refuses to delete an administrator or the
+  caller's own account.
 
 ### Against a local debug Agent Stream
 
@@ -250,8 +263,10 @@ AS_HOST=https://localhost:<https port> AS_TEST_TOKEN_FILE=/path/to/test-token \
   ./scripts/agent-stream-e2e.sh
 ```
 
-The script signs in through the test route, creates a one-day access token with
-`fabric agent-stream tokens create`, signs in with that token, and revokes it on exit.
+The script signs in through the test route, creates a two-hour access token with
+`fabric agent-stream tokens create`, signs in with that token, and revokes it on exit. The
+token gets only the scopes the run needs (`run_scopes` in the script), not the
+Administrator's whole role.
 
 ### Model
 
@@ -291,12 +306,12 @@ a note.
 | `RQ-3` | A wrong caller key is refused | HTTP 401 or 403 |
 | `RQ-4` | A revoked caller key is refused | A second key gets HTTP 200, then 401 or 403 after `api-keys revoke` |
 | `PO-3` | A deny policy refuses the request | With the policy's Rego set to `default allow := false`, HTTP 403 and, with the mock, no model call. Another 4xx is marked `judge` |
-| `AU-3` | The audit log records the deny | `audit list` has a `deny` policy decision for the surface |
+| `AU-3` | The audit log records the deny | `audit list --decision deny --filter <surface>` has a `deny` policy decision for the surface, asked up to five times a second apart |
 | `PO-4` | The allow policy is put back and requests pass again | HTTP 200 |
-| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error` and no caller key in the body. The detail says how many times the model was called |
-| `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 |
-| `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS` |
-| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, a failing request is answered without reaching the model within 8 attempts. Otherwise it is marked `judge` |
+| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error`, no caller key in the body, and at least one model call |
+| `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 and at least one model call |
+| `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS`, and at least one model call |
+| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, the sixth failing request is answered without reaching the model. A breaker that opens after another count, or not within 8 attempts, is marked `judge` with the counts |
 | `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account; without it, it is marked `judge` |
 
 ### Against another Agent Stream
@@ -305,6 +320,10 @@ Put an access token (`aspat_...`) for an account that can manage surfaces, secre
 policies, settings, and the Model catalog in a file, and pass it as `AS_TOKEN_FILE` in place
 of `AS_TEST_TOKEN_FILE`. Use `MODEL=openai`, since a remote Agent Stream cannot reach the mock
 on your machine. The script does not revoke a token it was given.
+
+The run turns on the appliance-wide audit log and its policy decision category until
+cleanup puts the saved settings back. Two runs that overlap can leave the settings changed,
+because the second run saves the first run's settings as the ones to put back.
 
 ## Coverage
 
