@@ -8,7 +8,9 @@ use clap::{ArgGroup, Args, Subcommand};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::records::{self, Kind, Status, check_fields, known_names, listed, present, text_field};
+use super::records::{
+    self, Kind, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
+};
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal},
     commands::{Output, confirmation_line, print_list, print_outcome, read_json},
@@ -28,6 +30,7 @@ pub const MEMBERS: Kind = Kind {
         "tokens_per_minute",
         "allowed_models",
     ],
+    limits: &["requests_per_minute", "tokens_per_minute"],
 };
 
 /// The top-level fields of an Agent Stream member, as Agent Stream stores and
@@ -91,9 +94,11 @@ pub enum MemberCommand {
     /// Before anything is sent, the CLI checks the member as Agent Stream
     /// would: at least one identifier, each with a kind it knows and a value
     /// that is not blank, an email that looks like one, and only field names
-    /// Agent Stream knows. A budget, token cap, rate limit, or allowed models
-    /// in --file is refused: these commands don't set them. A document with
-    /// both `identifier` and `identifiers` is refused too.
+    /// Agent Stream knows. A budget, token cap, budget period, rate limit, or
+    /// allowed models in --file is refused: set rate limits with `members
+    /// set-limits` once the member exists, and the CLI does not set the
+    /// others. A document with both `identifier` and `identifiers` is refused
+    /// too.
     ///
     /// The CLI then reads the member list and refuses an identifier whose
     /// value another member already has, of any kind: Agent Stream matches a
@@ -117,21 +122,22 @@ pub enum MemberCommand {
     /// The CLI reads the member, applies the change on this machine, and
     /// checks it as `create` does; when the identifiers change, an identifier
     /// value another member this login can see already has is refused. It
-    /// then reads the member
-    /// again, stops if
-    /// it was saved meanwhile, and otherwise sends the whole member, so its
-    /// budget, token cap, rate limits, and allowed models stay as they are.
-    /// Agent Stream has no version check, so a save that lands in the short
-    /// gap between that last read and the send is still overwritten. A change
-    /// that leaves the member as it is sends nothing.
+    /// then reads the member again, stops if it was saved meanwhile, and
+    /// otherwise sends the whole member, so its budget, token cap, budget
+    /// period, rate limits, and allowed models stay as they are; `set-limits`
+    /// changes the rate limits. Agent Stream has no version check, so a save
+    /// that lands in the short gap between that last read and the send is
+    /// still overwritten. A change that leaves the member as it is sends
+    /// nothing.
     ///
     /// --file replaces the whole member. It must hold the `updated_at` the
     /// member has now, so start it from `members get`; a copy read before
     /// another save is refused. Its `created_at`, `updated_at`, `tenant_id`,
     /// `system`, `auto_provisioned`, and `test_fixture` are replaced with the
-    /// stored ones, with a note for each that differed. Its budget, token cap, budget period, rate limits, and
-    /// allowed models must match the stored ones; any it leaves out are kept.
-    /// A deleted member can't be changed.
+    /// stored ones, with a note for each that differed. Its budget, token cap,
+    /// budget period, rate limits, and allowed models must match the stored
+    /// ones, and any it leaves out are kept; change the rate limits with
+    /// `set-limits`. A deleted member can't be changed.
     ///
     /// Table output lists each changed field; --output json prints the member
     /// as Agent Stream answered the save. --dry-run shows the changes, or
@@ -139,6 +145,42 @@ pub enum MemberCommand {
     /// nothing.
     #[command(after_long_help = UPDATE_EXAMPLES)]
     Update(UpdateArgs),
+    /// Show a member's rate limits: requests per minute and tokens per
+    /// minute.
+    ///
+    /// "none" means no limit is set. A limit of 0, set outside the CLI, gets a
+    /// note on standard error, since Agent Stream then refuses every call from
+    /// the member on a surface that checks limits. A deleted member is
+    /// refused, since Agent Stream no longer recognises its calls. --output
+    /// json prints the
+    /// member's `id`, `requests_per_minute`, and `tokens_per_minute`, with
+    /// `null` for a limit that is not set. The member's budget, token cap,
+    /// and allowed models are in `members get`.
+    #[command(after_long_help = LIMITS_EXAMPLES)]
+    Limits {
+        /// Id of the member (see `fabric agent-stream members list`).
+        id: String,
+    },
+    /// Set or clear a member's rate limits.
+    ///
+    /// Agent Stream refuses a call from the member once it has made that many
+    /// requests, or used that many tokens, in the last 60 seconds. It checks
+    /// rate limits only on a surface whose `team_attribution` has `enabled`
+    /// and `enforce` set, both off by default. --clear removes a limit, so the
+    /// member has none. 0 is refused, because Agent Stream would then refuse
+    /// every call from the member on such a surface; to block a member, use
+    /// `members update --status disabled`. The member's budget, token cap,
+    /// budget period, and allowed models stay as they are.
+    ///
+    /// The CLI saves the change as `update` does: it reads the member,
+    /// changes only its rate limits, reads it again and stops if it was saved
+    /// meanwhile, and otherwise sends the whole member. Limits the member
+    /// already has send nothing. A deleted member can't be changed. Table
+    /// output lists each changed field; --output json prints the member as
+    /// Agent Stream answered the save. --dry-run shows the changes, or with
+    /// --output json the changes and the whole new member, and saves nothing.
+    #[command(after_long_help = SET_LIMITS_EXAMPLES)]
+    SetLimits(SetLimitsArgs),
     /// Delete a member.
     ///
     /// Agent Stream keeps it, marked deleted, for its usage history, and no
@@ -189,6 +231,23 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
   Replace an email address:
     fabric agent-stream members update 6f1c2d3e-0000-4000-8000-000000000001 \
       --remove-identifier email:ada@old.example --add-identifier email:ada@example.com"#;
+
+/// Examples shown at the bottom of `members limits --help`.
+const LIMITS_EXAMPLES: &str = r#"Examples:
+  Show a member's rate limits:
+    fabric agent-stream members limits 6f1c2d3e-0000-4000-8000-000000000001"#;
+
+/// Examples shown at the bottom of `members set-limits --help`.
+const SET_LIMITS_EXAMPLES: &str = r#"Examples:
+  Allow a member 60 requests a minute, after a dry run:
+    fabric agent-stream members set-limits 6f1c2d3e-0000-4000-8000-000000000001 \
+      --requests-per-minute 60 --dry-run
+    fabric agent-stream members set-limits 6f1c2d3e-0000-4000-8000-000000000001 \
+      --requests-per-minute 60
+
+  Cap its tokens a minute and remove its request limit:
+    fabric agent-stream members set-limits 6f1c2d3e-0000-4000-8000-000000000001 \
+      --tokens-per-minute 100000 --clear requests-per-minute"#;
 
 /// Examples shown at the bottom of `members delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
@@ -257,6 +316,86 @@ pub struct UpdateArgs {
     dry_run: bool,
 }
 
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true)
+    .args(["requests_per_minute", "tokens_per_minute", "clear"])))]
+pub struct SetLimitsArgs {
+    /// Id of the member (see `fabric agent-stream members list`).
+    id: String,
+    /// New limit of requests a minute. Must be above 0.
+    #[arg(long, value_name = "REQUESTS", value_parser = parse_requests_per_minute, allow_negative_numbers = true)]
+    requests_per_minute: Option<u32>,
+    /// New limit of tokens a minute. Must be above 0.
+    #[arg(long, value_name = "TOKENS", value_parser = parse_tokens_per_minute, allow_negative_numbers = true)]
+    tokens_per_minute: Option<u64>,
+    /// Remove a limit, so the member has none. Repeatable.
+    #[arg(long, value_enum, value_name = "LIMIT")]
+    clear: Vec<MemberLimit>,
+    /// Show what would change, and save nothing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// A limit `members set-limits --clear` removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum MemberLimit {
+    /// The limit of requests a minute.
+    RequestsPerMinute,
+    /// The limit of tokens a minute.
+    TokensPerMinute,
+}
+
+impl MemberLimit {
+    /// The member field that holds the limit.
+    fn field(self) -> &'static str {
+        match self {
+            Self::RequestsPerMinute => "requests_per_minute",
+            Self::TokensPerMinute => "tokens_per_minute",
+        }
+    }
+
+    /// The name --clear takes for the limit.
+    fn name(self) -> &'static str {
+        match self {
+            Self::RequestsPerMinute => "requests-per-minute",
+            Self::TokensPerMinute => "tokens-per-minute",
+        }
+    }
+
+    /// How `members limits` names the limit.
+    fn label(self) -> &'static str {
+        match self {
+            Self::RequestsPerMinute => "requests per minute",
+            Self::TokensPerMinute => "tokens per minute",
+        }
+    }
+}
+
+/// Why a rate limit of 0 is refused, and what to run instead for the member
+/// `id`: Agent Stream would refuse every call from the member on a surface
+/// that checks limits.
+fn zero_rate_advice(
+    limit: MemberLimit,
+    id: &str,
+) -> String {
+    format!(
+        "Agent Stream would refuse every call from the member on a surface that checks limits; use `fabric \
+         agent-stream members set-limits {id} --clear {}` to remove the limit, or `fabric agent-stream members \
+         update {id} --status disabled` to block the member",
+        limit.name()
+    )
+}
+
+/// The value of --requests-per-minute: a whole number above 0.
+fn parse_requests_per_minute(text: &str) -> std::result::Result<u32, String> {
+    records::parse_count(text, u64::from(u32::MAX), &zero_rate_advice(MemberLimit::RequestsPerMinute, "<id>"))
+}
+
+/// The value of --tokens-per-minute: a whole number above 0.
+fn parse_tokens_per_minute(text: &str) -> std::result::Result<u64, String> {
+    records::parse_count(text, u64::MAX, &zero_rate_advice(MemberLimit::TokensPerMinute, "<id>"))
+}
+
 /// Runs one `members` command. `connect` gives the client of the Agent Stream
 /// to talk to, and is only called for a command that sends something, so
 /// `create --dry-run` needs no saved login.
@@ -271,6 +410,9 @@ pub async fn run(
         }
         command => command,
     };
+    if let MemberCommand::SetLimits(args) = &command {
+        refuse_set_and_clear(args)?;
+    }
     let client = connect().await?;
     match command {
         MemberCommand::List => {
@@ -322,6 +464,18 @@ pub async fn run(
             refuse_identifiers_in_use(&client, &after, Some(&args.id), &identifier_values(&before)).await?;
             records::save(&client, MEMBERS, &args.id, &before, after, args.dry_run, output).await
         }
+        MemberCommand::Limits { id } => {
+            limits_report(&client, &id, output)
+                .await?
+                .print();
+            Ok(())
+        }
+        MemberCommand::SetLimits(args) => {
+            if let Some(text) = set_limits_text(&client, &args, output).await? {
+                println!("{text}");
+            }
+            Ok(())
+        }
         MemberCommand::Delete { id } => {
             let answer = client
                 .request(Method::DELETE, &MEMBERS.record_path(&id)?, None)
@@ -329,6 +483,101 @@ pub async fn run(
             print_outcome(&answer, output, &confirmation_line("Deleted", "member", &id))
         }
     }
+}
+
+/// `members limits` without the printing: a table of the member's rate
+/// limits, or with --output json its id and rate limits, `null` for one not
+/// set. A limit of 0 gets a note, since it refuses every call.
+async fn limits_report(
+    client: &GatewayClient,
+    id: &str,
+    output: Output,
+) -> Result<LimitsReport> {
+    let member = MEMBERS
+        .read(client, id)
+        .await?;
+    if text_field(&member, "status") == "deleted" {
+        bail!("member '{id}' is deleted, so Agent Stream no longer recognises its calls or applies its limits");
+    }
+    let limit = |limit: MemberLimit| present(member.get(limit.field())).cloned();
+    let notes = [MemberLimit::RequestsPerMinute, MemberLimit::TokensPerMinute]
+        .into_iter()
+        .filter(|kind| limit(*kind).and_then(|value| value.as_u64()) == Some(0))
+        .map(|kind| format!("note: {} is 0: {}", kind.label(), zero_rate_advice(kind, id)))
+        .collect();
+    let stdout = match output {
+        Output::Json => pretty_json_for_terminal(&json!({
+            "id": id,
+            "requests_per_minute": limit(MemberLimit::RequestsPerMinute),
+            "tokens_per_minute": limit(MemberLimit::TokensPerMinute),
+        }))?,
+        Output::Table => tables::format_rows(
+            &["LIMIT", "VALUE"],
+            &[MemberLimit::RequestsPerMinute, MemberLimit::TokensPerMinute]
+                .map(|kind| vec![kind.label().to_owned(), records::limit_cell(limit(kind).as_ref())]),
+        )
+        .join("\n"),
+    };
+    Ok(LimitsReport { stdout, notes })
+}
+
+/// Refuses a flag and a --clear of the same limit, before anything is read.
+fn refuse_set_and_clear(args: &SetLimitsArgs) -> Result<()> {
+    let set = |limit: MemberLimit| match limit {
+        MemberLimit::RequestsPerMinute => args
+            .requests_per_minute
+            .is_some(),
+        MemberLimit::TokensPerMinute => args
+            .tokens_per_minute
+            .is_some(),
+    };
+    if let Some(limit) = args
+        .clear
+        .iter()
+        .find(|limit| set(**limit))
+    {
+        bail!("--{0} and --clear {0} both change the same limit; give one of them", limit.name());
+    }
+    Ok(())
+}
+
+/// The changes `members set-limits` makes: the fields to set, with their
+/// values, and the fields to clear.
+fn limit_changes(args: &SetLimitsArgs) -> LimitChanges {
+    let mut changes = LimitChanges::default();
+    if let Some(requests) = args.requests_per_minute {
+        changes
+            .set
+            .push((MemberLimit::RequestsPerMinute.field(), json!(requests)));
+    }
+    if let Some(tokens) = args.tokens_per_minute {
+        changes
+            .set
+            .push((MemberLimit::TokensPerMinute.field(), json!(tokens)));
+    }
+    changes.clear = args
+        .clear
+        .iter()
+        .map(|limit| limit.field())
+        .collect();
+    changes
+}
+
+/// `members set-limits` after [`refuse_set_and_clear`], without the
+/// printing: reads the member, refuses a deleted one, and saves it with its
+/// rate limits changed through [`records::save_text`], which gives the text
+/// to print.
+async fn set_limits_text(
+    client: &GatewayClient,
+    args: &SetLimitsArgs,
+    output: Output,
+) -> Result<Option<String>> {
+    let before = MEMBERS
+        .read(client, &args.id)
+        .await?;
+    records::refuse_deleted(MEMBERS, &before, &args.id)?;
+    let after = limit_changes(args).applied_to(&before);
+    records::save_text(client, MEMBERS, &args.id, &before, after, args.dry_run, output).await
 }
 
 /// The member `members create` sends: the --file document, or one built from
@@ -1235,6 +1484,341 @@ mod tests {
             .expect("--output json prints the member as it is");
         assert_eq!(serde_json::from_str::<Value>(&json_text).unwrap(), before);
         assert!(start_lines(&requests).is_empty());
+    }
+
+    /// A stored member with rate limits, and a budget, budget period, and
+    /// allowed models that `set-limits` must keep.
+    const LIMITED: &str = r#"{"id":"6f1c2d3e-0000-4000-8000-000000000001","name":"Ada","status":"enabled",
+        "identifiers":[{"kind":"email","email":"ada@example.com"}],"monthly_budget_usd":50.0,
+        "budget_period_anchor":"2026-10-15T00:00:00Z","allowed_models":["gpt-4o-mini"],"requests_per_minute":60,
+        "tokens_per_minute":100000,"created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#;
+
+    const GET_LIMITED: Route = ("GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", LIMITED);
+    const MEMBER_LINE: &str = "GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001 HTTP/1.1";
+    const PUT_LINE: &str = "PUT /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001 HTTP/1.1";
+
+    #[tokio::test]
+    async fn limits_prints_the_rate_limits_and_none_for_one_not_set() {
+        let (host, requests) = scripted_agent_stream(vec![GET_LIMITED]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, MEMBER_ID, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(
+            report
+                .stdout
+                .lines()
+                .collect::<Vec<_>>(),
+            ["LIMIT                VALUE", "requests per minute  60", "tokens per minute    100000"]
+        );
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(start_lines(&requests), [MEMBER_LINE]);
+        assert!(sends_bearer(&requests.lock().unwrap()[0], TEST_ACCESS_TOKEN));
+
+        let (host, _) = scripted_agent_stream(vec![GET_STORED]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, MEMBER_ID, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(
+            report
+                .stdout
+                .lines()
+                .collect::<Vec<_>>(),
+            ["LIMIT                VALUE", "requests per minute  none", "tokens per minute    none"]
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_notes_a_rate_limit_of_zero_set_outside_the_cli_and_what_to_run_instead() {
+        let blocked = r#"{"id":"6f1c2d3e-0000-4000-8000-000000000001","requests_per_minute":0,
+            "tokens_per_minute":500,"identifiers":[{"kind":"custom","value":"x"}]}"#;
+        let (host, _) = scripted_agent_stream(vec![(
+            "GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001",
+            "HTTP/1.1 200 OK",
+            blocked,
+        )])
+        .await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, MEMBER_ID, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(report.stdout.lines().nth(1), Some("requests per minute  0"));
+        assert_eq!(
+            report.notes,
+            [format!(
+                "note: requests per minute is 0: Agent Stream would refuse every call from the member on a surface \
+                 that checks limits; use `fabric agent-stream members set-limits {MEMBER_ID} --clear \
+                 requests-per-minute` to remove the limit, or `fabric agent-stream members update {MEMBER_ID} \
+                 --status disabled` to block the member"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_with_json_output_prints_the_id_and_rate_limits_with_null_for_one_not_set() {
+        let unlimited_tokens = r#"{"id":"6f1c2d3e-0000-4000-8000-000000000001","requests_per_minute":60,
+            "identifiers":[{"kind":"custom","value":"x"}]}"#;
+        let (host, _) = scripted_agent_stream(vec![(
+            "GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001",
+            "HTTP/1.1 200 OK",
+            unlimited_tokens,
+        )])
+        .await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, MEMBER_ID, Output::Json)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&report.stdout).unwrap(),
+            json!({"id": MEMBER_ID, "requests_per_minute": 60, "tokens_per_minute": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_refuses_a_deleted_member() {
+        let deleted = r#"{"id":"m-gone","status":"deleted","requests_per_minute":5}"#;
+        let (result, requests) = run_members(
+            &["members", "limits", "m-gone"],
+            vec![("GET /api/v1/members/m-gone", "HTTP/1.1 200 OK", deleted)],
+        )
+        .await;
+        assert_eq!(
+            error_text(result),
+            "member 'm-gone' is deleted, so Agent Stream no longer recognises its calls or applies its limits"
+        );
+        assert_eq!(start_lines(&requests), ["GET /api/v1/members/m-gone HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn set_limits_sends_the_whole_member_and_keeps_its_budget_period_and_models() {
+        let (result, requests) = run_members(
+            &["members", "set-limits", MEMBER_ID, "--requests-per-minute", "120"],
+            vec![GET_LIMITED, PUT_OK],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(start_lines(&requests), [MEMBER_LINE, MEMBER_LINE, PUT_LINE]);
+        let mut expected: Value = serde_json::from_str(LIMITED).unwrap();
+        expected["requests_per_minute"] = json!(120);
+        assert_eq!(body_of(&requests, 2), expected);
+    }
+
+    #[tokio::test]
+    async fn set_limits_clear_removes_the_limit_from_the_member_sent() {
+        let (result, requests) = run_members(
+            &["members", "set-limits", MEMBER_ID, "--clear", "requests-per-minute", "--clear", "tokens-per-minute"],
+            vec![GET_LIMITED, PUT_OK],
+        )
+        .await;
+        result.unwrap();
+        let sent = body_of(&requests, 2);
+        assert!(
+            sent.get("requests_per_minute")
+                .is_none()
+                && sent
+                    .get("tokens_per_minute")
+                    .is_none(),
+            "{sent}"
+        );
+        assert_eq!(sent["monthly_budget_usd"], json!(50.0));
+        assert_eq!(sent["allowed_models"], json!(["gpt-4o-mini"]));
+    }
+
+    #[tokio::test]
+    async fn set_limits_dry_run_and_limits_already_set_send_nothing() {
+        for words in [
+            &["members", "set-limits", MEMBER_ID, "--tokens-per-minute", "5000", "--dry-run"][..],
+            &["-o", "json", "members", "set-limits", MEMBER_ID, "--clear", "tokens-per-minute", "--dry-run"],
+            &["members", "set-limits", MEMBER_ID, "--requests-per-minute", "60", "--tokens-per-minute", "100000"],
+            &["-o", "json", "members", "set-limits", MEMBER_ID, "--requests-per-minute", "60"],
+        ] {
+            let (result, requests) = run_members(words, vec![GET_LIMITED, PUT_OK]).await;
+            result.unwrap();
+            assert_eq!(start_lines(&requests), [MEMBER_LINE], "{words:?}");
+        }
+    }
+
+    #[test]
+    fn set_limits_refuses_zero_and_out_of_range_values_with_what_to_run_instead() {
+        let cases: [(&[&str], &str); 6] = [
+            (
+                &["--requests-per-minute", "0"],
+                "0 is refused: Agent Stream would refuse every call from the member on a surface that checks \
+                 limits; use `fabric agent-stream members set-limits <id> --clear requests-per-minute` to remove the \
+                 limit, or `fabric agent-stream members update <id> --status disabled` to block the member",
+            ),
+            (&["--tokens-per-minute", "0"], "members set-limits <id> --clear tokens-per-minute` to remove the limit"),
+            (&["--requests-per-minute", "4294967296"], "must be a whole number from 1 to 4294967295"),
+            (&["--requests-per-minute", "-1"], "must be a whole number from 1 to 4294967295"),
+            (&["--tokens-per-minute", "lots"], "must be a whole number from 1 to 18446744073709551615"),
+            (&["--clear", "budget"], "[possible values: requests-per-minute, tokens-per-minute]"),
+        ];
+        for (flags, expected) in cases {
+            let mut words = vec!["fabric", "agent-stream", "members", "set-limits", MEMBER_ID];
+            words.extend_from_slice(flags);
+            let text = match Cli::try_parse_from(words) {
+                Ok(_) => panic!("{flags:?} was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(text.contains(expected), "{flags:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_limits_refuses_a_flag_and_a_clear_of_the_same_limit_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = super::super::dispatch_with(
+            stream_args(&[
+                "members",
+                "set-limits",
+                MEMBER_ID,
+                "--tokens-per-minute",
+                "10",
+                "--clear",
+                "tokens-per-minute",
+            ]),
+            Config::default(),
+            &UnusedKeyring,
+            &dir.path()
+                .join("agent-stream.toml"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "--tokens-per-minute and --clear tokens-per-minute both change the same limit; give one of them"
+        );
+    }
+
+    /// `members set-limits` arguments for the member [`MEMBER_ID`].
+    fn set_limits_args(
+        requests_per_minute: Option<u32>,
+        clear: Vec<MemberLimit>,
+        dry_run: bool,
+    ) -> SetLimitsArgs {
+        SetLimitsArgs {
+            id: MEMBER_ID.to_owned(),
+            requests_per_minute,
+            tokens_per_minute: None,
+            clear,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_limits_prints_the_changes_of_a_dry_run_in_table_and_json_output() {
+        let (host, requests) = scripted_agent_stream(vec![GET_LIMITED]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let args = set_limits_args(Some(120), vec![MemberLimit::TokensPerMinute], true);
+        let table = set_limits_text(&client, &args, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(
+            table.as_deref(),
+            Some(
+                "Changes:\n  requests_per_minute: 60 -> 120\n  tokens_per_minute: 100000 -> (absent)\n\nDry run: nothing was saved."
+            )
+        );
+        let preview: Value = serde_json::from_str(
+            &set_limits_text(&client, &args, Output::Json)
+                .await
+                .unwrap()
+                .expect("a dry run prints its changes"),
+        )
+        .unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["after"]["requests_per_minute"], json!(120));
+        assert!(
+            preview["after"]
+                .get("tokens_per_minute")
+                .is_none(),
+            "{preview}"
+        );
+        assert_eq!(preview["after"]["monthly_budget_usd"], json!(50.0));
+        assert_eq!(start_lines(&requests), [MEMBER_LINE, MEMBER_LINE]);
+    }
+
+    #[tokio::test]
+    async fn set_limits_prints_nothing_when_the_member_already_matches_and_the_changes_after_a_save() {
+        let (host, requests) = scripted_agent_stream(vec![GET_LIMITED, PUT_OK]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let matching = set_limits_args(Some(60), Vec::new(), false);
+        assert_eq!(
+            set_limits_text(&client, &matching, Output::Table)
+                .await
+                .unwrap(),
+            None
+        );
+        let stored_json = set_limits_text(&client, &matching, Output::Json)
+            .await
+            .unwrap()
+            .expect("--output json prints the member as it is");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_json).unwrap(),
+            serde_json::from_str::<Value>(LIMITED).unwrap()
+        );
+        assert_eq!(start_lines(&requests), [MEMBER_LINE, MEMBER_LINE]);
+
+        let saved = set_limits_text(
+            &client,
+            &set_limits_args(None, vec![MemberLimit::RequestsPerMinute], false),
+            Output::Table,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            Some(format!("Changes:\n  requests_per_minute: 60 -> (absent)\nUpdated member '{MEMBER_ID}'"))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_limits_stops_when_the_member_was_saved_after_it_was_read_and_refuses_a_deleted_member() {
+        let (result, requests) = run_members(
+            &["members", "set-limits", MEMBER_ID, "--requests-per-minute", "10"],
+            vec![
+                GET_STORED,
+                ("GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED_LATER),
+                PUT_OK,
+            ],
+        )
+        .await;
+        assert!(error_text(result).contains("saved by someone else"));
+        assert_eq!(start_lines(&requests), [MEMBER_LINE, MEMBER_LINE]);
+
+        let deleted = r#"{"id":"m-gone","status":"deleted","identifiers":[{"kind":"custom","value":"x"}]}"#;
+        let (result, requests) = run_members(
+            &["members", "set-limits", "m-gone", "--requests-per-minute", "10"],
+            vec![("GET /api/v1/members/m-gone", "HTTP/1.1 200 OK", deleted)],
+        )
+        .await;
+        assert_eq!(error_text(result), "member 'm-gone' is deleted, so it can't be changed");
+        assert_eq!(start_lines(&requests), ["GET /api/v1/members/m-gone HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_set_limits_agent_stream_never_answers_says_the_member_may_be_saved_and_how_to_check() {
+        let (host, requests) = super::super::records::tests::answering_reads_dropping_writes(STORED).await;
+        let (saved, credentials) = saved_login(&host, TEST_ACCESS_TOKEN);
+        let result =
+            run_stream(&["members", "set-limits", MEMBER_ID, "--requests-per-minute", "60"], saved, &credentials).await;
+        let text = error_text(result);
+        assert!(
+            text.starts_with(&format!(
+                "Agent Stream gave no answer, so member '{MEMBER_ID}' may have been saved anyway; check it with \
+                 `fabric agent-stream members get {MEMBER_ID}` before running this again: "
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .last()
+                .map(String::as_str),
+            Some(PUT_LINE)
+        );
     }
 
     #[tokio::test]

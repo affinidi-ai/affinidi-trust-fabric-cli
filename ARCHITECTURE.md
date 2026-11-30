@@ -506,7 +506,8 @@ they had. `create --dry-run` runs before any connection is resolved.
 `/v1/teams`. Both go through [`agent_stream/records.rs`](src/agent_stream/records.rs),
 which holds what they share: `Kind` (a collection's path and how messages name it), the
 id check before an id goes into a path, the field-name check, the `update --file`
-replacement, and `save`. Agent Stream replaces the whole record on `PUT` and has no
+replacement, the limit helpers (`parse_count`, `limit_cell`, `LimitChanges`, and
+`LimitsReport`), and `save`. Agent Stream replaces the whole record on `PUT` and has no
 version check, so `save` sends the record built on this machine only after a second read
 shows `updated_at` unchanged; Agent Stream stamps `updated_at` on every save and answers
 the save with the record as stored, which `--output json` prints. Agent Stream checks only
@@ -515,9 +516,14 @@ changes identifiers, read `GET /v1/members` first and refuse any identifier valu
 member has, of any kind. Agent Stream filters that list by the login's tenant and scope, so
 the check covers only the members the login can see. A field name
 the stored record already has counts as known, so a field a newer Agent Stream adds does
-not block a save. Each `Kind` names the fields these commands never change (a member's
-budget and limits, a team's budget and token cap): `update` keeps them, `update --file`
-refuses a change to them and fills in any it leaves out, and `create` refuses them.
+not block a save. Each `Kind` names in `kept` the fields `create` and `update` never
+change (a member's budget and limits, a team's budget and token cap): `update` keeps them,
+`update --file` refuses a change to them and fills in any it leaves out, and `create`
+refuses them. Its `limits` lists the ones `set-limits` changes (a team's budget and token
+cap, a member's rate limits): `set-limits` applies a `LimitChanges` to the stored record,
+removing a cleared field so Agent Stream stores no limit, and saves it the way `update`
+does. `teams limits` reads `GET /v1/teams/{id}/usage`, and `members limits` the member
+itself, since the member usage report has no rate limits.
 Agent Stream assigns member and team ids, so `create` sends an empty `id`. A team holds member ids only: `teams` resolves a member named by identifier through
 `GET /v1/members`, and `add-member` and `remove-member` use the team's own member routes,
 which change the stored team without a full replace.

@@ -5,18 +5,18 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Subcommand};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
 use super::{
     members::{self, MEMBERS, identifiers_of, is_identifier, parse_identifier, same_identifier},
-    records::{self, Kind, Status, check_fields, known_names, listed, present, text_field},
+    records::{self, Kind, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field},
 };
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal},
+    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, status_error},
     commands::{Output, confirmation_line, entity_path, print_list, print_outcome, read_json},
     surface_validate::Change,
-    tables::{self, Scope},
+    tables::{self, Scope, format_rows},
 };
 
 /// Where Agent Stream serves its teams.
@@ -25,6 +25,7 @@ const TEAMS: Kind = Kind {
     noun: "team",
     group: "teams",
     kept: &["monthly_budget_usd", "monthly_token_cap"],
+    limits: &["monthly_budget_usd", "monthly_token_cap"],
 };
 
 /// The top-level fields of an Agent Stream team, as Agent Stream stores and
@@ -83,9 +84,9 @@ pub enum TeamCommand {
     ///
     /// Before anything is sent, the CLI checks the team as Agent Stream
     /// would: a name, no member twice, and only field names Agent Stream
-    /// knows. A budget or token cap in --file is refused: these commands don't
-    /// set them. Agent Stream refuses a member that is deleted or not visible
-    /// to you.
+    /// knows. A budget or token cap in --file is refused: set them with
+    /// `teams set-limits` once the team exists. Agent Stream refuses a member
+    /// that is deleted or not visible to you.
     ///
     /// --dry-run prints the team and sends nothing; it needs a saved login
     /// only to look up members named by identifier. With --output json it
@@ -100,7 +101,8 @@ pub enum TeamCommand {
     /// The CLI reads the team, applies the change on this machine, and checks
     /// it as `create` does. It then reads the team again, stops if it was
     /// saved meanwhile, and otherwise sends the whole team, so its members,
-    /// budget, and token cap stay as they are. Agent Stream has no version
+    /// budget, and token cap stay as they are; `set-limits` changes the
+    /// budget and token cap. Agent Stream has no version
     /// check, so a save that lands in the short gap between that last read
     /// and the send is still overwritten. A change that leaves the team as it
     /// is sends nothing. Use `add-member` and `remove-member` for members.
@@ -109,9 +111,9 @@ pub enum TeamCommand {
     /// the `updated_at` the team has now, so start it from `teams get`; a
     /// copy read before another save is refused. Its `created_at`,
     /// `updated_at`, `tenant_id`, `system`, and `test_fixture` are replaced
-    /// with the stored ones, with a note for each that differed. Its budget and token cap must
-    /// match the stored ones; any it leaves out are kept. A deleted team
-    /// can't be changed.
+    /// with the stored ones, with a note for each that differed. Its budget
+    /// and token cap must match the stored ones, and any it leaves out are
+    /// kept; change them with `set-limits`. A deleted team can't be changed.
     ///
     /// Table output lists each changed field; --output json prints the team as
     /// Agent Stream answered the save. --dry-run shows the changes, or
@@ -119,6 +121,49 @@ pub enum TeamCommand {
     /// nothing.
     #[command(after_long_help = UPDATE_EXAMPLES)]
     Update(UpdateArgs),
+    /// Show a team's monthly budget and token cap, how much of them it has
+    /// used this month, and what each of its members has used.
+    ///
+    /// The team's spend and tokens count from the 1st of the month (UTC). A
+    /// member's spend and tokens count all its calls, in every team, over its
+    /// own budget period, so together they can come to more than the team's.
+    /// "none" means no limit is set; "none (stored as 0)" means the team
+    /// stores 0, which Agent Stream also reads as no limit. Agent Stream leaves out a member this
+    /// login can't see, and a note on standard error says how many were left
+    /// out and that this login can't save the team's limits; the team's
+    /// totals still count them. A disabled team gets a note too, since Agent
+    /// Stream does not check its limits. A deleted team is refused, since
+    /// Agent Stream no longer applies its limits. --output json prints Agent
+    /// Stream's usage answer as it is.
+    #[command(after_long_help = LIMITS_EXAMPLES)]
+    Limits {
+        /// Id of the team (see `fabric agent-stream teams list`).
+        id: String,
+    },
+    /// Set or clear a team's monthly budget and token cap.
+    ///
+    /// Once a team has reached its budget or its token cap for the month,
+    /// Agent Stream refuses its members' calls. It checks limits only on a
+    /// surface whose `team_attribution` has `enabled` and `enforce` set, both
+    /// off by default, and never for a disabled team. The budget, in US
+    /// dollars, counts only the cost Agent Stream bills, so a spent budget
+    /// refuses only calls on a platform key; a call on the caller's own key or
+    /// the customer's stored key still runs. The token cap counts every token.
+    ///
+    /// --clear removes a limit, so the team has none. 0 is refused, because
+    /// Agent Stream reads it as no limit; use --clear for that.
+    ///
+    /// The CLI saves the change as `update` does: it reads the team, changes
+    /// only its limits, reads it again and stops if it was saved meanwhile,
+    /// and otherwise sends the whole team, its members included. Agent Stream
+    /// refuses the save unless this login can see every member of the team.
+    /// Limits the team already has send nothing. A deleted team can't be
+    /// changed. Table
+    /// output lists each changed field; --output json prints the team as
+    /// Agent Stream answered the save. --dry-run shows the changes, or with
+    /// --output json the changes and the whole new team, and saves nothing.
+    #[command(after_long_help = SET_LIMITS_EXAMPLES)]
+    SetLimits(SetLimitsArgs),
     /// Delete a team.
     ///
     /// Its members stay, and only lose this team; its usage history is
@@ -184,6 +229,27 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
   Disable a team, after a dry run:
     fabric agent-stream teams update 0b7e4a52-0000-4000-8000-000000000001 \
       --status disabled --dry-run"#;
+
+/// Examples shown at the bottom of `teams limits --help`.
+const LIMITS_EXAMPLES: &str = r#"Examples:
+  Show a team's limits and this month's usage:
+    fabric agent-stream teams limits 0b7e4a52-0000-4000-8000-000000000001
+
+  Print how much of its budget a team has left, for a script:
+    fabric agent-stream teams limits 0b7e4a52-0000-4000-8000-000000000001 --output json \
+      | jq '(.monthly_budget_usd // empty) - .total_cost'"#;
+
+/// Examples shown at the bottom of `teams set-limits --help`.
+const SET_LIMITS_EXAMPLES: &str = r#"Examples:
+  Give a team a $250 monthly budget, after a dry run:
+    fabric agent-stream teams set-limits 0b7e4a52-0000-4000-8000-000000000001 \
+      --monthly-budget-usd 250 --dry-run
+    fabric agent-stream teams set-limits 0b7e4a52-0000-4000-8000-000000000001 \
+      --monthly-budget-usd 250
+
+  Cap its tokens and remove its budget:
+    fabric agent-stream teams set-limits 0b7e4a52-0000-4000-8000-000000000001 \
+      --monthly-token-cap 2000000 --clear budget"#;
 
 /// Examples shown at the bottom of `teams delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
@@ -253,6 +319,62 @@ pub struct UpdateArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true)
+    .args(["monthly_budget_usd", "monthly_token_cap", "clear"])))]
+pub struct SetLimitsArgs {
+    /// Id of the team (see `fabric agent-stream teams list`).
+    id: String,
+    /// New monthly budget in US dollars, such as 250 or 99.50. Must be at
+    /// least 0.01.
+    #[arg(long, value_name = "USD", value_parser = parse_budget, allow_negative_numbers = true)]
+    monthly_budget_usd: Option<f64>,
+    /// New monthly token cap. Must be above 0.
+    #[arg(long, value_name = "TOKENS", value_parser = parse_token_cap, allow_negative_numbers = true)]
+    monthly_token_cap: Option<u64>,
+    /// Remove a limit, so the team has none. Repeatable.
+    #[arg(long, value_enum, value_name = "LIMIT")]
+    clear: Vec<TeamLimit>,
+    /// Show what would change, and save nothing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// A limit `teams set-limits --clear` removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TeamLimit {
+    /// The monthly budget.
+    Budget,
+    /// The monthly token cap.
+    TokenCap,
+}
+
+impl TeamLimit {
+    /// The team field that holds the limit.
+    fn field(self) -> &'static str {
+        match self {
+            Self::Budget => "monthly_budget_usd",
+            Self::TokenCap => "monthly_token_cap",
+        }
+    }
+
+    /// The name --clear takes for the limit.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::TokenCap => "token-cap",
+        }
+    }
+
+    /// The flag that sets the limit.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Budget => "--monthly-budget-usd",
+            Self::TokenCap => "--monthly-token-cap",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct MemberChangeArgs {
     /// Id of the team (see `fabric agent-stream teams list`).
     team: String,
@@ -284,6 +406,9 @@ pub async fn run(
         }
         command => command,
     };
+    if let TeamCommand::SetLimits(args) = &command {
+        refuse_set_and_clear(args)?;
+    }
     let client = connect().await?;
     match command {
         TeamCommand::List => {
@@ -330,6 +455,18 @@ pub async fn run(
             let after = updated(&before, &args)?;
             check_team(&after, Some(&before))?;
             records::save(&client, TEAMS, &args.id, &before, after, args.dry_run, output).await
+        }
+        TeamCommand::Limits { id } => {
+            limits_report(&client, &id, output)
+                .await?
+                .print();
+            Ok(())
+        }
+        TeamCommand::SetLimits(args) => {
+            if let Some(text) = set_limits_text(&client, &args, output).await? {
+                println!("{text}");
+            }
+            Ok(())
         }
         TeamCommand::Delete { id } => {
             let answer = client
@@ -417,6 +554,236 @@ fn member_rows(
                 .map_or_else(|| json!({ "id": member_id, "status": "(not listed)" }), members::list_row),
         })
         .collect()
+}
+
+/// `teams limits` without the printing. Reads the team, to refuse a deleted
+/// one and to count its members, then its usage. Notes say when the team is
+/// disabled, and when Agent Stream left out members this login can't see.
+async fn limits_report(
+    client: &GatewayClient,
+    id: &str,
+    output: Output,
+) -> Result<LimitsReport> {
+    let team = TEAMS.read(client, id).await?;
+    let status = text_field(&team, "status");
+    if status == "deleted" {
+        bail!("team '{id}' is deleted, so Agent Stream no longer applies its limits");
+    }
+    let usage = client
+        .request(Method::GET, &format!("{}/usage", TEAMS.record_path(id)?), None)
+        .await?;
+    if !usage.is_object() {
+        bail!("Agent Stream did not answer with the usage of team '{id}'");
+    }
+    let listed_members = usage
+        .get("members")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut notes = Vec::new();
+    if status == "disabled" {
+        notes.push(format!("note: team '{id}' is disabled, so Agent Stream does not check its limits"));
+    }
+    let total = member_ids(&team).len();
+    if listed_members.len() < total {
+        notes.push(format!(
+            "note: this login can't see {} of the team's {total} members, so the table leaves them out and this \
+             login can't save the team's limits; the team's totals still count them",
+            total - listed_members.len()
+        ));
+    }
+    let stdout = match output {
+        Output::Json => pretty_json_for_terminal(&usage)?,
+        Output::Table => limits_lines(&usage, listed_members).join("\n"),
+    };
+    Ok(LimitsReport { stdout, notes })
+}
+
+/// The tables of `teams limits`: the team's spend and tokens against its
+/// limits, then each listed member's spend and tokens.
+fn limits_lines(
+    usage: &Value,
+    members: &[Value],
+) -> Vec<String> {
+    let mut lines = format_rows(
+        &["THIS MONTH", "USED", "LIMIT"],
+        &[
+            vec![
+                "spend".to_owned(),
+                tables::dollars(usage.get("total_cost")),
+                team_limit_cell(usage.get("monthly_budget_usd"), |budget| tables::dollars(Some(budget))),
+            ],
+            vec![
+                "tokens".to_owned(),
+                count(usage.get("total_tokens")),
+                team_limit_cell(usage.get("monthly_token_cap"), |cap| records::limit_cell(Some(cap))),
+            ],
+        ],
+    );
+    lines.push(String::new());
+    lines.push("Members:".to_owned());
+    if members.is_empty() {
+        lines.push("No members listed.".to_owned());
+        return lines;
+    }
+    let rows: Vec<Vec<String>> = members
+        .iter()
+        .map(|member| {
+            vec![
+                tables::whole_cell(text_field(member, "member_id")),
+                tables::table_cell(text_field(member, "label")),
+                tables::dollars(member.get("total_cost")),
+                count(member.get("total_tokens")),
+            ]
+        })
+        .collect();
+    lines.extend(format_rows(&["ID", "NAME", "SPENT", "TOKENS"], &rows));
+    lines
+}
+
+/// A team budget or token cap: "none" when unset, and "none (stored as 0)"
+/// for a stored 0, since Agent Stream reads 0 as no limit for these two.
+fn team_limit_cell(
+    value: Option<&Value>,
+    show: impl Fn(&Value) -> String,
+) -> String {
+    match present(value) {
+        None => "none".to_owned(),
+        Some(limit) if limit.as_f64() == Some(0.0) => "none (stored as 0)".to_owned(),
+        Some(limit) => show(limit),
+    }
+}
+
+/// A whole number, or `-` when it is not one.
+fn count(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |number| number.to_string())
+}
+
+/// Refuses a flag and a --clear of the same limit, before anything is read.
+fn refuse_set_and_clear(args: &SetLimitsArgs) -> Result<()> {
+    let set = |limit: TeamLimit| match limit {
+        TeamLimit::Budget => args
+            .monthly_budget_usd
+            .is_some(),
+        TeamLimit::TokenCap => args
+            .monthly_token_cap
+            .is_some(),
+    };
+    if let Some(limit) = args
+        .clear
+        .iter()
+        .find(|limit| set(**limit))
+    {
+        bail!("{} and --clear {} both change the same limit; give one of them", limit.flag(), limit.name());
+    }
+    Ok(())
+}
+
+/// The changes `teams set-limits` makes: the fields to set, with their
+/// values, and the fields to clear.
+fn limit_changes(args: &SetLimitsArgs) -> LimitChanges {
+    let mut changes = LimitChanges::default();
+    if let Some(budget) = args.monthly_budget_usd {
+        changes
+            .set
+            .push((TeamLimit::Budget.field(), json!(budget)));
+    }
+    if let Some(cap) = args.monthly_token_cap {
+        changes
+            .set
+            .push((TeamLimit::TokenCap.field(), json!(cap)));
+    }
+    changes.clear = args
+        .clear
+        .iter()
+        .map(|limit| limit.field())
+        .collect();
+    changes
+}
+
+/// `teams set-limits` after [`refuse_set_and_clear`], without the printing:
+/// reads the team, refuses a deleted one, and saves it with its limits
+/// changed through [`records::save_text`], which gives the text to print.
+async fn set_limits_text(
+    client: &GatewayClient,
+    args: &SetLimitsArgs,
+    output: Output,
+) -> Result<Option<String>> {
+    let before = TEAMS
+        .read(client, &args.id)
+        .await?;
+    records::refuse_deleted(TEAMS, &before, &args.id)?;
+    let after = limit_changes(args).applied_to(&before);
+    records::save_text(client, TEAMS, &args.id, &before, after, args.dry_run, output)
+        .await
+        .map_err(|error| name_hidden_members(error, &before, &args.id))
+}
+
+/// Agent Stream's refusal of a team save that names a member the login
+/// can't see, or one it can't reference.
+const MEMBER_NOT_ACCESSIBLE: &str = "Member reference is not accessible";
+
+/// A failed save of the team `team`, with advice added when Agent Stream
+/// refused it with [`MEMBER_NOT_ACCESSIBLE`]: Agent Stream checks every
+/// member of the team on each save, so the login must see them all. Any
+/// other error is returned as it is.
+fn name_hidden_members(
+    error: anyhow::Error,
+    team: &Value,
+    id: &str,
+) -> anyhow::Error {
+    let refused = response_status(&error) == Some(StatusCode::BAD_REQUEST)
+        && !member_ids(team).is_empty()
+        && error
+            .to_string()
+            .contains(MEMBER_NOT_ACCESSIBLE);
+    if !refused {
+        return error;
+    }
+    status_error(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "{error}; Agent Stream checks every member of the team on each save, so saving needs a login that can \
+             see all of them. `fabric agent-stream teams limits {id}` says how many this login can't see"
+        ),
+    )
+}
+
+/// The value of --monthly-budget-usd: a number of US dollars, at least one
+/// cent, so it never shows as `$0.00`.
+fn parse_budget(text: &str) -> std::result::Result<f64, String> {
+    const NOT_DOLLARS: &str = "must be a number of US dollars, such as 250 or 99.50";
+    let budget: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| NOT_DOLLARS.to_owned())?;
+    if !budget.is_finite() {
+        return Err(NOT_DOLLARS.to_owned());
+    }
+    if budget < 0.0 {
+        return Err(
+            "a budget can't be negative; give at least 0.01, or use `--clear budget` to remove the budget".to_owned()
+        );
+    }
+    if budget <= 0.0 {
+        return Err("0 is refused: Agent Stream reads a budget of 0 as no budget; use `--clear budget` to remove \
+                    the budget"
+            .to_owned());
+    }
+    if budget < 0.01 {
+        return Err("a budget under one cent is refused, since it shows as $0.00; give at least 0.01".to_owned());
+    }
+    Ok(budget)
+}
+
+/// The value of --monthly-token-cap: a whole number above 0.
+fn parse_token_cap(text: &str) -> std::result::Result<u64, String> {
+    records::parse_count(
+        text,
+        u64::MAX,
+        "Agent Stream reads a token cap of 0 as no cap; use `--clear token-cap` to remove the cap",
+    )
 }
 
 /// The team `teams create` sends: the --file document, or one built from the
@@ -668,10 +1035,12 @@ mod tests {
     use super::{
         super::test_support::{
             Route, TEST_ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-            scripted_agent_stream, start_lines, stream_args,
+            scripted_agent_stream, sends_bearer, start_lines, stream_args,
         },
         *,
     };
+    use clap::Parser;
+
     use crate::config::Config;
 
     const TEAM_ID: &str = "0b7e4a52-0000-4000-8000-000000000001";
@@ -1079,6 +1448,464 @@ mod tests {
             assert!(error_text(result).contains("team 't-gone' is deleted, so it can't be changed"), "{words:?}");
             assert_eq!(start_lines(&requests), ["GET /api/v1/teams/t-gone HTTP/1.1"], "{words:?}");
         }
+    }
+
+    /// The usage of [`STORED`] this month, as `GET /v1/teams/{id}/usage`
+    /// answers it.
+    const USAGE: &str = r#"{"team_id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","total_cost":12.5,
+        "total_tokens":1200,"monthly_budget_usd":100.0,"monthly_token_cap":5000,"members":[{"member_id":"m-ada",
+        "label":"Ada","total_cost":12.5,"total_tokens":1200,"period_start":"2026-11-01T00:00:00Z",
+        "period_end":"2026-12-01T00:00:00Z"}]}"#;
+
+    const GET_USAGE: Route = ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001/usage", "HTTP/1.1 200 OK", USAGE);
+    const TEAM_LINE: &str = "GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001 HTTP/1.1";
+    const USAGE_LINE: &str = "GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001/usage HTTP/1.1";
+
+    /// The error `fabric agent-stream <words>` stops with while its arguments
+    /// are read, before anything is sent.
+    fn parse_error(words: &[&str]) -> String {
+        match crate::commands::Cli::try_parse_from(
+            ["fabric", "agent-stream"]
+                .into_iter()
+                .chain(words.iter().copied()),
+        ) {
+            Ok(_) => panic!("{words:?} was accepted"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_prints_the_team_spend_and_tokens_against_its_limits_then_each_member() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_USAGE]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, TEAM_ID, Output::Table)
+            .await
+            .unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(
+            report
+                .stdout
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "THIS MONTH  USED    LIMIT",
+                "spend       $12.50  $100.00",
+                "tokens      1200    5000",
+                "",
+                "Members:",
+                "ID     NAME  SPENT   TOKENS",
+                "m-ada  Ada   $12.50  1200",
+            ]
+        );
+        assert_eq!(start_lines(&requests), [TEAM_LINE, USAGE_LINE]);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| sends_bearer(request, TEST_ACCESS_TOKEN))
+        );
+    }
+
+    #[test]
+    fn limits_shows_a_stored_zero_budget_and_token_cap_as_no_limit() {
+        let usage = serde_json::json!({"total_cost": 3.0, "total_tokens": 90,
+            "monthly_budget_usd": 0.0, "monthly_token_cap": 0, "members": []});
+        let lines = limits_lines(&usage, &[]);
+        assert_eq!(lines[1..3], ["spend       $3.00  none (stored as 0)", "tokens      90     none (stored as 0)"]);
+        let usage = serde_json::json!({"total_cost": 3.0, "total_tokens": 90,
+            "monthly_budget_usd": 100.0, "monthly_token_cap": 5000, "members": []});
+        assert_eq!(limits_lines(&usage, &[])[1..3], ["spend       $3.00  $100.00", "tokens      90     5000"]);
+    }
+
+    #[tokio::test]
+    async fn limits_shows_none_for_an_unset_limit_and_notes_members_this_login_can_not_see() {
+        let team = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","status":"enabled",
+            "members":["m-ada","m-hidden-1","m-hidden-2"],"updated_at":"2026-11-02T00:00:00Z"}"#;
+        let usage = r#"{"team_id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","total_cost":3.0,
+            "total_tokens":90,"members":[{"member_id":"m-ada","label":"Ada","total_cost":1.0,"total_tokens":30}]}"#;
+        let (host, _) = scripted_agent_stream(vec![
+            ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", team),
+            ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001/usage", "HTTP/1.1 200 OK", usage),
+        ])
+        .await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, TEAM_ID, Output::Table)
+            .await
+            .unwrap();
+        let lines: Vec<&str> = report
+            .stdout
+            .lines()
+            .collect();
+        assert_eq!(lines[1..3], ["spend       $3.00  none", "tokens      90     none"]);
+        assert_eq!(
+            report.notes,
+            ["note: this login can't see 2 of the team's 3 members, so the table leaves them out and this login \
+                 can't save the team's limits; the team's totals still count them"]
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_notes_that_agent_stream_does_not_check_a_disabled_teams_limits() {
+        let disabled = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","status":"disabled",
+            "members":["m-ada"],"updated_at":"2026-11-02T00:00:00Z"}"#;
+        let (host, _) = scripted_agent_stream(vec![
+            ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", disabled),
+            GET_USAGE,
+        ])
+        .await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, TEAM_ID, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.notes,
+            [format!("note: team '{TEAM_ID}' is disabled, so Agent Stream does not check its limits")]
+        );
+        assert!(
+            report
+                .stdout
+                .starts_with("THIS MONTH"),
+            "{}",
+            report.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_says_so_when_the_team_has_no_members() {
+        let team = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","members":[]}"#;
+        let usage = r#"{"team_id":"0b7e4a52-0000-4000-8000-000000000001","total_cost":0.0,"total_tokens":0,
+            "members":[]}"#;
+        let (host, _) = scripted_agent_stream(vec![
+            ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", team),
+            ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001/usage", "HTTP/1.1 200 OK", usage),
+        ])
+        .await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, TEAM_ID, Output::Table)
+            .await
+            .unwrap();
+        assert!(
+            report
+                .stdout
+                .ends_with("Members:\nNo members listed."),
+            "{}",
+            report.stdout
+        );
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    #[tokio::test]
+    async fn limits_with_json_output_prints_the_usage_answer_as_it_is() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_USAGE]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let report = limits_report(&client, TEAM_ID, Output::Json)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&report.stdout).unwrap(),
+            serde_json::from_str::<Value>(USAGE).unwrap()
+        );
+        assert_eq!(start_lines(&requests), [TEAM_LINE, USAGE_LINE]);
+    }
+
+    #[tokio::test]
+    async fn limits_refuses_a_deleted_team_without_reading_its_usage() {
+        let (result, requests) = run_teams(
+            &["teams", "limits", "t-gone"],
+            vec![
+                ("GET /api/v1/teams/t-gone", "HTTP/1.1 200 OK", DELETED_TEAM),
+                ("GET /api/v1/teams/t-gone/usage", "HTTP/1.1 200 OK", USAGE),
+            ],
+        )
+        .await;
+        assert_eq!(error_text(result), "team 't-gone' is deleted, so Agent Stream no longer applies its limits");
+        assert_eq!(start_lines(&requests), ["GET /api/v1/teams/t-gone HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn set_limits_sends_the_whole_team_with_only_the_limit_changed() {
+        let (result, requests) =
+            run_teams(&["teams", "set-limits", TEAM_ID, "--monthly-budget-usd", "250"], vec![GET_STORED, PUT_OK]).await;
+        result.unwrap();
+        assert_eq!(
+            start_lines(&requests),
+            [TEAM_LINE, TEAM_LINE, "PUT /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001 HTTP/1.1"]
+        );
+        let mut expected: Value = serde_json::from_str(STORED).unwrap();
+        expected["monthly_budget_usd"] = json!(250.0);
+        assert_eq!(body_of(&requests, 2), expected);
+    }
+
+    #[tokio::test]
+    async fn set_limits_clear_removes_the_limit_from_the_team_sent() {
+        let (result, requests) = run_teams(
+            &["teams", "set-limits", TEAM_ID, "--clear", "token-cap", "--monthly-budget-usd", "99.5"],
+            vec![GET_STORED, PUT_OK],
+        )
+        .await;
+        result.unwrap();
+        let sent = body_of(&requests, 2);
+        assert!(
+            sent.get("monthly_token_cap")
+                .is_none(),
+            "{sent}"
+        );
+        assert_eq!(sent["monthly_budget_usd"], json!(99.5));
+        assert_eq!(sent["members"], json!(["m-ada"]));
+    }
+
+    #[tokio::test]
+    async fn set_limits_dry_run_sends_nothing_in_table_and_json_output() {
+        for words in [
+            &["teams", "set-limits", TEAM_ID, "--monthly-token-cap", "9000", "--dry-run"][..],
+            &["-o", "json", "teams", "set-limits", TEAM_ID, "--clear", "budget", "--dry-run"],
+        ] {
+            let (result, requests) = run_teams(words, vec![GET_STORED, PUT_OK]).await;
+            result.unwrap();
+            assert_eq!(start_lines(&requests), [TEAM_LINE], "{words:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_limits_with_the_limits_the_team_already_has_sends_nothing() {
+        for words in [
+            &["teams", "set-limits", TEAM_ID, "--monthly-budget-usd", "100", "--monthly-token-cap", "5000"][..],
+            &["-o", "json", "teams", "set-limits", TEAM_ID, "--monthly-budget-usd", "100.00"],
+        ] {
+            let (result, requests) = run_teams(words, vec![GET_STORED, PUT_OK]).await;
+            result.unwrap();
+            assert_eq!(start_lines(&requests), [TEAM_LINE], "{words:?}");
+        }
+        let unlimited = r#"{"id":"0b7e4a52-0000-4000-8000-000000000001","name":"Research","members":[],
+            "updated_at":"2026-11-02T00:00:00Z"}"#;
+        let (result, requests) = run_teams(
+            &["teams", "set-limits", TEAM_ID, "--clear", "budget"],
+            vec![("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", unlimited), PUT_OK],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(start_lines(&requests), [TEAM_LINE]);
+    }
+
+    #[test]
+    fn set_limits_refuses_bad_values_and_a_missing_change_while_reading_its_arguments() {
+        let cases: [(&[&str], &str); 8] = [
+            (&["--monthly-budget-usd", "0"], "Agent Stream reads a budget of 0 as no budget; use `--clear budget`"),
+            (&["--monthly-budget-usd", "0.004"], "a budget under one cent is refused, since it shows as $0.00"),
+            (&["--monthly-budget-usd", "-5"], "a budget can't be negative"),
+            (&["--monthly-budget-usd", "NaN"], "must be a number of US dollars"),
+            (&["--monthly-budget-usd", "inf"], "must be a number of US dollars"),
+            (&["--monthly-token-cap", "0"], "Agent Stream reads a token cap of 0 as no cap; use `--clear token-cap`"),
+            (&["--monthly-token-cap", "1.5"], "must be a whole number from 1 to 18446744073709551615"),
+            (&["--dry-run"], "required arguments were not provided"),
+        ];
+        for (flags, expected) in cases {
+            let mut words = vec!["teams", "set-limits", TEAM_ID];
+            words.extend_from_slice(flags);
+            let text = parse_error(&words);
+            assert!(text.contains(expected), "{flags:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_limits_refuses_a_flag_and_a_clear_of_the_same_limit_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = super::super::dispatch_with(
+            stream_args(&["teams", "set-limits", TEAM_ID, "--monthly-budget-usd", "10", "--clear", "budget"]),
+            Config::default(),
+            &UnusedKeyring,
+            &dir.path()
+                .join("agent-stream.toml"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "--monthly-budget-usd and --clear budget both change the same limit; give one of them"
+        );
+    }
+
+    /// `teams set-limits` arguments for the team [`TEAM_ID`].
+    fn set_limits_args(
+        monthly_budget_usd: Option<f64>,
+        clear: Vec<TeamLimit>,
+        dry_run: bool,
+    ) -> SetLimitsArgs {
+        SetLimitsArgs {
+            id: TEAM_ID.to_owned(),
+            monthly_budget_usd,
+            monthly_token_cap: None,
+            clear,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_limits_prints_the_changes_of_a_dry_run_in_table_and_json_output() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let args = set_limits_args(Some(250.0), vec![TeamLimit::TokenCap], true);
+        let table = set_limits_text(&client, &args, Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(
+            table.as_deref(),
+            Some(
+                "Changes:\n  monthly_budget_usd: 100.0 -> 250.0\n  monthly_token_cap: 5000 -> (absent)\n\nDry run: nothing was saved."
+            )
+        );
+        let preview: Value = serde_json::from_str(
+            &set_limits_text(&client, &args, Output::Json)
+                .await
+                .unwrap()
+                .expect("a dry run prints its changes"),
+        )
+        .unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["after"]["monthly_budget_usd"], json!(250.0));
+        assert!(
+            preview["after"]
+                .get("monthly_token_cap")
+                .is_none(),
+            "{preview}"
+        );
+        assert_eq!(start_lines(&requests), [TEAM_LINE, TEAM_LINE]);
+    }
+
+    #[tokio::test]
+    async fn set_limits_prints_nothing_when_the_team_already_matches_and_the_changes_after_a_save() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_OK]).await;
+        let client = GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN).unwrap();
+        let matching = set_limits_args(Some(100.0), Vec::new(), false);
+        assert_eq!(
+            set_limits_text(&client, &matching, Output::Table)
+                .await
+                .unwrap(),
+            None
+        );
+        let stored_json = set_limits_text(&client, &matching, Output::Json)
+            .await
+            .unwrap()
+            .expect("--output json prints the team as it is");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_json).unwrap(),
+            serde_json::from_str::<Value>(STORED).unwrap()
+        );
+        assert_eq!(start_lines(&requests), [TEAM_LINE, TEAM_LINE]);
+
+        let saved = set_limits_text(&client, &set_limits_args(None, vec![TeamLimit::Budget], false), Output::Table)
+            .await
+            .unwrap();
+        assert_eq!(saved, Some(format!("Changes:\n  monthly_budget_usd: 100.0 -> (absent)\nUpdated team '{TEAM_ID}'")));
+    }
+
+    #[tokio::test]
+    async fn a_set_limits_refused_for_a_member_this_login_can_not_see_says_the_login_must_see_every_member() {
+        let refused = (
+            "PUT /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001",
+            "HTTP/1.1 400 Bad Request",
+            MEMBER_NOT_ACCESSIBLE,
+        );
+        let (result, requests) =
+            run_teams(&["teams", "set-limits", TEAM_ID, "--monthly-token-cap", "9000"], vec![GET_STORED, refused])
+                .await;
+        let text = error_text(result);
+        assert!(text.contains(MEMBER_NOT_ACCESSIBLE), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "; Agent Stream checks every member of the team on each save, so saving needs a login that can see \
+                 all of them. `fabric agent-stream teams limits {TEAM_ID}` says how many this login can't see"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            start_lines(&requests),
+            [TEAM_LINE, TEAM_LINE, "PUT /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001 HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn name_hidden_members_leaves_a_team_with_no_members_and_other_refusals_as_they_are() {
+        let refusal = || status_error(StatusCode::BAD_REQUEST, MEMBER_NOT_ACCESSIBLE.to_owned());
+        let alone = refusal().to_string();
+        assert_eq!(name_hidden_members(refusal(), &json!({"members": []}), TEAM_ID).to_string(), alone);
+        let stored: Value = serde_json::from_str(STORED).unwrap();
+        let other = status_error(StatusCode::BAD_REQUEST, "Invalid team: name is empty".to_owned());
+        let other_text = other.to_string();
+        assert_eq!(name_hidden_members(other, &stored, TEAM_ID).to_string(), other_text);
+    }
+
+    #[tokio::test]
+    async fn set_limits_stops_when_the_team_was_saved_after_it_was_read_and_refuses_a_deleted_team() {
+        let (result, requests) = run_teams(
+            &["teams", "set-limits", TEAM_ID, "--monthly-token-cap", "9000"],
+            vec![
+                GET_STORED,
+                ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED_LATER),
+                PUT_OK,
+            ],
+        )
+        .await;
+        assert!(error_text(result).contains("saved by someone else"));
+        assert_eq!(start_lines(&requests), [TEAM_LINE, TEAM_LINE]);
+
+        let (result, requests) = run_teams(
+            &["teams", "set-limits", "t-gone", "--monthly-token-cap", "9000"],
+            vec![("GET /api/v1/teams/t-gone", "HTTP/1.1 200 OK", DELETED_TEAM)],
+        )
+        .await;
+        assert_eq!(error_text(result), "team 't-gone' is deleted, so it can't be changed");
+        assert_eq!(start_lines(&requests), ["GET /api/v1/teams/t-gone HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_set_limits_agent_stream_never_answers_says_the_team_may_be_saved_and_how_to_check() {
+        let (host, requests) = super::super::records::tests::answering_reads_dropping_writes(STORED).await;
+        let (saved, credentials) = saved_login(&host, TEST_ACCESS_TOKEN);
+        let result =
+            run_stream(&["teams", "set-limits", TEAM_ID, "--monthly-budget-usd", "250"], saved, &credentials).await;
+        let text = error_text(result);
+        assert!(
+            text.starts_with(&format!(
+                "Agent Stream gave no answer, so team '{TEAM_ID}' may have been saved anyway; check it with \
+                 `fabric agent-stream teams get {TEAM_ID}` before running this again: "
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .last()
+                .map(String::as_str),
+            Some("PUT /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001 HTTP/1.1")
+        );
+    }
+
+    #[test]
+    fn create_and_update_file_refusals_point_to_set_limits_only_for_the_limits_it_sets() {
+        let budget = json!({"monthly_budget_usd": 10});
+        assert_eq!(
+            format!("{:#}", records::refuse_kept_on_create(TEAMS, &budget).unwrap_err()),
+            "`monthly_budget_usd` can't be set when a team is created; set it with `fabric agent-stream teams \
+             set-limits` once the team exists"
+        );
+        assert_eq!(
+            format!("{:#}", records::refuse_kept_on_create(MEMBERS, &budget).unwrap_err()),
+            "`monthly_budget_usd` can't be set when a member is created; the CLI does not set it"
+        );
+        let rate = json!({"requests_per_minute": 10});
+        assert!(
+            format!("{:#}", records::refuse_kept_on_create(MEMBERS, &rate).unwrap_err())
+                .ends_with("set it with `fabric agent-stream members set-limits` once the member exists")
+        );
+
+        let stored: Value = serde_json::from_str(STORED).unwrap();
+        let mut document = stored.clone();
+        document["monthly_token_cap"] = json!(1);
+        let text = format!("{:#}", records::replacement(TEAMS, document, &stored, TEAM_ID).unwrap_err());
+        assert!(text.ends_with(", and change it with `fabric agent-stream teams set-limits`"), "{text}");
     }
 
     #[tokio::test]
