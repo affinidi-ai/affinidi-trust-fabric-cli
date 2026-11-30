@@ -10,7 +10,9 @@ use serde_json::{Map, Value, json};
 
 use super::{
     members::{self, MEMBERS, identifiers_of, is_identifier, parse_identifier, same_identifier},
-    records::{self, Kind, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field},
+    records::{
+        self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
+    },
 };
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, status_error},
@@ -149,6 +151,10 @@ pub enum TeamCommand {
     /// dollars, counts only the cost Agent Stream bills, so a spent budget
     /// refuses only calls on a platform key; a call on the caller's own key or
     /// the customer's stored key still runs. The token cap counts every token.
+    /// Agent Stream checks a limit once per request, so a request already
+    /// running when the limit is reached finishes and can go past it. Two
+    /// Agent Stream instances serving at once can each spend up to a limit
+    /// before seeing the other's spend.
     ///
     /// --clear removes a limit, so the team has none. 0 is refused, because
     /// Agent Stream reads it as no limit; use --clear for that.
@@ -156,7 +162,8 @@ pub enum TeamCommand {
     /// The CLI saves the change as `update` does: it reads the team, changes
     /// only its limits, reads it again and stops if it was saved meanwhile,
     /// and otherwise sends the whole team, its members included. Agent Stream
-    /// refuses the save unless this login can see every member of the team.
+    /// refuses the save unless every member of the team still exists, belongs
+    /// to no tenant other than the team's, and is visible to this login.
     /// Limits the team already has send nothing. A deleted team can't be
     /// changed. Table
     /// output lists each changed field; --output json prints the team as
@@ -348,8 +355,7 @@ enum TeamLimit {
     TokenCap,
 }
 
-impl TeamLimit {
-    /// The team field that holds the limit.
+impl Limit for TeamLimit {
     fn field(self) -> &'static str {
         match self {
             Self::Budget => "monthly_budget_usd",
@@ -357,20 +363,40 @@ impl TeamLimit {
         }
     }
 
-    /// The name --clear takes for the limit.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Budget => "--monthly-budget-usd",
+            Self::TokenCap => "--monthly-token-cap",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Budget => "budget",
             Self::TokenCap => "token-cap",
         }
     }
+}
 
-    /// The flag that sets the limit.
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Budget => "--monthly-budget-usd",
-            Self::TokenCap => "--monthly-token-cap",
-        }
+impl SetLimitsArgs {
+    /// The changes these arguments make, refusing a flag and a --clear of
+    /// the same limit.
+    fn changes(&self) -> Result<LimitChanges> {
+        LimitChanges::new(
+            &[
+                (
+                    TeamLimit::Budget,
+                    self.monthly_budget_usd
+                        .map(|budget| json!(budget)),
+                ),
+                (
+                    TeamLimit::TokenCap,
+                    self.monthly_token_cap
+                        .map(|cap| json!(cap)),
+                ),
+            ],
+            &self.clear,
+        )
     }
 }
 
@@ -407,7 +433,7 @@ pub async fn run(
         command => command,
     };
     if let TeamCommand::SetLimits(args) = &command {
-        refuse_set_and_clear(args)?;
+        args.changes()?;
     }
     let client = connect().await?;
     match command {
@@ -660,75 +686,29 @@ fn count(value: Option<&Value>) -> String {
         .map_or_else(|| "-".to_owned(), |number| number.to_string())
 }
 
-/// Refuses a flag and a --clear of the same limit, before anything is read.
-fn refuse_set_and_clear(args: &SetLimitsArgs) -> Result<()> {
-    let set = |limit: TeamLimit| match limit {
-        TeamLimit::Budget => args
-            .monthly_budget_usd
-            .is_some(),
-        TeamLimit::TokenCap => args
-            .monthly_token_cap
-            .is_some(),
-    };
-    if let Some(limit) = args
-        .clear
-        .iter()
-        .find(|limit| set(**limit))
-    {
-        bail!("{} and --clear {} both change the same limit; give one of them", limit.flag(), limit.name());
-    }
-    Ok(())
-}
-
-/// The changes `teams set-limits` makes: the fields to set, with their
-/// values, and the fields to clear.
-fn limit_changes(args: &SetLimitsArgs) -> LimitChanges {
-    let mut changes = LimitChanges::default();
-    if let Some(budget) = args.monthly_budget_usd {
-        changes
-            .set
-            .push((TeamLimit::Budget.field(), json!(budget)));
-    }
-    if let Some(cap) = args.monthly_token_cap {
-        changes
-            .set
-            .push((TeamLimit::TokenCap.field(), json!(cap)));
-    }
-    changes.clear = args
-        .clear
-        .iter()
-        .map(|limit| limit.field())
-        .collect();
-    changes
-}
-
-/// `teams set-limits` after [`refuse_set_and_clear`], without the printing:
-/// reads the team, refuses a deleted one, and saves it with its limits
-/// changed through [`records::save_text`], which gives the text to print.
+/// `teams set-limits` without the printing, through [`records::save_limits`],
+/// with advice added when Agent Stream refuses the save over a member.
 async fn set_limits_text(
     client: &GatewayClient,
     args: &SetLimitsArgs,
     output: Output,
 ) -> Result<Option<String>> {
-    let before = TEAMS
-        .read(client, &args.id)
-        .await?;
-    records::refuse_deleted(TEAMS, &before, &args.id)?;
-    let after = limit_changes(args).applied_to(&before);
-    records::save_text(client, TEAMS, &args.id, &before, after, args.dry_run, output)
-        .await
-        .map_err(|error| name_hidden_members(error, &before, &args.id))
+    records::save_limits(TEAMS, client, &args.id, &args.changes()?, args.dry_run, output, |error, before| {
+        explain_member_refusal(error, before, &args.id)
+    })
+    .await
 }
 
-/// Agent Stream's refusal of a team save that names a member the login
-/// can't see, or one it can't reference.
+/// Agent Stream's refusal of a team save that names a member that is
+/// deleted, missing, in another tenant, or hidden from the login.
 const MEMBER_NOT_ACCESSIBLE: &str = "Member reference is not accessible";
 
 /// A failed save of the team `team`, with advice added when Agent Stream
 /// refused it with [`MEMBER_NOT_ACCESSIBLE`]: Agent Stream checks every
-/// member of the team on each save, so the login must see them all. Any
-/// other error is returned as it is.
-fn name_hidden_members(
+/// member of the team on each save, so each must still exist, must not
+/// belong to another tenant, and must be visible to the login. Any other
+/// error is returned as it is.
+fn explain_member_refusal(
     error: anyhow::Error,
     team: &Value,
     id: &str,
@@ -744,8 +724,9 @@ fn name_hidden_members(
     status_error(
         StatusCode::BAD_REQUEST,
         format!(
-            "{error}; Agent Stream checks every member of the team on each save, so saving needs a login that can \
-             see all of them. `fabric agent-stream teams limits {id}` says how many this login can't see"
+            "{error}; Agent Stream checks every member of the team on each save, so every member must still exist, \
+             must not belong to a tenant other than the team's, and must be visible to this login. `fabric \
+             agent-stream teams limits {id}` says how many this login can't see"
         ),
     )
 }
@@ -1801,7 +1782,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_set_limits_refused_for_a_member_this_login_can_not_see_says_the_login_must_see_every_member() {
+    async fn a_set_limits_refused_over_a_member_says_every_member_must_exist_and_be_visible_to_this_login() {
         let refused = (
             "PUT /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001",
             "HTTP/1.1 400 Bad Request",
@@ -1814,8 +1795,9 @@ mod tests {
         assert!(text.contains(MEMBER_NOT_ACCESSIBLE), "{text}");
         assert!(
             text.ends_with(&format!(
-                "; Agent Stream checks every member of the team on each save, so saving needs a login that can see \
-                 all of them. `fabric agent-stream teams limits {TEAM_ID}` says how many this login can't see"
+                "; Agent Stream checks every member of the team on each save, so every member must still exist, \
+                 must not belong to a tenant other than the team's, and must be visible to this login. `fabric \
+                 agent-stream teams limits {TEAM_ID}` says how many this login can't see"
             )),
             "{text}"
         );
@@ -1826,14 +1808,14 @@ mod tests {
     }
 
     #[test]
-    fn name_hidden_members_leaves_a_team_with_no_members_and_other_refusals_as_they_are() {
+    fn explain_member_refusal_leaves_a_team_with_no_members_and_other_refusals_as_they_are() {
         let refusal = || status_error(StatusCode::BAD_REQUEST, MEMBER_NOT_ACCESSIBLE.to_owned());
         let alone = refusal().to_string();
-        assert_eq!(name_hidden_members(refusal(), &json!({"members": []}), TEAM_ID).to_string(), alone);
+        assert_eq!(explain_member_refusal(refusal(), &json!({"members": []}), TEAM_ID).to_string(), alone);
         let stored: Value = serde_json::from_str(STORED).unwrap();
         let other = status_error(StatusCode::BAD_REQUEST, "Invalid team: name is empty".to_owned());
         let other_text = other.to_string();
-        assert_eq!(name_hidden_members(other, &stored, TEAM_ID).to_string(), other_text);
+        assert_eq!(explain_member_refusal(other, &stored, TEAM_ID).to_string(), other_text);
     }
 
     #[tokio::test]

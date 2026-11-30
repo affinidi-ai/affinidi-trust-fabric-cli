@@ -187,11 +187,14 @@ m-ada  Ada   $12.50  1200
 - `--output json` prints Agent Stream's usage answer as it is.
 - A deleted team is refused, since Agent Stream no longer applies its limits.
 
-Once a team has reached its budget or its token cap for the month, Agent Stream refuses its members' calls, with three exceptions:
+Once a team has reached its budget or its token cap for the month, Agent Stream refuses its members' calls, with four exceptions:
 
 - Agent Stream checks limits only on a surface whose `team_attribution` has `enabled` and `enforce` set, both off by default. On any other surface the calls run.
 - The budget counts only the cost Agent Stream bills, so a spent budget refuses only calls on a platform key. A call on the caller's own key or the customer's stored key still runs. The token cap counts every token.
 - Agent Stream does not check the limits of a disabled team.
+- Agent Stream checks a limit once per request, so a request already running when the limit is reached finishes and can go past it.
+
+Two Agent Stream instances serving at once can each spend up to a team's budget or token cap before seeing the other's spend.
 
 | Flag | Meaning |
 | --- | --- |
@@ -220,7 +223,7 @@ tokens per minute    none
 
 With `--output json` it prints `{ "id": "...", "requests_per_minute": 60, "tokens_per_minute": null }`, with `null` for a limit that is not set. A limit of 0, set outside the CLI, gets a note on standard error, since it refuses every call from the member on a surface that checks limits. The member's budget, token cap, and allowed models are in `members get`. A deleted member is refused.
 
-Agent Stream refuses a call from the member once it has made that many requests, or used that many tokens, in the last 60 seconds. It checks rate limits only on a surface whose `team_attribution` has `enabled` and `enforce` set, both off by default; on any other surface the calls run. `set-limits` keeps the member's budget, token cap, budget period, and allowed models as they are.
+Agent Stream refuses a call from the member once it has made that many requests, or used that many tokens, in the last 60 seconds. Each Agent Stream instance counts on its own and starts again from 0 when it restarts, so with two instances serving, a member can get about twice the limit. Agent Stream checks rate limits only on a surface whose `team_attribution` has `enabled` and `enforce` set, both off by default; on any other surface the calls run. `set-limits` keeps the member's budget, token cap, budget period, and allowed models as they are.
 
 | Flag | Meaning |
 | --- | --- |
@@ -244,7 +247,7 @@ A negative budget, a budget under one cent (it would show as `$0.00`), a budget 
 
 `set-limits` saves the change the way `update` does, described in [How changes are saved](#how-changes-are-saved): it reads the record, changes only the limits, reads it again and stops if someone else saved it meanwhile, and sends the whole record. `--clear` leaves the field out of the record sent, which Agent Stream stores as no limit. Limits the record already has send nothing. A flag and a `--clear` of the same limit are refused. Reading needs the view permission and saving the edit permission, as for `update`.
 
-Agent Stream checks every member of a team on each save, so `teams set-limits` needs a login that can see every member of the team. Otherwise Agent Stream answers `Member reference is not accessible`, and the CLI adds to that error why the save was refused. `teams limits` notes how many members this login can't see.
+Agent Stream checks every member of a team on each save, so `teams set-limits` works only when every member of the team still exists, belongs to no tenant other than the team's, and is visible to this login. Otherwise Agent Stream answers `Member reference is not accessible`, and the CLI adds to that error why the save was refused. `teams limits` notes how many members this login can't see.
 
 ## How changes are saved
 

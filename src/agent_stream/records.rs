@@ -520,20 +520,62 @@ impl LimitsReport {
     }
 }
 
+/// A limit `set-limits` changes, named three ways: the record field that
+/// holds it, the flag that sets it, and the name `--clear` takes for it.
+pub trait Limit: Copy + PartialEq {
+    fn field(self) -> &'static str;
+    fn flag(self) -> &'static str;
+    fn name(self) -> &'static str;
+}
+
 /// The changes `set-limits` makes to a record: the fields to set, with
 /// their values, and the fields to clear.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LimitChanges {
-    pub set: Vec<(&'static str, Value)>,
-    pub clear: Vec<&'static str>,
+    set: Vec<(&'static str, Value)>,
+    clear: Vec<&'static str>,
 }
 
 impl LimitChanges {
+    /// The changes of one `set-limits` run, from each limit with the value
+    /// its flag gave (`None` when the flag was left out), and the limits
+    /// given to `--clear`. Refuses a flag and a `--clear` of the same limit.
+    pub fn new<L: Limit>(
+        given: &[(L, Option<Value>)],
+        clear: &[L],
+    ) -> Result<Self> {
+        let is_set = |limit: L| {
+            given
+                .iter()
+                .any(|(set, value)| *set == limit && value.is_some())
+        };
+        if let Some(limit) = clear
+            .iter()
+            .find(|limit| is_set(**limit))
+        {
+            bail!("{} and --clear {} both change the same limit; give one of them", limit.flag(), limit.name());
+        }
+        Ok(Self {
+            set: given
+                .iter()
+                .filter_map(|(limit, value)| {
+                    value
+                        .clone()
+                        .map(|value| (limit.field(), value))
+                })
+                .collect(),
+            clear: clear
+                .iter()
+                .map(|limit| limit.field())
+                .collect(),
+        })
+    }
+
     /// `before` with each `set` field given its value and each `clear` field
     /// removed, so Agent Stream stores no limit for it. A value equal to the
     /// stored one by [`same_value`], such as `100` for a stored `100.0`,
     /// keeps the stored one, so it is not counted as a change.
-    pub fn applied_to(
+    fn applied_to(
         &self,
         before: &Value,
     ) -> Value {
@@ -550,6 +592,27 @@ impl LimitChanges {
         }
         after
     }
+}
+
+/// `set-limits` without the printing: reads the record `id`, refuses a
+/// deleted one, and saves it with `changes` applied through [`save_text`],
+/// which gives the text to print. A failed save's error goes through
+/// `explain`, with the record as it was read, which can add advice.
+pub async fn save_limits(
+    kind: Kind,
+    client: &GatewayClient,
+    id: &str,
+    changes: &LimitChanges,
+    dry_run: bool,
+    output: Output,
+    explain: impl FnOnce(anyhow::Error, &Value) -> anyhow::Error,
+) -> Result<Option<String>> {
+    let before = kind.read(client, id).await?;
+    refuse_deleted(kind, &before, id)?;
+    let after = changes.applied_to(&before);
+    save_text(client, kind, id, &before, after, dry_run, output)
+        .await
+        .map_err(|error| explain(error, &before))
 }
 
 fn capitalised(noun: &str) -> String {

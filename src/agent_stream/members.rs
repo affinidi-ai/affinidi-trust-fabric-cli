@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 
 use super::records::{
-    self, Kind, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
+    self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
 };
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal},
@@ -164,10 +164,13 @@ pub enum MemberCommand {
     /// Set or clear a member's rate limits.
     ///
     /// Agent Stream refuses a call from the member once it has made that many
-    /// requests, or used that many tokens, in the last 60 seconds. It checks
-    /// rate limits only on a surface whose `team_attribution` has `enabled`
-    /// and `enforce` set, both off by default. --clear removes a limit, so the
-    /// member has none. 0 is refused, because Agent Stream would then refuse
+    /// requests, or used that many tokens, in the last 60 seconds. Each Agent
+    /// Stream instance counts on its own and starts again from 0 when it
+    /// restarts, so with two instances serving, a member can get about twice
+    /// the limit. It checks rate limits only on a surface whose
+    /// `team_attribution` has `enabled` and `enforce` set, both off by
+    /// default. --clear removes a limit, so the member has none. 0 is
+    /// refused, because Agent Stream would then refuse
     /// every call from the member on such a surface; to block a member, use
     /// `members update --status disabled`. The member's budget, token cap,
     /// budget period, and allowed models stay as they are.
@@ -345,8 +348,7 @@ enum MemberLimit {
     TokensPerMinute,
 }
 
-impl MemberLimit {
-    /// The member field that holds the limit.
+impl Limit for MemberLimit {
     fn field(self) -> &'static str {
         match self {
             Self::RequestsPerMinute => "requests_per_minute",
@@ -354,20 +356,50 @@ impl MemberLimit {
         }
     }
 
-    /// The name --clear takes for the limit.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::RequestsPerMinute => "--requests-per-minute",
+            Self::TokensPerMinute => "--tokens-per-minute",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::RequestsPerMinute => "requests-per-minute",
             Self::TokensPerMinute => "tokens-per-minute",
         }
     }
+}
 
+impl MemberLimit {
     /// How `members limits` names the limit.
     fn label(self) -> &'static str {
         match self {
             Self::RequestsPerMinute => "requests per minute",
             Self::TokensPerMinute => "tokens per minute",
         }
+    }
+}
+
+impl SetLimitsArgs {
+    /// The changes these arguments make, refusing a flag and a --clear of
+    /// the same limit.
+    fn changes(&self) -> Result<LimitChanges> {
+        LimitChanges::new(
+            &[
+                (
+                    MemberLimit::RequestsPerMinute,
+                    self.requests_per_minute
+                        .map(|requests| json!(requests)),
+                ),
+                (
+                    MemberLimit::TokensPerMinute,
+                    self.tokens_per_minute
+                        .map(|tokens| json!(tokens)),
+                ),
+            ],
+            &self.clear,
+        )
     }
 }
 
@@ -411,7 +443,7 @@ pub async fn run(
         command => command,
     };
     if let MemberCommand::SetLimits(args) = &command {
-        refuse_set_and_clear(args)?;
+        args.changes()?;
     }
     let client = connect().await?;
     match command {
@@ -521,63 +553,14 @@ async fn limits_report(
     Ok(LimitsReport { stdout, notes })
 }
 
-/// Refuses a flag and a --clear of the same limit, before anything is read.
-fn refuse_set_and_clear(args: &SetLimitsArgs) -> Result<()> {
-    let set = |limit: MemberLimit| match limit {
-        MemberLimit::RequestsPerMinute => args
-            .requests_per_minute
-            .is_some(),
-        MemberLimit::TokensPerMinute => args
-            .tokens_per_minute
-            .is_some(),
-    };
-    if let Some(limit) = args
-        .clear
-        .iter()
-        .find(|limit| set(**limit))
-    {
-        bail!("--{0} and --clear {0} both change the same limit; give one of them", limit.name());
-    }
-    Ok(())
-}
-
-/// The changes `members set-limits` makes: the fields to set, with their
-/// values, and the fields to clear.
-fn limit_changes(args: &SetLimitsArgs) -> LimitChanges {
-    let mut changes = LimitChanges::default();
-    if let Some(requests) = args.requests_per_minute {
-        changes
-            .set
-            .push((MemberLimit::RequestsPerMinute.field(), json!(requests)));
-    }
-    if let Some(tokens) = args.tokens_per_minute {
-        changes
-            .set
-            .push((MemberLimit::TokensPerMinute.field(), json!(tokens)));
-    }
-    changes.clear = args
-        .clear
-        .iter()
-        .map(|limit| limit.field())
-        .collect();
-    changes
-}
-
-/// `members set-limits` after [`refuse_set_and_clear`], without the
-/// printing: reads the member, refuses a deleted one, and saves it with its
-/// rate limits changed through [`records::save_text`], which gives the text
-/// to print.
+/// `members set-limits` without the printing, through
+/// [`records::save_limits`].
 async fn set_limits_text(
     client: &GatewayClient,
     args: &SetLimitsArgs,
     output: Output,
 ) -> Result<Option<String>> {
-    let before = MEMBERS
-        .read(client, &args.id)
-        .await?;
-    records::refuse_deleted(MEMBERS, &before, &args.id)?;
-    let after = limit_changes(args).applied_to(&before);
-    records::save_text(client, MEMBERS, &args.id, &before, after, args.dry_run, output).await
+    records::save_limits(MEMBERS, client, &args.id, &args.changes()?, args.dry_run, output, |error, _| error).await
 }
 
 /// The member `members create` sends: the --file document, or one built from
