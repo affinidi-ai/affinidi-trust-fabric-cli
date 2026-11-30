@@ -9896,7 +9896,7 @@ impl std::fmt::Display for IntegrationPlaceholderError {
         if self.names_stored_value {
             write!(formatter, " {}.", self.read_back.hint())?;
         }
-        write!(formatter, " Nothing was sent")
+        write!(formatter, " Neither the token nor the request was sent")
     }
 }
 
@@ -10313,7 +10313,7 @@ mod integrations_tests {
             refusal.to_string(),
             "the request body still carries the placeholder <hidden; put the real value back before sending> at \
              'configuration.auth.provider.API_KEY'; put the real value back in its place, because removing the \
-             field deletes it from the integration. Nothing was sent"
+             field deletes it from the integration. Neither the token nor the request was sent"
         );
     }
 
@@ -10328,8 +10328,8 @@ mod integrations_tests {
         let expected = "the request body still carries the placeholder <hidden; put the real value back before \
                         sending> at 'configuration.auth.API_KEY'; put the real value back in its place, because \
                         removing the field deletes it from the integration. `fabric agent-stream api get \
-                        /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Nothing \
-                        was sent";
+                        /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Neither \
+                        the token nor the request was sent";
         assert_eq!(hinted.to_string(), expected);
         assert_eq!(with_stored_value_hint(hinted).to_string(), expected);
         let other = with_stored_value_hint(anyhow::anyhow!("unrelated"));
@@ -10340,11 +10340,11 @@ mod integrations_tests {
     #[test]
     fn on_agent_stream_the_refusal_of_a_value_it_does_not_return_gives_its_own_hint_instead_of_api_get() {
         let enter_again = "removing the field deletes it from the integration. Agent Stream does not return the stored \
-                           value there, so enter it again. Nothing was sent";
+                           value there, so enter it again. Neither the token nor the request was sent";
         let in_secrets = "removing the field deletes it from the integration. Agent Stream does not return a \
                           credential header there and will not take one inline, so store the value in Secrets and \
                           reference it in `headers_secret_id`, as {\"<header>\": \"<secret ID>\"}, instead; the \
-                          webhook sends only a lowercase `headers`. Nothing was sent";
+                          webhook sends only a lowercase `headers`. Neither the token nor the request was sent";
         for (document, ending) in [
             (json!({"configuration": {"headers": PUT_BACK}}), enter_again),
             (json!([{"configuration": {"Headers": [PUT_BACK]}}]), enter_again),

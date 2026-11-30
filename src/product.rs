@@ -29,7 +29,12 @@ pub const AGENT_STREAM_PAT_PREFIXES: [&str; 2] = ["aspat_", "atgpat_"];
 /// [`AGENT_STREAM_ONLY_PERMISSION`].
 const PUBLIC_PERMISSIONS_PATH: &str = "/api/v1/permissions/public";
 
-/// A permission that exists on Agent Stream and not on Agent Gateway.
+/// A permission that exists on Agent Stream and not on Agent Gateway: Agent
+/// Stream lists it in `src/auth_manager/permissions.rs` (agent-stream 2169405),
+/// and Agent Gateway has no such key (agent-gateway be6967d1). If Agent Gateway
+/// ever adds it, every Agent Gateway command that asks the host refuses its own
+/// gateway as an Agent Stream; if Agent Stream drops it, Agent Stream commands
+/// refuse Agent Stream hosts. Both fail with a wrong-product error.
 const AGENT_STREAM_ONLY_PERMISSION: &str = "pipes.view";
 
 /// How long the whole probe may take. It is a small extra before a command,

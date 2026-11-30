@@ -225,7 +225,7 @@ enum Hiding {
     Remove,
     /// Replaces it with [`INTEGRATION_CREDENTIAL_PLACEHOLDER`], because Agent
     /// Stream would delete it if an update left it out, and the placeholder
-    /// is refused before anything is sent. The [`ReadBack`] says how the
+    /// is refused before the token or the request is sent. The [`ReadBack`] says how the
     /// put-back note tells the caller to get the value again.
     Mask(ReadBack),
 }

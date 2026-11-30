@@ -1517,8 +1517,8 @@ fn a_nested_integration_credential_is_masked_and_the_saved_answer_is_refused_by_
                 "\nerror: the request body still carries the placeholder <hidden; put the real value back before \
                  sending> at 'configuration.options.sasl_password'; put the real value back in its place, because \
                  removing the field deletes it from the integration. `fabric agent-stream api get \
-                 /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Nothing was \
-                 sent\n"
+                 /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Neither \
+                 the token nor the request was sent\n"
             ),
             "{args:?}: {}",
             stderr(&output)
