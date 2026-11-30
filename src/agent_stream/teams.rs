@@ -733,15 +733,21 @@ fn explain_member_refusal(
     )
 }
 
-/// The value of --monthly-budget-usd: a number of US dollars above 0, in
-/// whole cents, so the budget shown is the budget stored.
+/// The largest --monthly-budget-usd: one trillion US dollars, well below
+/// the size where an `f64` stops holding every whole cent exactly.
+const MAX_BUDGET_USD: f64 = 1_000_000_000_000.0;
+
+/// The value of --monthly-budget-usd: a number of US dollars above 0 and
+/// at most [`MAX_BUDGET_USD`], written with at most two decimals and no
+/// exponent, so the budget shown is the budget stored. The decimals are
+/// counted on the text typed, not on the parsed number.
 fn parse_budget(text: &str) -> std::result::Result<f64, String> {
     const NOT_DOLLARS: &str = "must be a number of US dollars, such as 250 or 99.50";
+    let text = text.trim();
     let budget: f64 = text
-        .trim()
         .parse()
         .map_err(|_| NOT_DOLLARS.to_owned())?;
-    if !budget.is_finite() {
+    if !budget.is_finite() || text.contains(['e', 'E']) {
         return Err(NOT_DOLLARS.to_owned());
     }
     if budget < 0.0 {
@@ -754,9 +760,16 @@ fn parse_budget(text: &str) -> std::result::Result<f64, String> {
                     the budget"
             .to_owned());
     }
-    let cents = budget * 100.0;
-    if (cents - cents.round()).abs() > 1e-6 {
+    if text
+        .split_once('.')
+        .is_some_and(|(_, decimals)| decimals.len() > 2)
+    {
         return Err("a budget is in whole cents, so give at most two decimals, such as 99.50".to_owned());
+    }
+    if budget > MAX_BUDGET_USD {
+        return Err(
+            "a budget can't be more than 1000000000000 US dollars; use `--clear budget` for no budget".to_owned()
+        );
     }
     Ok(budget)
 }
@@ -1686,8 +1699,18 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_in_whole_cents_up_to_the_largest_is_accepted() {
+        for (text, budget) in [("0.01", 0.01), (" 99.5 ", 99.5), ("250", 250.0), ("1000000000000", MAX_BUDGET_USD)] {
+            assert_eq!(parse_budget(text), Ok(budget), "{text}");
+        }
+    }
+
+    #[test]
     fn set_limits_refuses_bad_values_and_a_missing_change_while_reading_its_arguments() {
-        let cases: [(&[&str], &str); 9] = [
+        let cases: [(&[&str], &str); 12] = [
+            (&["--monthly-budget-usd", "1e308"], "must be a number of US dollars"),
+            (&["--monthly-budget-usd", "2.5e1"], "must be a number of US dollars"),
+            (&["--monthly-budget-usd", "1000000000000.01"], "a budget can't be more than 1000000000000 US dollars"),
             (&["--monthly-budget-usd", "0"], "Agent Stream reads a budget of 0 as no budget; use `--clear budget`"),
             (&["--monthly-budget-usd", "0.004"], "a budget is in whole cents, so give at most two decimals"),
             (&["--monthly-budget-usd", "99.999"], "a budget is in whole cents, so give at most two decimals"),

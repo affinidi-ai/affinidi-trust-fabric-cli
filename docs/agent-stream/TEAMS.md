@@ -241,7 +241,7 @@ Agent Stream reads 0 differently from one limit to the next, so `set-limits` ref
 | Team budget or token cap | Treats it as no limit | `--clear budget` or `--clear token-cap` |
 | Member requests or tokens per minute | Refuses every call from the member, on a surface that checks limits | `--clear requests-per-minute` or `--clear tokens-per-minute` to remove the limit, or `members update <id> --status disabled` to block the member |
 
-A negative budget, a budget with more than two decimals (it would show rounded to the cent), a budget that is not a number, and a whole number too large for its field are refused too. Every refusal comes before anything is sent.
+A negative budget, a budget with more than two decimals (it would show rounded to the cent), a budget over 1000000000000 US dollars, a budget written with an exponent such as `1e3` or that is not a number, and a whole number too large for its field are refused too. Every refusal comes before anything is sent.
 
 ### How limits are saved
 
