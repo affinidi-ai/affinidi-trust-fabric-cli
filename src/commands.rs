@@ -9393,11 +9393,44 @@ pub(crate) const MASKED_VALUE: &str = "<hidden; pass --reveal to show>";
 const INTEGRATION_CREDENTIAL_PLACEHOLDER: &str = "<hidden; put the real value back before sending>";
 
 /// How to read the value an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] stands
-/// for: `integrations` has no --reveal, but Agent Stream answers a value it
-/// does not keep on update as it is stored, apart from a `headers` that is
-/// not an object, and `api` prints the answer unchanged.
+/// for when it is [`ReadBack::Returned`]: `integrations` has no --reveal, but
+/// Agent Stream answers a value it does not keep on update as it is stored,
+/// and `api` prints the answer unchanged.
 const INTEGRATION_STORED_VALUE_HINT: &str =
     "`fabric agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it";
+
+/// What to do about a placeholder that is [`ReadBack::EnterAgain`].
+const INTEGRATION_ENTER_AGAIN_HINT: &str = "Agent Stream does not return the stored value there, so enter it again";
+
+/// What to do about a placeholder that is [`ReadBack::InSecrets`].
+const INTEGRATION_IN_SECRETS_HINT: &str = "Agent Stream does not return a credential header there and will not take \
+     one inline, so store the value in Secrets and reference it in `headers_secret_id`, as {\"<header>\": \"<secret \
+     ID>\"}, instead; the webhook sends only a lowercase `headers`";
+
+/// How the value behind an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] can be had
+/// again on Agent Stream, which [`agent_stream_read_back`] decides by path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBack {
+    /// Agent Stream answers it as stored, so `api get` reads it.
+    Returned,
+    /// Agent Stream leaves it out of its answers but takes it inline, so it
+    /// is entered again.
+    EnterAgain,
+    /// Agent Stream leaves it out of its answers and refuses it inline, as a
+    /// credential header, so it goes in Secrets behind `headers_secret_id`.
+    InSecrets,
+}
+
+impl ReadBack {
+    /// What the put-back note and the Agent Stream refusal say about it.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Returned => INTEGRATION_STORED_VALUE_HINT,
+            Self::EnterAgain => INTEGRATION_ENTER_AGAIN_HINT,
+            Self::InSecrets => INTEGRATION_IN_SECRETS_HINT,
+        }
+    }
+}
 
 /// Where the CLI looks up an entity the caller named by its `id` (the field
 /// called `id_field`) or by any of `names`, for a collection whose entity
@@ -9807,12 +9840,13 @@ fn check_secret_update(
 /// placeholder as the credential itself, and the masked response would look
 /// exactly as it did before.
 fn reject_masked_values(value: &Value) -> Result<()> {
-    if placeholder_path(value, MASKED_VALUE).is_some() {
+    if placeholder_segments(value, MASKED_VALUE).is_some() {
         return Err(MaskedPlaceholderError.into());
     }
-    if let Some(path) = placeholder_path(value, INTEGRATION_CREDENTIAL_PLACEHOLDER) {
+    if let Some(segments) = placeholder_segments(value, INTEGRATION_CREDENTIAL_PLACEHOLDER) {
         return Err(IntegrationPlaceholderError {
-            path: sanitize_for_terminal(&path),
+            path: sanitize_for_terminal(&segments.join(".")),
+            read_back: agent_stream_read_back(&segments),
             names_stored_value: false,
         }
         .into());
@@ -9820,13 +9854,31 @@ fn reject_masked_values(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// How the value at `segments` of an integration document can be had again
+/// on Agent Stream. It leaves out of its answers a `configuration.headers`,
+/// in any letter case, that is not an object, which it still takes inline,
+/// and the credential-named entries of one that is, which it refuses inline
+/// in any letter case. It answers every other value as it is stored.
+fn agent_stream_read_back(segments: &[&str]) -> ReadBack {
+    match segments {
+        ["configuration", headers] if headers.eq_ignore_ascii_case(HEADERS) => ReadBack::EnterAgain,
+        ["configuration", headers, name]
+            if headers.eq_ignore_ascii_case(HEADERS) && is_integration_credential_header(name) =>
+        {
+            ReadBack::InSecrets
+        }
+        _ => ReadBack::Returned,
+    }
+}
+
 /// A request body still carries [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] at
 /// `path`. The refusal names no product, since every request body is checked
-/// on both; [`with_stored_value_hint`] adds how to read the stored value on
-/// Agent Stream, the only product that prints the placeholder.
+/// on both; [`with_stored_value_hint`] adds, on Agent Stream, the only product
+/// that prints the placeholder, the hint of its [`ReadBack`].
 #[derive(Debug)]
 struct IntegrationPlaceholderError {
     path: String,
+    read_back: ReadBack,
     names_stored_value: bool,
 }
 
@@ -9841,7 +9893,7 @@ impl std::fmt::Display for IntegrationPlaceholderError {
             self.path
         )?;
         if self.names_stored_value {
-            write!(formatter, " {INTEGRATION_STORED_VALUE_HINT}.")?;
+            write!(formatter, " {}.", self.read_back.hint())?;
         }
         write!(formatter, " Nothing was sent")
     }
@@ -9849,13 +9901,16 @@ impl std::fmt::Display for IntegrationPlaceholderError {
 
 impl std::error::Error for IntegrationPlaceholderError {}
 
-/// Adds to an [`IntegrationPlaceholderError`] how Agent Stream's `api` reads
-/// the stored value. Any other error is returned as it is.
+/// Adds to an [`IntegrationPlaceholderError`] the hint of its [`ReadBack`]:
+/// how Agent Stream's `api` reads the stored value, or, when Agent Stream does
+/// not return it, to enter it again or store it in Secrets. Any other error is
+/// returned as it is.
 #[cfg(feature = "agent-stream")]
 pub(crate) fn with_stored_value_hint(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<IntegrationPlaceholderError>() {
         Some(refusal) if !refusal.names_stored_value => IntegrationPlaceholderError {
             path: refusal.path.clone(),
+            read_back: refusal.read_back,
             names_stored_value: true,
         }
         .into(),
@@ -9900,30 +9955,28 @@ pub(crate) fn without_reveal_hint(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// The dot-separated path of the first string `placeholder` in `value`, at
-/// any depth, such as `configuration.auth.api_key`, or `None` when there is
-/// none. An array adds nothing to the path, the way the `note: hid` lines name
-/// a value, and a placeholder that is the whole body has the empty path.
-fn placeholder_path(
-    value: &Value,
+/// The object keys leading to the first string `placeholder` in `value`, at
+/// any depth, such as `configuration`, `auth`, `api_key`, or `None` when
+/// there is none. An array adds nothing to the path, the way the `note: hid`
+/// lines name a value, and a placeholder that is the whole body has no keys.
+fn placeholder_segments<'a>(
+    value: &'a Value,
     placeholder: &str,
-) -> Option<String> {
+) -> Option<Vec<&'a str>> {
     match value {
-        Value::String(text) => (text == placeholder).then(String::new),
+        Value::String(text) => (text == placeholder).then(Vec::new),
         Value::Object(object) => object
             .iter()
             .find_map(|(key, child)| {
-                placeholder_path(child, placeholder).map(|rest| {
-                    if rest.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{key}.{rest}")
-                    }
+                placeholder_segments(child, placeholder).map(|rest| {
+                    let mut segments = vec![key.as_str()];
+                    segments.extend(rest);
+                    segments
                 })
             }),
         Value::Array(items) => items
             .iter()
-            .find_map(|child| placeholder_path(child, placeholder)),
+            .find_map(|child| placeholder_segments(child, placeholder)),
         _ => None,
     }
 }
@@ -10255,13 +10308,80 @@ const INTEGRATION_CREDENTIAL_KEY_ENDINGS: &[&str] =
 
 /// Key endings that look like a credential although Agent Stream neither
 /// leaves them out of its answers nor keeps them, such as `private_key_pem`,
-/// `ssh_passphrase`, `client_credential`, `authorization`, or `smtp_passwd`.
-const SECRET_LOOKING_KEY_ENDINGS: &[&str] = &["key_pem", "passphrase", "credential", "authorization", "passwd", "pwd"];
+/// `ssh_passphrase`, `client_credential`, `authorization`, `smtp_passwd`, or
+/// `connection_string`.
+const SECRET_LOOKING_KEY_ENDINGS: &[&str] = &[
+    "key_pem",
+    "passphrase",
+    "credential",
+    "authorization",
+    "passwd",
+    "pwd",
+    "apikeys",
+    "connection_string",
+    "connectionstring",
+];
 
 /// Words that look like a credential only as the whole key or its last
-/// `_`- or `-`-separated part, such as `pass` in `smtp_pass`, so that a key
-/// like `bypass` is not one.
-const SECRET_LOOKING_KEY_WORDS: &[&str] = &["pass"];
+/// part, split at `_`, `-`, `.`, and a lower-case letter followed by an
+/// upper-case one, such as `key` in `signing_key` or `signingKey`, `pass` in
+/// `smtp_pass`, or `tokens` in `access_tokens`, so that a key like `bypass`,
+/// `keyword`, or `monkey` is not one.
+const SECRET_LOOKING_KEY_WORDS: &[&str] = &[
+    "pass",
+    "key",
+    "keys",
+    "tokens",
+    "secrets",
+    "passwords",
+    "passphrases",
+    "bearer",
+    "jwt",
+    "auth",
+    "cookie",
+    "cookies",
+];
+
+/// Parts before a last `key` or `keys` that name something other than a
+/// credential, such as a Kafka `partition_key`, a RabbitMQ `routing_key`, or a
+/// `prompt_cache_key`.
+const NON_SECRET_KEY_QUALIFIERS: &[&str] = &[
+    "partition",
+    "routing",
+    "ordering",
+    "sort",
+    "hash",
+    "range",
+    "primary",
+    "foreign",
+    "cache",
+    "idempotency",
+    "dedup",
+    "deduplication",
+    "message",
+    "object",
+    "lookup",
+];
+
+/// A key part that marks a public value, such as `public_key_pem`, which
+/// [`looks_like_a_credential_key`] never counts.
+const PUBLIC_KEY_PART: &str = "public";
+
+/// URL query parameters that carry a credential although their name does
+/// not look like one, such as the `sig` of a shared access signature.
+const SECRET_QUERY_PARAMETERS: &[&str] = &["sig", "signature"];
+
+/// `name=value` names in a `;`-separated connection string that carry its
+/// password, such as `Server=db;User Id=app;Password=hunter2`.
+const CONNECTION_STRING_PASSWORD_NAMES: &[&str] = &["password", "pwd"];
+
+/// URL schemes whose user info, when it has no password, is a login name
+/// rather than a token, such as the `git` in `ssh://git@host`.
+const LOGIN_NAME_SCHEMES: &[&str] = &["ssh", "sftp", "scp", "git", "git+ssh", "ssh+git", "svn+ssh"];
+
+/// URI schemes written without `//`, which a scheme-less `user:pass@host`
+/// check must not read as a user name, such as `mailto:ops@example.com`.
+const OPAQUE_SCHEMES: &[&str] = &["mailto", "sip", "sips", "tel", "xmpp", "im", "pres"];
 
 /// Parts of a header name that mark a credential, such as `Authorization` or
 /// `X-Api-Key`.
@@ -10300,15 +10420,33 @@ struct HiddenIntegrationCredentials {
     /// [`INTEGRATION_CREDENTIAL_PLACEHOLDER`]: Agent Stream deletes it when an
     /// update leaves it out.
     masked: Vec<String>,
-    /// Where each masked credential sits, as the put-back note names it: its
-    /// quoted path, followed in a list by `of` and its integration's ID.
-    put_back: Vec<String>,
+    /// Where each masked credential sits, as the put-back note names it.
+    put_back: Vec<PutBack>,
+}
+
+/// Where a masked credential sits: its path, the ID of its integration in a
+/// list, and how its value can be had again on Agent Stream.
+#[derive(Debug, Clone, PartialEq)]
+struct PutBack {
+    path: String,
+    integration: Option<String>,
+    read_back: ReadBack,
+}
+
+impl PutBack {
+    /// The quoted path, followed in a list by `of` and the integration's ID.
+    fn place(&self) -> String {
+        match &self.integration {
+            Some(id) => format!("'{}' of {id}", self.path),
+            None => format!("'{}'", self.path),
+        }
+    }
 }
 
 /// Adds `item` to `items` unless it is there already.
-fn push_once(
-    items: &mut Vec<String>,
-    item: String,
+fn push_once<T: PartialEq>(
+    items: &mut Vec<T>,
+    item: T,
 ) {
     if !items.contains(&item) {
         items.push(item);
@@ -10323,8 +10461,9 @@ enum Hiding {
     Remove,
     /// Replaces it with [`INTEGRATION_CREDENTIAL_PLACEHOLDER`], because Agent
     /// Stream would delete it if an update left it out, and the placeholder
-    /// is refused before anything is sent.
-    Mask,
+    /// is refused before anything is sent. The [`ReadBack`] says how the
+    /// put-back note tells the caller to get the value again.
+    Mask(ReadBack),
 }
 
 impl HiddenIntegrationCredentials {
@@ -10337,17 +10476,24 @@ impl HiddenIntegrationCredentials {
         hiding: Hiding,
     ) -> bool {
         let field = sanitize_for_terminal(field);
-        match hiding {
+        let read_back = match hiding {
             Hiding::Remove => {
                 push_once(&mut self.removed, field);
-                false
+                return false;
             }
-            Hiding::Mask => {
-                push_once(&mut self.masked, field);
-                *value = json!(INTEGRATION_CREDENTIAL_PLACEHOLDER);
-                true
-            }
-        }
+            Hiding::Mask(read_back) => read_back,
+        };
+        push_once(
+            &mut self.put_back,
+            PutBack {
+                path: field.clone(),
+                integration: None,
+                read_back,
+            },
+        );
+        push_once(&mut self.masked, field);
+        *value = json!(INTEGRATION_CREDENTIAL_PLACEHOLDER);
+        true
     }
 
     /// Adds what was `found` in one integration's `configuration`, naming
@@ -10362,12 +10508,16 @@ impl HiddenIntegrationCredentials {
             push_once(&mut self.removed, field);
         }
         for field in found.masked {
-            let place = match integration {
-                Some(id) => format!("'{field}' of {id}"),
-                None => format!("'{field}'"),
-            };
-            push_once(&mut self.put_back, place);
             push_once(&mut self.masked, field);
+        }
+        for put_back in found.put_back {
+            push_once(
+                &mut self.put_back,
+                PutBack {
+                    integration: integration.map(str::to_owned),
+                    ..put_back
+                },
+            );
         }
     }
 
@@ -10381,16 +10531,43 @@ impl HiddenIntegrationCredentials {
     }
 
     /// The note asking for each masked value back before the answer is sent
-    /// to `create` or `update`, and saying how to read it, or nothing when
-    /// none was masked.
+    /// to `create` or `update`, then the hint of each [`ReadBack`] among them,
+    /// led by the places it covers when they differ, or nothing when none
+    /// was masked.
     fn put_back_note(&self) -> Option<String> {
         if self.put_back.is_empty() {
             return None;
         }
+        let all: Vec<String> = self
+            .put_back
+            .iter()
+            .map(PutBack::place)
+            .collect();
+        let groups: Vec<(ReadBack, Vec<String>)> = [ReadBack::Returned, ReadBack::EnterAgain, ReadBack::InSecrets]
+            .into_iter()
+            .map(|read_back| {
+                let places = self
+                    .put_back
+                    .iter()
+                    .filter(|put_back| put_back.read_back == read_back)
+                    .map(PutBack::place)
+                    .collect::<Vec<_>>();
+                (read_back, places)
+            })
+            .filter(|(_, places)| !places.is_empty())
+            .collect();
+        let how_to_read = match groups.as_slice() {
+            [(read_back, _)] => format!("{}.", read_back.hint()),
+            _ => groups
+                .iter()
+                .map(|(read_back, places)| format!("For {}: {}.", places.join(", "), read_back.hint()))
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
         Some(format!(
             "note: put the real value back in {} before sending this to create or update, which refuse the \
-             placeholder; removing such a field deletes it from the integration. {INTEGRATION_STORED_VALUE_HINT}.",
-            self.put_back.join(", ")
+             placeholder; removing such a field deletes it from the integration. {how_to_read}",
+            all.join(", ")
         ))
     }
 }
@@ -10405,12 +10582,22 @@ impl HiddenIntegrationCredentials {
 /// credential-named entry of the top-level `headers` object, spelled exactly
 /// so. Every other credential is replaced with
 /// [`INTEGRATION_CREDENTIAL_PLACEHOLDER`], at any depth and inside arrays:
-/// a key Agent Stream names a credential below the top level, a key that
-/// only looks like one ([`SECRET_LOOKING_KEY_ENDINGS`] and
-/// [`SECRET_LOOKING_KEY_WORDS`]) at any depth, a credential-named entry of
-/// any other `headers` object, a `headers` that is not an object, and any
-/// string that is a URL carrying user info, such as
-/// `amqp://user:pass@broker`, whatever its key.
+///
+/// - by key name, a string or number, or each string or number of an array,
+///   under a key Agent Stream names a credential below the top level, and a
+///   string, or each string of an array, under a key that only looks like
+///   one ([`looks_like_a_credential_key`]) at any depth. An object under
+///   such a key is searched like any other, a boolean is always kept, and so
+///   is a number under a key that only looks like a credential, so
+///   `require_authorization: true`, `max_tokens: 1000`, and the
+///   `token_secret_id` of an `authorization` object stay;
+/// - by header name, a credential-named entry of any other `headers` object,
+///   as a string, or searched when it is an object or array;
+/// - a top-level `headers`, in any letter case, that is not an object, and
+///   the credential-named entries of a top-level `headers` object spelled
+///   other than `headers`, whatever their value, which Agent Stream leaves
+///   out of its answers without keeping them;
+/// - by value, whatever its key, any string [`is_secret_text`] counts.
 ///
 /// Key and header names match in any letter case, as Agent Stream matches
 /// them, except the three it reads only as written: a string under a key
@@ -10447,6 +10634,35 @@ fn hide_integration_credentials(value: &mut Value) -> HiddenIntegrationCredentia
     hidden
 }
 
+/// How [`hide_credentials_in`] searches a value it did not hide whole.
+#[derive(Clone, Copy)]
+enum Search {
+    /// Under any key: by key name inside objects and by value everywhere.
+    Below,
+    /// Under a key or header name that only looks like a credential: each
+    /// string of an array too.
+    SecretNamed,
+    /// Under a key Agent Stream names a credential: each string or number of
+    /// an array too.
+    CredentialNamed,
+}
+
+impl Search {
+    /// Whether the key name alone hides `value`: a string holding something
+    /// under a credential-named or credential-looking key, and a number under
+    /// a key Agent Stream names a credential. A boolean is always kept.
+    fn hides_by_name(
+        self,
+        value: &Value,
+    ) -> bool {
+        match self {
+            Self::Below => false,
+            Self::SecretNamed => holds_secret_text(value),
+            Self::CredentialNamed => holds_secret_text(value) || value.is_number(),
+        }
+    }
+}
+
 fn hide_credentials_in(
     entries: &mut serde_json::Map<String, Value>,
     path: &str,
@@ -10459,40 +10675,56 @@ fn hide_credentials_in(
             return true;
         }
         let field = format!("{path}.{key}");
-        if key.eq_ignore_ascii_case(HEADERS) {
+        if top_level && key.eq_ignore_ascii_case(HEADERS) {
             let Some(headers) = child.as_object_mut() else {
-                return !holds_integration_secret(child) || hidden.hide(child, &field, Hiding::Mask);
+                return !holds_integration_secret(child)
+                    || hidden.hide(child, &field, Hiding::Mask(ReadBack::EnterAgain));
             };
-            let entry_hiding = if top_level && key == HEADERS {
+            let entry_hiding = if key == HEADERS {
                 Hiding::Remove
             } else {
-                Hiding::Mask
+                Hiding::Mask(ReadBack::InSecrets)
             };
             hide_headers(headers, &field, entry_hiding, hidden);
             return true;
         }
-        if holds_integration_secret(child) {
-            let key = key.to_ascii_lowercase();
-            if top_level && is_integration_credential_key(&key) {
-                return hidden.hide(child, &field, Hiding::Remove);
-            }
-            if is_integration_credential_key(&key) || looks_like_a_credential_key(&key) || is_secret_url(child) {
-                return hidden.hide(child, &field, Hiding::Mask);
-            }
+        if key.eq_ignore_ascii_case(HEADERS)
+            && let Some(headers) = child.as_object_mut()
+        {
+            hide_headers(headers, &field, Hiding::Mask(ReadBack::Returned), hidden);
+            return true;
         }
-        nested.push(key.clone());
+        let lower = key.to_ascii_lowercase();
+        let credential_named = is_integration_credential_key(&lower);
+        if top_level && credential_named && holds_integration_secret(child) {
+            return hidden.hide(child, &field, Hiding::Remove);
+        }
+        let search = if credential_named {
+            Search::CredentialNamed
+        } else if looks_like_a_credential_key(key) || key.eq_ignore_ascii_case(HEADERS) {
+            Search::SecretNamed
+        } else {
+            Search::Below
+        };
+        if search.hides_by_name(child) || is_secret_value(child) {
+            return hidden.hide(child, &field, Hiding::Mask(ReadBack::Returned));
+        }
+        nested.push((key.clone(), search));
         true
     });
-    for key in nested {
+    for (key, search) in nested {
         if let Some(child) = entries.get_mut(&key) {
-            hide_credentials_below(child, &format!("{path}.{key}"), hidden);
+            hide_credentials_below(child, &format!("{path}.{key}"), search, hidden);
         }
     }
 }
 
-/// Hides the entries of the `headers` object at `field`: a credential-named
-/// one the way `credential_hiding` says, a URL carrying user info with the
-/// placeholder, and the credentials inside an object or array value.
+/// Hides the entries of the `headers` object at `field`. A credential-named
+/// one is hidden the way `credential_hiding` says: whatever its value when
+/// Agent Stream treats this `headers` as one of its own, and otherwise as a
+/// string, or searched when it is an object or array. Any other entry is
+/// masked when [`is_secret_value`] counts it, and searched when it is an
+/// object or array.
 fn hide_headers(
     headers: &mut serde_json::Map<String, Value>,
     field: &str,
@@ -10502,20 +10734,34 @@ fn hide_headers(
     let mut nested = Vec::new();
     headers.retain(|name, header| {
         let entry = format!("{field}.{name}");
-        if is_integration_credential_header(name) && holds_integration_secret(header) {
-            return hidden.hide(header, &entry, credential_hiding);
+        let credential_named = is_integration_credential_header(name);
+        if credential_named {
+            match credential_hiding {
+                Hiding::Remove | Hiding::Mask(ReadBack::InSecrets) if holds_integration_secret(header) => {
+                    return hidden.hide(header, &entry, credential_hiding);
+                }
+                Hiding::Mask(ReadBack::Returned) if holds_secret_text(header) => {
+                    return hidden.hide(header, &entry, Hiding::Mask(ReadBack::Returned));
+                }
+                _ => {}
+            }
         }
-        if is_secret_url(header) {
-            return hidden.hide(header, &entry, Hiding::Mask);
+        if is_secret_value(header) {
+            return hidden.hide(header, &entry, Hiding::Mask(ReadBack::Returned));
         }
         if header.is_object() || header.is_array() {
-            nested.push(name.clone());
+            let search = if credential_named {
+                Search::SecretNamed
+            } else {
+                Search::Below
+            };
+            nested.push((name.clone(), search));
         }
         true
     });
-    for name in nested {
+    for (name, search) in nested {
         if let Some(header) = headers.get_mut(&name) {
-            hide_credentials_below(header, &format!("{field}.{name}"), hidden);
+            hide_credentials_below(header, &format!("{field}.{name}"), search, hidden);
         }
     }
 }
@@ -10541,21 +10787,23 @@ fn is_secret_reference(
 }
 
 /// Hides the credentials in `value`, below the top level of
-/// `configuration`: in the objects it holds, and in each string of an array
-/// that is a URL carrying user info, at any depth.
+/// `configuration`, at any depth: in the objects it holds, and each item of
+/// an array that [`is_secret_value`] counts or that `search` hides by the
+/// key name alone ([`Search::hides_by_name`]).
 fn hide_credentials_below(
     value: &mut Value,
     path: &str,
+    search: Search,
     hidden: &mut HiddenIntegrationCredentials,
 ) {
     match value {
         Value::Object(object) => hide_credentials_in(object, path, false, hidden),
         Value::Array(items) => {
             for item in items {
-                if is_secret_url(item) {
-                    hidden.hide(item, path, Hiding::Mask);
+                if search.hides_by_name(item) || is_secret_value(item) {
+                    hidden.hide(item, path, Hiding::Mask(ReadBack::Returned));
                 } else {
-                    hide_credentials_below(item, path, hidden);
+                    hide_credentials_below(item, path, search, hidden);
                 }
             }
         }
@@ -10572,18 +10820,60 @@ fn is_integration_credential_key(key: &str) -> bool {
             .any(|ending| key.ends_with(ending))
 }
 
-/// Whether `key`, lower-cased already, looks like a credential although Agent
-/// Stream does not treat it as one.
+/// The lower-cased parts of `key`, split at `_`, `-`, `.`, and a lower-case
+/// letter or digit followed by an upper-case letter, so `signingKey` and
+/// `signing-key` both give `signing` and `key`.
+fn key_parts(key: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut previous: Option<char> = None;
+    for character in key.chars() {
+        if matches!(character, '_' | '-' | '.') {
+            parts.push(std::mem::take(&mut part));
+        } else {
+            if character.is_ascii_uppercase()
+                && previous.is_some_and(|previous| previous.is_ascii_lowercase() || previous.is_ascii_digit())
+            {
+                parts.push(std::mem::take(&mut part));
+            }
+            part.push(character.to_ascii_lowercase());
+        }
+        previous = Some(character);
+    }
+    parts.push(part);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// Whether `key` looks like a credential although Agent Stream does not
+/// treat it as one: it ends in one of [`SECRET_LOOKING_KEY_ENDINGS`], in any
+/// letter case, or its last part ([`key_parts`]) is one of
+/// [`SECRET_LOOKING_KEY_WORDS`], apart from a `key` or `keys` that one of
+/// [`NON_SECRET_KEY_QUALIFIERS`] comes before. A key with a `public` part,
+/// such as `public_key_pem`, never counts.
 fn looks_like_a_credential_key(key: &str) -> bool {
-    SECRET_LOOKING_KEY_ENDINGS
+    let parts = key_parts(key);
+    if parts
         .iter()
-        .any(|ending| key.ends_with(ending))
-        || SECRET_LOOKING_KEY_WORDS
-            .iter()
-            .any(|word| {
-                key.strip_suffix(word)
-                    .is_some_and(|rest| rest.is_empty() || rest.ends_with(['_', '-']))
-            })
+        .any(|part| part == PUBLIC_KEY_PART)
+    {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    if SECRET_LOOKING_KEY_ENDINGS
+        .iter()
+        .any(|ending| lower.ends_with(ending))
+    {
+        return true;
+    }
+    let Some((last, before)) = parts.split_last() else {
+        return false;
+    };
+    SECRET_LOOKING_KEY_WORDS.contains(&last.as_str())
+        && !(matches!(last.as_str(), "key" | "keys")
+            && before
+                .last()
+                .is_some_and(|qualifier| NON_SECRET_KEY_QUALIFIERS.contains(&qualifier.as_str())))
 }
 
 fn is_integration_credential_header(name: &str) -> bool {
@@ -10595,7 +10885,8 @@ fn is_integration_credential_header(name: &str) -> bool {
 
 /// Whether a credential value holds something secret: anything but null, an
 /// empty string, or a string made only of `${VARIABLE}` placeholders, which
-/// Agent Stream fills in at delivery.
+/// Agent Stream fills in at delivery. The rule Agent Stream applies to the
+/// credentials it leaves out of its answers.
 fn holds_integration_secret(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -10604,33 +10895,206 @@ fn holds_integration_secret(value: &Value) -> bool {
     }
 }
 
-/// Whether `value` is a string URL whose authority carries user info, such
-/// as `amqp://user:pass@broker:5672` or `https://token@host`, unless each
-/// `:`-separated part of that user info is empty or made only of
-/// `${VARIABLE}` placeholders.
-fn is_secret_url(value: &Value) -> bool {
-    let Some((scheme, rest)) = value
+/// Whether `value` is a string that holds something secret by
+/// [`holds_integration_secret`], which a credential-named or
+/// credential-looking key or header name alone masks.
+fn holds_secret_text(value: &Value) -> bool {
+    value.is_string() && holds_integration_secret(value)
+}
+
+/// Whether `value` is a string [`is_secret_text`] counts.
+fn is_secret_value(value: &Value) -> bool {
+    value
         .as_str()
-        .and_then(|text| text.trim().split_once("://"))
-    else {
+        .is_some_and(is_secret_text)
+}
+
+/// Whether `text` holds a credential whatever key it sits under: a URL or
+/// `user:password@host` login carrying one ([`is_secret_url`]), a PEM private
+/// key, an `Authorization` value with the `Bearer` or `Basic` scheme, a
+/// connection string with a `Password=` or `Pwd=` part, or a URL whose query
+/// carries a credential, such as `?token=`, `&sig=`, or `&password=`.
+fn is_secret_text(text: &str) -> bool {
+    let text = text.trim();
+    is_secret_url(text)
+        || is_private_key_pem(text)
+        || is_authorization_credential(text)
+        || has_connection_string_password(text)
+        || has_secret_query_parameter(text)
+}
+
+/// Whether `text` holds a PEM private key, such as `-----BEGIN PRIVATE
+/// KEY-----`, `-----BEGIN RSA PRIVATE KEY-----`, or `-----BEGIN OPENSSH
+/// PRIVATE KEY-----`.
+fn is_private_key_pem(text: &str) -> bool {
+    text.split("-----BEGIN ")
+        .skip(1)
+        .any(|label| {
+            label
+                .split_once("-----")
+                .is_some_and(|(label, _)| label.contains("PRIVATE KEY"))
+        })
+}
+
+/// Whether `text` is an `Authorization` value with the `Bearer` or `Basic`
+/// scheme, in any letter case, followed by one word that is not only
+/// `${VARIABLE}` placeholders, such as `Bearer eyJhbGciOi...`.
+fn is_authorization_credential(text: &str) -> bool {
+    let Some((scheme, credential)) = text.split_once(' ') else {
         return false;
+    };
+    let credential = credential.trim();
+    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        && !credential.is_empty()
+        && !credential.contains(char::is_whitespace)
+        && !is_template_only(credential)
+}
+
+/// Whether `value`, a `name=value` setting, carries a secret: a value that
+/// is not empty and not only `${VARIABLE}` placeholders.
+fn holds_setting_secret(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !is_template_only(value)
+}
+
+/// Whether `text` is a `;`-separated connection string with a password part
+/// ([`CONNECTION_STRING_PASSWORD_NAMES`], in any letter case), such as
+/// `Server=db;User Id=app;Password=hunter2` or
+/// `jdbc:sqlserver://db:1433;user=app;password=hunter2`.
+fn has_connection_string_password(text: &str) -> bool {
+    text.split(';')
+        .filter_map(|setting| setting.split_once('='))
+        .any(|(name, value)| {
+            let name = name.trim();
+            CONNECTION_STRING_PASSWORD_NAMES
+                .iter()
+                .any(|password| name.eq_ignore_ascii_case(password))
+                && holds_setting_secret(value)
+        })
+}
+
+/// Whether the query of `text`, after its first `?`, carries a credential:
+/// a parameter whose name [`is_integration_credential_key`] or
+/// [`looks_like_a_credential_key`] counts, or one of
+/// [`SECRET_QUERY_PARAMETERS`], such as `?token=`, `&key=`, `&sig=`, or
+/// `&password=`.
+fn has_secret_query_parameter(text: &str) -> bool {
+    let Some((_, query)) = text.split_once('?') else {
+        return false;
+    };
+    let query = query
+        .split('#')
+        .next()
+        .unwrap_or_default();
+    query
+        .split(['&', ';'])
+        .filter_map(|parameter| parameter.split_once('='))
+        .any(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            (SECRET_QUERY_PARAMETERS.contains(&lower.as_str())
+                || is_integration_credential_key(&lower)
+                || looks_like_a_credential_key(name))
+                && holds_setting_secret(value)
+        })
+}
+
+/// Whether `text` is a URL whose user info holds a secret, such as
+/// `amqp://user:pass@broker:5672`, `https://token@host`,
+/// `postgres://app:ab/cd@db` (a password holding `/` or `#`), or
+/// `jdbc:postgresql://user:pass@db/app`, or a scheme-less
+/// `user:pass@host` login. A password counts unless it is empty or made
+/// only of `${VARIABLE}` placeholders; a user name with no password counts
+/// too, as a token, except under one of [`LOGIN_NAME_SCHEMES`], such as
+/// `ssh://git@host`. A plain address such as `ops@example.com` does not.
+fn is_secret_url(text: &str) -> bool {
+    let text = text
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("jdbc:"))
+        .map_or(text, |_| &text[5..]);
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return is_schemeless_login(text);
     };
     let is_scheme = scheme.starts_with(|character: char| character.is_ascii_alphabetic())
         && scheme
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'));
-    let authority = rest
-        .split(['/', '?', '#'])
+    if !is_scheme {
+        return false;
+    }
+    let Some(user_info) = url_user_info(rest) else {
+        return false;
+    };
+    let (user, password) = user_info
+        .split_once(':')
+        .unwrap_or((user_info, ""));
+    let holds = |part: &str| !part.is_empty() && !is_template_only(part);
+    holds(password)
+        || (holds(user)
+            && !LOGIN_NAME_SCHEMES
+                .iter()
+                .any(|login| scheme.eq_ignore_ascii_case(login)))
+}
+
+/// The user info of the URL whose text after `://` is `rest`: what comes
+/// before the last `@` of the authority, which ends at the first `/`, `?`,
+/// or `#`. A password holding `/` or `#` ends that authority too early, so
+/// when it has no `@`, the user info is what comes before the last `@`
+/// ahead of any `?`, as long as it is `user:password` with no `/` or `#` in
+/// the user and the password does not start as a `port/` would.
+fn url_user_info(rest: &str) -> Option<&str> {
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    if let Some(at) = rest[..authority_end].rfind('@') {
+        return Some(&rest[..at]);
+    }
+    let before_query = rest
+        .split('?')
         .next()
         .unwrap_or_default();
-    is_scheme
-        && authority
-            .rsplit_once('@')
-            .is_some_and(|(user_info, _)| {
-                user_info
-                    .split(':')
-                    .any(|part| !part.is_empty() && !is_template_only(part))
-            })
+    let user_info = &before_query[..before_query.rfind('@')?];
+    let (user, password) = user_info.split_once(':')?;
+    let port = password
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let reads_as_a_port = password.contains('/')
+        && !port.is_empty()
+        && port
+            .chars()
+            .all(|digit| digit.is_ascii_digit());
+    (!user.contains(['/', '#']) && !reads_as_a_port).then_some(user_info)
+}
+
+/// Whether `text` is a scheme-less `user:password@host` login, such as
+/// `app:hunter2@db.example.com:5432/app`, whose password holds a secret. The
+/// host is what follows the last `@`, up to any `/`, and holds only letters,
+/// digits, `.`, `-`, `:`, `[`, and `]`. A `mailto:` or other
+/// [`OPAQUE_SCHEMES`] address is not one, nor an address with no `:`.
+fn is_schemeless_login(text: &str) -> bool {
+    if text.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((user_info, host)) = text.rsplit_once('@') else {
+        return false;
+    };
+    let Some((user, password)) = user_info.split_once(':') else {
+        return false;
+    };
+    let host = host
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    !user.contains(['/', '?', '#'])
+        && !OPAQUE_SCHEMES
+            .iter()
+            .any(|scheme| user.eq_ignore_ascii_case(scheme))
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | ':' | '[' | ']'))
+        && !password.is_empty()
+        && !is_template_only(password)
 }
 
 /// Whether `text` holds at least one `${NAME}` placeholder, with `NAME` made
@@ -10669,6 +11133,35 @@ mod integrations_tests {
 
     /// The placeholder as it reads in a JSON document.
     const PUT_BACK: &str = INTEGRATION_CREDENTIAL_PLACEHOLDER;
+
+    /// The places the put-back note names whose value is `read_back`.
+    fn places(
+        hidden: &HiddenIntegrationCredentials,
+        read_back: ReadBack,
+    ) -> Vec<String> {
+        hidden
+            .put_back
+            .iter()
+            .filter(|put_back| put_back.read_back == read_back)
+            .map(PutBack::place)
+            .collect()
+    }
+
+    /// Whether Agent Stream answers every masked value as it is stored.
+    fn all_returned(hidden: &HiddenIntegrationCredentials) -> bool {
+        hidden
+            .put_back
+            .iter()
+            .all(|put_back| put_back.read_back == ReadBack::Returned)
+    }
+
+    /// Hides the credentials of one integration with `configuration` and
+    /// returns what is left of it, with what was hidden.
+    fn hide_configuration(configuration: Value) -> (Value, HiddenIntegrationCredentials) {
+        let mut value = json!({"configuration": configuration});
+        let hidden = hide_integration_credentials(&mut value);
+        (value["configuration"].take(), hidden)
+    }
 
     #[test]
     fn top_level_credentials_are_removed_and_nested_ones_masked_each_named_once() {
@@ -10724,16 +11217,16 @@ mod integrations_tests {
             ])
         );
         assert_eq!(
-            hidden,
-            HiddenIntegrationCredentials {
-                removed: vec![
+            (hidden.removed.clone(), hidden.masked.clone(), places(&hidden, ReadBack::Returned)),
+            (
+                vec![
                     "configuration.headers.Authorization".to_owned(),
                     "configuration.signing_secret".to_owned(),
                     "configuration.smtp_password".to_owned(),
                     "configuration.url".to_owned(),
                     "configuration.headers.X-Session".to_owned(),
                 ],
-                masked: vec![
+                vec![
                     "configuration.auth.provider.API_KEY".to_owned(),
                     "configuration.brokers.sasl_password".to_owned(),
                     "configuration.routes.headers.X-Token".to_owned(),
@@ -10744,7 +11237,7 @@ mod integrations_tests {
                     "configuration.options.foo_secret_id.token".to_owned(),
                     "configuration.options.pinned_destination.password".to_owned(),
                 ],
-                put_back: vec![
+                vec![
                     "'configuration.auth.provider.API_KEY' of in-1".to_owned(),
                     "'configuration.brokers.sasl_password' of in-1".to_owned(),
                     "'configuration.routes.headers.X-Token' of in-1".to_owned(),
@@ -10756,8 +11249,9 @@ mod integrations_tests {
                     "'configuration.options.foo_secret_id.token' of in-3".to_owned(),
                     "'configuration.options.pinned_destination.password' of in-3".to_owned(),
                 ],
-            }
+            )
         );
+        assert!(all_returned(&hidden), "{hidden:?}");
     }
 
     #[test]
@@ -10781,10 +11275,10 @@ mod integrations_tests {
             }})
         );
         assert!(hidden.removed.is_empty(), "{hidden:?}");
+        assert_eq!(places(&hidden, ReadBack::InSecrets), ["'configuration.HEADERS.Authorization'"]);
         assert_eq!(
-            hidden.put_back,
+            places(&hidden, ReadBack::Returned),
             [
-                "'configuration.HEADERS.Authorization'",
                 "'configuration.Headers_Secret_Id.X-Auth-Token'",
                 "'configuration.PINNED_DESTINATION.password'",
                 "'configuration.PINNED_DESTINATION.url'",
@@ -10876,6 +11370,7 @@ mod integrations_tests {
 
             assert_eq!(value, json!({"configuration": {"headers": PUT_BACK}}), "{headers}");
             assert_eq!(hidden.masked, ["configuration.headers"], "{headers}");
+            assert_eq!(places(&hidden, ReadBack::EnterAgain), ["'configuration.headers'"], "{headers}");
             assert!(hidden.removed.is_empty(), "{headers}");
         }
         for headers in [json!(""), json!(null), json!("${HEADERS}")] {
@@ -10887,16 +11382,268 @@ mod integrations_tests {
     }
 
     #[test]
-    fn the_notes_name_every_hidden_value_and_ask_for_each_nested_one_back() {
-        let mut hidden = HiddenIntegrationCredentials::default();
-        hidden.absorb(
-            HiddenIntegrationCredentials {
-                removed: vec!["configuration.smtp_password".to_owned()],
-                masked: vec!["configuration.auth.API_KEY".to_owned(), "configuration.brokers.sasl_password".to_owned()],
-                put_back: Vec::new(),
-            },
-            None,
+    fn secret_looking_key_names_and_their_plurals_get_the_placeholder() {
+        let (configuration, hidden) = hide_configuration(json!({
+            "key": "k-0",
+            "signing_key": "k-1",
+            "hmac_key": "k-2",
+            "encryption-key": "k-3",
+            "tls_key": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+            "client_key": "k-4",
+            "signingKey": "k-5",
+            "tokens": ["t"],
+            "secrets": ["s-1", "${SECRET}"],
+            "passwords": ["p-1"],
+            "api_keys": ["a-1", "a-2"],
+            "apikeys": "a-3",
+            "bearer": "b-1",
+            "jwt": "eyJhbGciOiJIUzI1NiJ9",
+            "auth": "user:pass",
+            "cookie": "session=1",
+            "connection_string": "Server=db;User Id=app",
+            "nested": {"Cookies": ["c-1"], "SIGNING_KEYS": [["k-6"], {"kid": "k-7"}]}
+        }));
+
+        assert_eq!(
+            configuration,
+            json!({
+                "key": PUT_BACK,
+                "signing_key": PUT_BACK,
+                "hmac_key": PUT_BACK,
+                "encryption-key": PUT_BACK,
+                "tls_key": PUT_BACK,
+                "client_key": PUT_BACK,
+                "signingKey": PUT_BACK,
+                "tokens": [PUT_BACK],
+                "secrets": [PUT_BACK, "${SECRET}"],
+                "passwords": [PUT_BACK],
+                "api_keys": [PUT_BACK, PUT_BACK],
+                "apikeys": PUT_BACK,
+                "bearer": PUT_BACK,
+                "jwt": PUT_BACK,
+                "auth": PUT_BACK,
+                "cookie": PUT_BACK,
+                "connection_string": PUT_BACK,
+                "nested": {"Cookies": [PUT_BACK], "SIGNING_KEYS": [[PUT_BACK], {"kid": "k-7"}]}
+            })
         );
+        assert!(hidden.removed.is_empty(), "{hidden:?}");
+        assert!(all_returned(&hidden), "{hidden:?}");
+    }
+
+    #[test]
+    fn a_secret_shaped_value_gets_the_placeholder_under_any_key() {
+        let values = [
+            "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "Bearer eyJhbGciOiJIUzI1NiJ9",
+            "basic YWxhZGRpbjpvcGVu",
+            "Server=db;User Id=app;Password=hunter2",
+            "Data Source=db; PWD = hunter2",
+            "jdbc:sqlserver://db:1433;user=app;password=hunter2",
+            "https://hooks.example.com/in?token=abc",
+            "https://store.example.com/blob?sv=2024&sig=abc%3D",
+            "https://hooks.example.com/in?user=app&password=hunter2#top",
+            "https://hooks.example.com/in?client_secret=abc",
+            "https://maps.example.com/v1?key=abc",
+        ];
+        for text in values {
+            let (configuration, hidden) = hide_configuration(
+                json!({"material": text, "options": {"list": [text], "headers": {"X-Upstream": text}}}),
+            );
+
+            assert_eq!(
+                configuration,
+                json!({"material": PUT_BACK, "options": {"list": [PUT_BACK], "headers": {"X-Upstream": PUT_BACK}}}),
+                "{text}"
+            );
+            assert_eq!(hidden.masked.len(), 3, "{text}: {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn a_url_whose_user_info_holds_a_slash_or_hash_or_sits_after_jdbc_or_no_scheme_gets_the_placeholder() {
+        let values = [
+            "postgres://app:ab/cd@db",
+            "postgres://app:ab/cd@db:5432/app?sslmode=require",
+            "redis://:p#w@h",
+            "jdbc:postgresql://u:p@h/db",
+            "JDBC:mysql://u:p@h:3306/db",
+            "app:hunter2@db.example.com:5432/app",
+            "u:p@h",
+        ];
+        for text in values {
+            let (configuration, hidden) = hide_configuration(json!({"dsn": text}));
+
+            assert_eq!(configuration, json!({"dsn": PUT_BACK}), "{text}");
+            assert_eq!(hidden.masked, ["configuration.dsn"], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_login_name_address_or_path_that_only_resembles_user_info_is_kept() {
+        let configuration = json!({
+            "repository": "ssh://git@git.example.com/org/repo.git",
+            "mirror": "git+ssh://git@git.example.com:2222/org/repo.git",
+            "scp_style": "git@github.com:org/repo.git",
+            "contact": "ops@example.com",
+            "mailto": "mailto:ops@example.com",
+            "registry": "https://registry.example.com:4873/@scope/pkg",
+            "endpoint": "https://hooks.example.com/in?to=ops@example.com&page=2",
+            "broker_url": "jdbc:postgresql://${DB_USER}:${DB_PASSWORD}@db/app",
+            "dsn": "Server=db;Password=${DB_PASSWORD}",
+            "note": "Bearer ${TOKEN}",
+            "plan": "basic",
+            "query": "https://hooks.example.com/in?token=${TOKEN}&sig="
+        });
+
+        let (kept, hidden) = hide_configuration(configuration.clone());
+
+        assert_eq!(hidden, HiddenIntegrationCredentials::default());
+        assert_eq!(kept, configuration);
+    }
+
+    #[test]
+    fn a_nested_number_under_an_agent_stream_credential_key_is_masked_and_named_in_the_note() {
+        let (configuration, hidden) = hide_configuration(json!({
+            "require_authorization": true,
+            "options": {"password": 1234, "api_key": [5678, true], "token": false},
+            "authorization": {"password": 1234},
+            "nested": {"max_tokens": 1000}
+        }));
+
+        assert_eq!(
+            configuration,
+            json!({
+                "require_authorization": true,
+                "options": {"password": PUT_BACK, "api_key": [PUT_BACK, true], "token": false},
+                "authorization": {"password": PUT_BACK},
+                "nested": {"max_tokens": 1000}
+            })
+        );
+        assert_eq!(
+            hidden.masked,
+            ["configuration.authorization.password", "configuration.options.password", "configuration.options.api_key"],
+            "{hidden:?}"
+        );
+        let note = hidden
+            .put_back_note()
+            .unwrap_or_default();
+        assert!(
+            note.contains(
+                "'configuration.authorization.password', 'configuration.options.password', \
+                 'configuration.options.api_key'"
+            ),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_credential_looking_key_name_alone_masks_only_strings_and_searches_the_objects_under_it() {
+        let (configuration, hidden) = hide_configuration(json!({
+            "require_authorization": true,
+            "authorization": {"token_secret_id": "token-ref", "type": "bearer", "token": "t-1"},
+            "max_tokens": 1000,
+            "tokens": ["t-2", 3, false, null],
+            "public_key": "ssh-ed25519 AAAA",
+            "public_key_pem": "-----BEGIN PUBLIC KEY-----",
+            "publicKeys": ["pk-1"],
+            "partition_key": "user_id",
+            "routing_key": "alerts.high",
+            "prompt_cache_key": "agent-1",
+            "keyword": "deploy",
+            "monkey": "george",
+            "key_id": "kid-1",
+            "api_key": 42,
+            "signing_secret": {"rotated": true}
+        }));
+
+        assert_eq!(
+            configuration,
+            json!({
+                "require_authorization": true,
+                "authorization": {"token_secret_id": "token-ref", "type": "bearer", "token": PUT_BACK},
+                "max_tokens": 1000,
+                "tokens": [PUT_BACK, 3, false, null],
+                "public_key": "ssh-ed25519 AAAA",
+                "public_key_pem": "-----BEGIN PUBLIC KEY-----",
+                "publicKeys": ["pk-1"],
+                "partition_key": "user_id",
+                "routing_key": "alerts.high",
+                "prompt_cache_key": "agent-1",
+                "keyword": "deploy",
+                "monkey": "george",
+                "key_id": "kid-1"
+            })
+        );
+        assert_eq!(hidden.removed, ["configuration.api_key", "configuration.signing_secret"], "{hidden:?}");
+        assert_eq!(hidden.masked, ["configuration.authorization.token", "configuration.tokens"], "{hidden:?}");
+    }
+
+    #[test]
+    fn a_value_agent_stream_does_not_return_gets_its_own_hint_instead_of_api_get() {
+        let (_, enter_again) = hide_configuration(json!({"headers": "Authorization: Bearer abc"}));
+        let (_, in_secrets) = hide_configuration(json!({"Headers": {"Authorization": "Bearer abc", "Accept": "*/*"}}));
+        let (_, mixed) = hide_configuration(json!({
+            "HEADERS": {"X-Api-Key": "k-1", "Accept": "*/*"},
+            "auth": {"api_key": "k-2"},
+            "headers": ["Authorization: Bearer abc"]
+        }));
+
+        assert_eq!(
+            enter_again
+                .put_back_note()
+                .as_deref(),
+            Some(
+                "note: put the real value back in 'configuration.headers' before sending this to create or update, \
+                 which refuse the placeholder; removing such a field deletes it from the integration. Agent Stream \
+                 does not return the stored value there, so enter it again."
+            )
+        );
+        assert_eq!(
+            in_secrets
+                .put_back_note()
+                .as_deref(),
+            Some(
+                "note: put the real value back in 'configuration.Headers.Authorization' before sending this to \
+                 create or update, which refuse the placeholder; removing such a field deletes it from the \
+                 integration. Agent Stream does not return a credential header there and will not take one inline, \
+                 so store the value in Secrets and reference it in `headers_secret_id`, as {\"<header>\": \
+                 \"<secret ID>\"}, instead; the webhook sends only a lowercase `headers`."
+            )
+        );
+        assert_eq!(
+            mixed
+                .put_back_note()
+                .as_deref(),
+            Some(
+                "note: put the real value back in 'configuration.HEADERS.X-Api-Key', 'configuration.headers', \
+                 'configuration.auth.api_key' before sending this to create or update, which refuse the placeholder; \
+                 removing such a field deletes it from the integration. For 'configuration.auth.api_key': `fabric \
+                 agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream \
+                 returns it. For 'configuration.headers': Agent Stream does not return the stored value there, so \
+                 enter it again. For 'configuration.HEADERS.X-Api-Key': Agent Stream does not return a credential \
+                 header there and will not take one inline, so store the value in Secrets and reference it in \
+                 `headers_secret_id`, as {\"<header>\": \"<secret ID>\"}, instead; the webhook sends only a \
+                 lowercase `headers`."
+            )
+        );
+        assert_eq!(agent_stream_read_back(&["configuration", "Headers"]), ReadBack::EnterAgain);
+        assert_eq!(agent_stream_read_back(&["configuration", "Headers", "Authorization"]), ReadBack::InSecrets);
+        assert_eq!(agent_stream_read_back(&["configuration", "headers", "Authorization"]), ReadBack::InSecrets);
+        assert_eq!(agent_stream_read_back(&["configuration", "headers", "Accept"]), ReadBack::Returned);
+        assert_eq!(agent_stream_read_back(&["configuration", "headers", "X-Custom", "token"]), ReadBack::Returned);
+        assert_eq!(agent_stream_read_back(&["configuration", "options", "headers"]), ReadBack::Returned);
+    }
+
+    #[test]
+    fn the_notes_name_every_hidden_value_and_ask_for_each_nested_one_back() {
+        let (_, hidden) = hide_configuration(json!({
+            "smtp_password": "hunter2",
+            "auth": {"API_KEY": "k-1"},
+            "brokers": [{"sasl_password": "p-1"}]
+        }));
 
         assert_eq!(
             hidden_fields_note(&hidden.names()).as_deref(),
@@ -10979,6 +11726,30 @@ mod integrations_tests {
         assert_eq!(with_stored_value_hint(hinted).to_string(), expected);
         let other = with_stored_value_hint(anyhow::anyhow!("unrelated"));
         assert_eq!(other.to_string(), "unrelated");
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn on_agent_stream_the_refusal_of_a_value_it_does_not_return_gives_its_own_hint_instead_of_api_get() {
+        let enter_again = "removing the field deletes it from the integration. Agent Stream does not return the stored \
+                           value there, so enter it again. Nothing was sent";
+        let in_secrets = "removing the field deletes it from the integration. Agent Stream does not return a \
+                          credential header there and will not take one inline, so store the value in Secrets and \
+                          reference it in `headers_secret_id`, as {\"<header>\": \"<secret ID>\"}, instead; the \
+                          webhook sends only a lowercase `headers`. Nothing was sent";
+        for (document, ending) in [
+            (json!({"configuration": {"headers": PUT_BACK}}), enter_again),
+            (json!([{"configuration": {"Headers": [PUT_BACK]}}]), enter_again),
+            (json!({"configuration": {"Headers": {"Authorization": PUT_BACK}}}), in_secrets),
+            (json!([{"configuration": {"HEADERS": {"X-Api-Key": PUT_BACK}}}]), in_secrets),
+        ] {
+            let refusal = reject_masked_values(&document).expect_err("the placeholder is refused");
+
+            let hinted = with_stored_value_hint(without_reveal_hint(refusal)).to_string();
+
+            assert!(hinted.ends_with(ending), "{hinted}");
+            assert!(!hinted.contains("api get"), "{hinted}");
+        }
     }
 
     #[test]
@@ -12367,10 +13138,13 @@ mod secrets_certs_tests {
     #[test]
     fn masked_values_are_found_at_any_depth() {
         assert_eq!(
-            placeholder_path(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}]), MASKED_VALUE).as_deref(),
-            Some("certificate.private_key_pem")
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}]), MASKED_VALUE),
+            Some(vec!["certificate", "private_key_pem"])
         );
-        assert_eq!(placeholder_path(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}]), MASKED_VALUE), None);
+        assert_eq!(
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}]), MASKED_VALUE),
+            None
+        );
     }
 
     #[test]

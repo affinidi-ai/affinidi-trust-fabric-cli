@@ -74,7 +74,13 @@ pub enum IntegrationCommand {
     /// clears it, but any other value that the document leaves out is
     /// deleted, such as a nested one or a top-level `private_key_pem`.
     /// `fabric agent-stream api get /v1/integrations/<ID>` prints the stored
-    /// configuration as Agent Stream returns it, those values included.
+    /// configuration as Agent Stream returns it, those values included,
+    /// apart from two it neither returns nor keeps. Enter a top-level
+    /// `headers` that is not an object again. Agent Stream will not take a
+    /// credential entry of a top-level `headers` spelled in other letter
+    /// case inline, so store it in Secrets and reference it in
+    /// `headers_secret_id`, a map of header name to secret ID; the webhook
+    /// sends only a lowercase `headers`.
     /// Agent Stream refuses to keep a credential when the update
     /// changes where the integration sends, so send its reference again then.
     /// A new or moved secret reference needs the secrets.view permission, and
@@ -155,7 +161,12 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
   a top-level `private_key_pem`, is saved as a placeholder: put the real value
   back in its place first, or update refuses the file.
   `fabric agent-stream api get /v1/integrations/<id>` prints the stored
-  configuration as Agent Stream returns it, those values included.
+  configuration as Agent Stream returns it, those values included, apart
+  from a top-level `headers` that is not an object, which you enter again,
+  and the credential entries of one spelled `Headers` or `HEADERS`, which
+  Agent Stream will not take inline: store each in Secrets and reference it
+  in `headers_secret_id` as {"<header>": "<secret ID>"}, since the webhook
+  sends only a lowercase `headers`.
   Agent Stream replaces with no version check, so a change saved by someone
   else between the get and the update is lost:
     fabric agent-stream integrations get <id> --output json > integration.json
