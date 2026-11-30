@@ -313,7 +313,7 @@ Warnings about a request body go to stderr, so standard output stays machine-rea
 
 ### The Terms flag can't be set through settings
 
-`settings set` and `user-settings set` refuse a document carrying `feature_flags.terms`, whatever its value, and send nothing. `--force` does not override this.
+`settings set` and `user-settings set` refuse a document carrying `feature_flags.terms`, whatever its value, before the token or the document is sent. `--force` does not override this.
 
 - The gateway reports that flag from its `network.terms` configuration on every read, for both the appliance and the effective per-user settings, and ignores any stored value. The write could never take effect.
 - A document produced by `show` always carries it. Delete `terms` from `feature_flags` before sending.

@@ -105,9 +105,9 @@ fabric agent-stream surfaces features quickstart
 Callers send OpenAI-style chat requests to the surface's route. This example assumes the surface is served on the same address as the management API, as on a local Agent Stream:
 
 ```sh
-curl https://stream.example.com/llm/quickstart/v1/chat/completions \
+printf 'X-API-Key: %s\n' "$QUICKSTART_KEY" | curl https://stream.example.com/llm/quickstart/v1/chat/completions \
   -H 'content-type: application/json' \
-  -H "X-API-Key: $QUICKSTART_KEY" \
+  -H @- \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Write one line to jane@example.com"}]}'
 ```
 

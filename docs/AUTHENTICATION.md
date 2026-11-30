@@ -359,7 +359,7 @@ fabric agent-gateway surfaces list --output json
 - `--connection` (or `FABRIC_CONNECTION`) naming a connection that isn't saved still fails, so a typo can't send the token somewhere unexpected.
 - `login`, `logout`, and `config` work on saved connections, so they still need the credential store.
 - The usual host checks apply: plain `http://` to a host other than this machine needs `--allow-http`, and the CLI prints a note naming the host when both values come from the environment.
-- Because the host was given on this run, the CLI first asks it which product it is, without the token, through the public route `GET /api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused and gets no token. See [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped).
+- Because the host was given on this run, the CLI first asks it which product it is, without the token, and refuses a host that answers as the other product. See [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped).
 
 ### Keep tokens out of shell history
 
@@ -433,6 +433,7 @@ Both products answer on similar routes, so a command for one product could other
 
 - A token whose prefix names the other product is refused before the token is sent: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
 - When the host was given on this run, with `--host` or `FABRIC_HOST`, or the token was given on this run and has no product prefix, such as a browser session token, the CLI first asks the host which product it is. It asks without the token, through the public route `/api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused, and nothing more is sent. `login` on either product asks before it reads the token, and Agent Gateway's before it opens the browser.
+- This question can come before a command's own checks of its input, such as a bad id or a document it refuses. So a command refused for its input may already have asked the host, without the token. That is why the guides say a refused command stops before the token or the request is sent.
 - A saved connection used with its own saved token is not asked, because the host and the token belong to that product's store.
 - A token without a product prefix, such as a browser session token, can't be traced to a product, so it goes to whichever host the command targets once that host answers as the right product. For example, an Agent Gateway session token given to `fabric agent-stream --host https://stream.example.com` is sent to that Agent Stream.
 - When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops before the token is sent.
