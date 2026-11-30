@@ -602,7 +602,7 @@ Every file in [`src/`](src/) and what it owns.
 | [`surface_patch.rs`](src/surface_patch.rs) | The `surfaces update` path syntax and merge patch builder. |
 | [`surface_validate.rs`](src/surface_validate.rs) | Local merge patch application and the required-field check. |
 | [`tool_gate_preview.rs`](src/tool_gate_preview.rs) | Local evaluation of MCP tool gates and pattern limits. |
-| [`integration_masking.rs`](src/integration_masking.rs) | Hiding the credentials in Agent Stream's integration answers: the credential key lists, the key, header, and value checks, and the put-back note. Built in every binary, because `run_integrations` and `checked_body` in `commands.rs` use it. |
+| [`integration_masking.rs`](src/integration_masking.rs) | Hiding the credentials in Agent Stream's integration answers: the credential key lists, the key, header, and value checks, and the put-back note. Built in every binary, because `run_integrations` and `checked_body` in `commands.rs` use it. Its tests are in `src/integration_masking/tests.rs`. |
 
 ## Where to look
 

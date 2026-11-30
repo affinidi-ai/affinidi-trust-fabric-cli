@@ -389,10 +389,16 @@ enum AgentStreamCommand {
     /// category. Agent Stream leaves only the stored credentials at the top
     /// level of `configuration` out of its answers, and keeps them when an
     /// update leaves them out. The CLI removes any such credential that still
-    /// appears, and replaces any other secret-looking value, at any depth,
-    /// with a placeholder, with a `note: hid` line naming each. Put the real
-    /// value back in place of each placeholder before sending the answer to
-    /// `create` or `update`, which refuse it.
+    /// appears. At any depth, it replaces everything under a
+    /// credential-looking key with a placeholder, apart from `<key>_secret_id`
+    /// references, values that are null, empty, or only `${VARIABLE}`
+    /// placeholders, booleans, counts such as `max_tokens`, and a short list
+    /// of descriptive fields such as `type`, `header`, `client_id`, and
+    /// `region`. A value shaped like a credential, such as a URL with a
+    /// password or an `Authorization: Bearer` line, gets the placeholder under
+    /// any key. A `note: hid` line names each hidden value. Put the real value
+    /// back in place of each placeholder before sending the answer to `create`
+    /// or `update`, which refuse it.
     ///
     /// Testing an integration, triggering one, and triggering several send
     /// real messages, so they have no command here. Run them on purpose with

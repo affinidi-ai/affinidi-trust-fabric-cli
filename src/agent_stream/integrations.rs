@@ -157,9 +157,15 @@ const CREATE_EXAMPLES: &str = r#"Examples:
 const UPDATE_EXAMPLES: &str = r#"Examples:
   Change an integration: save it, edit it, send it back. The saved copy leaves
   the stored credentials at the top level of `configuration` out, and sending
-  it back keeps them. Any other secret-looking value, such as a nested one or
-  a top-level `private_key_pem`, is saved as a placeholder: put the real value
-  back in its place first, or update refuses the file.
+  it back keeps them. Everything else under a credential-looking key, such as
+  a nested `api_key` or a top-level `private_key_pem`, is saved as a
+  placeholder, apart from `<key>_secret_id` references, values that are null,
+  empty, or only `${VARIABLE}` placeholders, booleans, counts such as
+  `max_tokens`, and a short list of descriptive fields such as `type`,
+  `header`, `client_id`, and `region`. A value shaped like a credential, such
+  as a URL with a password, is saved as a placeholder under any key. Put the
+  real value back in place of each placeholder first, or update refuses the
+  file.
   `fabric agent-stream api get /v1/integrations/<id>` prints the stored
   configuration as Agent Stream returns it, those values included, apart
   from a top-level `headers` that is not an object, which you enter again,
