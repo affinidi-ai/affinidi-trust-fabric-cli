@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
@@ -55,6 +55,10 @@ pub struct Kind {
     /// The fields Agent Stream sets, which `update --file` replaces with the
     /// stored ones, with a note for each the file had changed.
     pub set_by_agent_stream: &'static [&'static str],
+    /// Whether `get` prints only the record's JSON in table output, so its
+    /// output can go straight to `update --file`. `teams get` adds a members
+    /// table, so a copy to edit needs `--output json`.
+    pub get_prints_only_json: bool,
 }
 
 impl Kind {
@@ -64,7 +68,7 @@ impl Kind {
         self,
         id: &str,
     ) -> Result<String> {
-        check_id(self, id)?;
+        check_id(self, id).map_err(|error| anyhow!("{error}; see `fabric agent-stream {} list`", self.group))?;
         Ok(entity_path(self.path, id))
     }
 
@@ -76,6 +80,20 @@ impl Kind {
         self.limits
             .contains(&field)
             .then(|| format!("fabric agent-stream {} set-limits", self.group))
+    }
+
+    /// The command that prints a copy of the record `id` to edit and give to
+    /// `update --file`.
+    pub fn fresh_copy_command(
+        self,
+        id: &str,
+    ) -> String {
+        let json = if self.get_prints_only_json {
+            ""
+        } else {
+            " --output json"
+        };
+        format!("fabric agent-stream {} get {id}{json}", self.group)
     }
 
     /// Reads the record `id` as Agent Stream has it now.
@@ -98,7 +116,8 @@ impl Kind {
 /// but ASCII letters, digits, `-` and `_`, before it is put in a path. For
 /// prompt templates these are Agent Stream's rules; for members and teams
 /// they are the CLI's own, which Agent Stream's ids (UUIDs, and names such as
-/// `anonymous`) all pass.
+/// `anonymous`) all pass. The error gives only the rule, since the id may be
+/// a new one; [`Kind::record_path`] adds where to find existing ids.
 pub fn check_id(
     kind: Kind,
     id: &str,
@@ -106,10 +125,9 @@ pub fn check_id(
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     if id.is_empty() || id.len() > MAX_ID_LEN || !id.chars().all(allowed) {
         bail!(
-            "{} id '{}' must be 1 to {MAX_ID_LEN} letters, digits, '-', or '_'; see `fabric agent-stream {} list`",
+            "{} id '{}' must be 1 to {MAX_ID_LEN} letters, digits, '-', or '_'",
             kind.noun,
-            sanitize_for_terminal(id),
-            kind.group
+            sanitize_for_terminal(id)
         );
     }
     Ok(())
@@ -190,9 +208,10 @@ pub fn replacement(
     if present(fields.get("updated_at")) != present(before.get("updated_at")) {
         bail!(
             "the --file document's updated_at does not match {noun} '{id}' as stored, so it was read before \
-             another save or is not from `{group} get`; start again from `fabric agent-stream {group} get {id}`",
+             another save or is not from `{group} get`; start again from `{copy}`",
             noun = kind.noun,
-            group = kind.group
+            group = kind.group,
+            copy = kind.fresh_copy_command(id)
         );
     }
     for &field in kind.set_by_agent_stream {
@@ -368,8 +387,8 @@ impl Retry {
         match self {
             Self::RunAgain => format!("run the command again to apply the change to the {} as it is now", kind.short),
             Self::FreshFile => format!(
-                "get a fresh copy with `fabric agent-stream {} get {id}`, apply the change to it, and update again",
-                kind.group
+                "get a fresh copy with `{}`, apply the change to it, and update again",
+                kind.fresh_copy_command(id)
             ),
         }
     }
@@ -840,6 +859,7 @@ pub(super) mod tests {
             kept: &[],
             limits: &[],
             set_by_agent_stream: &[],
+            get_prints_only_json: false,
         };
         assert_eq!(
             super::Retry::for_file(false).advice(team, "t-1"),
@@ -847,7 +867,8 @@ pub(super) mod tests {
         );
         assert_eq!(
             super::Retry::for_file(true).advice(team, "t-1"),
-            "get a fresh copy with `fabric agent-stream teams get t-1`, apply the change to it, and update again"
+            "get a fresh copy with `fabric agent-stream teams get t-1 --output json`, apply the change to it, and \
+             update again"
         );
     }
 

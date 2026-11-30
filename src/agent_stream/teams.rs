@@ -30,6 +30,7 @@ const TEAMS: Kind = Kind {
     kept: &["monthly_budget_usd", "monthly_token_cap"],
     limits: &["monthly_budget_usd", "monthly_token_cap"],
     set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
+    get_prints_only_json: false,
 };
 
 /// The top-level fields of an Agent Stream team, as Agent Stream stores and
@@ -111,11 +112,12 @@ pub enum TeamCommand {
     /// and the send is still overwritten. A change that leaves the team as it
     /// is sends nothing. Use `add-member` and `remove-member` for members.
     /// When someone else saved the team meanwhile, run a flag change again;
-    /// for --file, start again from a fresh `teams get`.
+    /// for --file, start again from a fresh `teams get <id> --output json`.
     ///
     /// --file replaces the whole team, its member list included. It must hold
-    /// the `updated_at` the team has now, so start it from `teams get`; a
-    /// copy read before another save is refused. Its `created_at`,
+    /// the `updated_at` the team has now, so start it from `teams get <id>
+    /// --output json`, since table output adds a members table; a copy read
+    /// before another save is refused. Its `created_at`,
     /// `updated_at`, `tenant_id`, `system`, and `test_fixture` are replaced
     /// with the stored ones, with a note for each that differed. Its budget
     /// and token cap must match the stored ones, and any it leaves out are
@@ -321,7 +323,7 @@ pub struct UpdateArgs {
     #[arg(long, value_enum)]
     status: Option<Status>,
     /// Complete team JSON that replaces the stored team, or - for standard
-    /// input. Start from a fresh `teams get`.
+    /// input. Start from a fresh `teams get <id> --output json`.
     #[arg(short, long, conflicts_with_all = ["name", "description", "status"])]
     file: Option<PathBuf>,
     /// Show what would change, and save nothing.
@@ -1269,6 +1271,37 @@ mod tests {
         .await;
         assert!(error_text(result).contains("updated_at does not match"));
         assert_eq!(start_lines(&requests).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_update_file_overtaken_by_another_save_says_to_get_a_fresh_json_copy() {
+        let mut document: Value = serde_json::from_str(STORED).unwrap();
+        document["name"] = json!("Applied");
+        let file = json_file(&document.to_string());
+        let (result, requests) = run_teams(
+            &["teams", "update", TEAM_ID, "--file", file.path().to_str().unwrap()],
+            vec![
+                GET_STORED,
+                ("GET /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED_LATER),
+                PUT_OK,
+            ],
+        )
+        .await;
+        let text = error_text(result);
+        assert!(
+            text.contains(&format!(
+                "get a fresh copy with `fabric agent-stream teams get {TEAM_ID} --output json`, apply the change to \
+                 it, and update again"
+            )),
+            "{text}"
+        );
+        assert!(
+            !start_lines(&requests)
+                .iter()
+                .any(|line| line.starts_with("PUT ")),
+            "{:?}",
+            start_lines(&requests)
+        );
     }
 
     #[tokio::test]

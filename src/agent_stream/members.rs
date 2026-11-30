@@ -33,6 +33,7 @@ pub const MEMBERS: Kind = Kind {
     ],
     limits: &["requests_per_minute", "tokens_per_minute"],
     set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
+    get_prints_only_json: true,
 };
 
 /// The top-level fields of an Agent Stream member, as Agent Stream stores and
@@ -1206,6 +1207,38 @@ mod tests {
             assert!(error_text(result).contains(expected), "{flags:?}");
             assert_eq!(start_lines(&requests).len(), 1, "{flags:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_update_file_overtaken_by_another_save_says_to_start_from_a_fresh_copy() {
+        let mut document: Value = serde_json::from_str(STORED).unwrap();
+        document["name"] = json!("Ada L");
+        let file = json_file(&document.to_string());
+        let (result, requests) = run_members(
+            &["members", "update", MEMBER_ID, "--file", file.path().to_str().unwrap()],
+            vec![
+                GET_STORED,
+                ("GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 200 OK", STORED_LATER),
+                LIST_OK,
+                PUT_OK,
+            ],
+        )
+        .await;
+        let text = error_text(result);
+        assert!(
+            text.contains(&format!(
+                "get a fresh copy with `fabric agent-stream members get {MEMBER_ID}`, apply the change to it, and \
+                 update again"
+            )),
+            "{text}"
+        );
+        assert!(
+            !start_lines(&requests)
+                .iter()
+                .any(|line| line.starts_with("PUT ")),
+            "{:?}",
+            start_lines(&requests)
+        );
     }
 
     #[tokio::test]

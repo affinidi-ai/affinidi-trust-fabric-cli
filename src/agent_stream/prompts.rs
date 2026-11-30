@@ -38,6 +38,7 @@ const PROMPTS: Kind = Kind {
     kept: &[],
     limits: &[],
     set_by_agent_stream: &["created_at", "updated_at", "tenant_id"],
+    get_prints_only_json: true,
 };
 
 /// The top-level fields of an Agent Stream prompt template, as Agent Stream
@@ -115,10 +116,11 @@ pub enum PromptCommand {
     /// left out of it is removed. A file with no versions is refused by the
     /// CLI, since Agent Stream would save it but could not render it. It must
     /// hold the `updated_at` the template has now, so start it from `prompts
-    /// get`; a copy read before another save is refused. The fields Agent
-    /// Stream sets, `created_at`, `updated_at`, and `tenant_id`, are replaced
-    /// with the stored ones, with a note for each that differed. When someone else saved the template meanwhile, run a
-    /// flag change again; for --file, start again from a fresh `prompts get`.
+    /// get`; a copy read before another save is refused. The other fields
+    /// Agent Stream sets, `created_at` and `tenant_id`, are replaced with the
+    /// stored ones, with a note for each that differed. When someone else
+    /// saved the template meanwhile, run a flag change again; for --file,
+    /// start again from a fresh `prompts get`.
     ///
     /// Table output lists each changed field; --output json prints the
     /// template Agent Stream answered the save with. --dry-run shows the
@@ -1759,7 +1761,24 @@ mod tests {
         assert_eq!(start_lines(&requests), ["DELETE /api/v1/prompts/greeter HTTP/1.1"]);
 
         let (result, requests) = run_prompts(&["prompts", "delete", "../users"], vec![]).await;
-        assert!(error_text(result).contains("must be 1 to 128"));
+        let text = error_text(result);
+        assert!(text.contains("must be 1 to 128"), "{text}");
+        assert!(text.contains("see `fabric agent-stream prompts list`"), "an existing id is looked up there: {text}");
+        assert!(start_lines(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_id_for_a_new_template_gives_only_the_rule() {
+        let message = json_file("Hi\n");
+        let flag = format!("system={}", message.path().display());
+        let (result, requests) = run_prompts(
+            &["prompts", "create", "--id", "new greeter", "--name", "G", "--message", &flag, "--dry-run"],
+            vec![],
+        )
+        .await;
+        let text = error_text(result);
+        assert!(text.contains("prompt template id 'new greeter' must be 1 to 128"), "{text}");
+        assert!(!text.contains("prompts list"), "a new id is not in the list: {text}");
         assert!(start_lines(&requests).is_empty());
     }
 
