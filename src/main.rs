@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod credentials;
 mod features;
+mod integration_masking;
 mod interactive;
 mod product;
 mod surface_patch;

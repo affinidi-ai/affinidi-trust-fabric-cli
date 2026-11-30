@@ -279,8 +279,9 @@ per-command preparation, then calls the group's handler. `fabric agent-stream se
 `SharedCommand` mapped from their own clap enums, so both products print the same tables
 and confirmation lines. `integrations config` and
 `integrations runtime-variables`, which only Agent Stream has, are read and printed in
-`run_shared_command`, which `run_shared` calls, and `run_integrations` hides any
-secret-looking `configuration` value in an Agent Stream integration answer: it removes a
+`run_shared_command`, which `run_shared` calls, and `run_integrations` hides, through
+`hide_integration_credentials` in `integration_masking.rs`, any secret-looking
+`configuration` value in an Agent Stream integration answer: it removes a
 credential Agent Stream keeps when an update leaves it out (a top-level credential key, or an
 entry of the top-level `headers` object) and masks any other, at any depth, which
 `checked_body` then refuses to send; `dispatch_with` adds to that refusal how Agent Stream's
@@ -601,6 +602,7 @@ Every file in [`src/`](src/) and what it owns.
 | [`surface_patch.rs`](src/surface_patch.rs) | The `surfaces update` path syntax and merge patch builder. |
 | [`surface_validate.rs`](src/surface_validate.rs) | Local merge patch application and the required-field check. |
 | [`tool_gate_preview.rs`](src/tool_gate_preview.rs) | Local evaluation of MCP tool gates and pattern limits. |
+| [`integration_masking.rs`](src/integration_masking.rs) | Hiding the credentials in Agent Stream's integration answers: the credential key lists, the key, header, and value checks, and the put-back note. Built in every binary, because `run_integrations` and `checked_body` in `commands.rs` use it. |
 
 ## Where to look
 
