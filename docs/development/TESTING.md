@@ -213,8 +213,8 @@ unreachable loopback ports, and it asserts only on standard error.
 [Agent Stream quickstart](../agent-stream/QUICKSTART.md) with the built binary against a
 running Agent Stream: sign in, create an LLM provider, create a surface with a prompt guard,
 send requests, and read the audit entry. It also checks that an Agent Gateway command aimed at
-the Agent Stream is refused. CI does not run it, because it needs a running Agent Stream and
-writes to it.
+the Agent Stream is refused, and runs the scenarios in [Scenarios](#scenarios). CI does not
+run it, because it needs a running Agent Stream and writes to it.
 
 Each step prints one line with an id, such as `GR-2`, and `pass`, `fail`, or `judge` (a
 result a person must read). The lines are also saved in `target/e2e/<run id>/results.tsv`,
@@ -259,6 +259,44 @@ The script signs in through the test route, creates a one-day access token with
 | --- | --- | --- |
 | `mock` (default) | [`scripts/e2e/mock-llm.py`](../../scripts/e2e/mock-llm.py), started by the script on `MOCK_PORT` (default 18999). It answers with the text it received. | The model received `<EMAIL>` in place of the address |
 | `openai` | OpenAI's `OPENAI_MODEL` (default `gpt-4o-mini`), with the key in `OPENAI_KEY_FILE` (default `~/.config/fabric-e2e/openai.key`) | The reply does not repeat the address, marked `judge` |
+
+The mock picks how it answers from a tag in the last user message, because Agent Stream
+sends the surface's own model name upstream. A request without a tag that sets
+`"stream": true` gets the echo as server-sent events.
+
+| Tag | Mock answer |
+| --- | --- |
+| none | `echo: <last user text>`, so the script sees what Agent Stream sent upstream |
+| none, with `"stream": true` | The echo in three or more `chat.completion.chunk` events, a last chunk with `finish_reason` `stop` and a usage block, then `data: [DONE]` |
+| `[e2e:fail]` | HTTP 500 with an OpenAI-style error body |
+| `[e2e:slow]` | The echo after `SLOW_SECONDS` (default 12; keep it above 5, the surface timeout the slow scenario sets) |
+| `[e2e:badjson]` | HTTP 200 as `application/json` with the body `{not json` |
+| `[e2e:tool]` | A `get_weather` tool call with `finish_reason` `tool_calls` |
+
+`GET /e2e/hits` on the mock returns how many chat completions it answered in each mode
+(`echo`, `stream`, `fail`, `slow`, `badjson`, `tool`). The script reads it to tell how many
+times Agent Stream called the model.
+
+### Scenarios
+
+After the audit entry, the script runs these in order. The model failures run last, and the
+circuit breaker scenario last of all, because once the breaker opens the surface refuses
+requests for 60 seconds. With `MODEL=openai` the scenarios marked mock only are skipped, with
+a note.
+
+| Id | Scenario | Passes when |
+| --- | --- | --- |
+| `MB-1` | A streamed request gets the reply in chunks | HTTP 200, `text/event-stream`, two or more chunks, last line `[DONE]`. With the mock, the joined text holds `<EMAIL>` and not the address; with `openai` it is marked `judge` |
+| `MB-2` | A tool call from the model reaches the caller (mock only) | HTTP 200 with a `get_weather` tool call and `finish_reason` `tool_calls` |
+| `RQ-3` | A wrong caller key is refused | HTTP 401 or 403 |
+| `RQ-4` | A revoked caller key is refused | A second key gets HTTP 200, then 401 or 403 after `api-keys revoke` |
+| `PO-3` | A deny policy refuses the request | With the policy's Rego set to `default allow := false`, HTTP 403 and, with the mock, no model call. Another 4xx is marked `judge` |
+| `AU-3` | The audit log records the deny | `audit list` has a `deny` policy decision for the surface |
+| `PO-4` | The allow policy is put back and requests pass again | HTTP 200 |
+| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error` and no caller key in the body. The detail says how many times the model was called |
+| `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 |
+| `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS` |
+| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, a failing request is answered without reaching the model within 8 attempts. Otherwise it is marked `judge` |
 
 ### Against another Agent Stream
 
