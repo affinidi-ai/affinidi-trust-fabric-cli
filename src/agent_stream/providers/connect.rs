@@ -206,12 +206,13 @@ pub(super) async fn run(
 /// such as custom `OpenAI` beside built-in `openai`: Agent Stream leaves that
 /// custom entry out of its catalog and matches a surface's provider to the
 /// built-in one whatever its case, so the surface would call the built-in
-/// provider with the custom entry's model.
+/// provider with the custom entry's model. An id no custom provider has is
+/// left for the catalog lookup to report as unknown.
 fn refuse_shadowed(
     catalog: &Catalog,
     id: &str,
 ) -> Result<()> {
-    if catalog.has_exact_built_in_id(id) {
+    if catalog.has_exact_built_in_id(id) || !catalog.has_exact_custom_id(id) {
         return Ok(());
     }
     if let Some(built_in) = catalog
@@ -602,7 +603,7 @@ mod tests {
     /// upstream path of its own.
     const ON_OPENAI: &str = r#"{"id":"s-1","name":"Chat","status":"enabled","updated_at":"2026-11-01T00:00:00Z",
         "pipe_type":{"type":"llm","endpoint_path":"/v1/responses","provider":{"provider_type":"openai","model":"gpt-4o-mini",
-        "api_key_secret":"openai-key","organization_id":"org-1","base_url":"https://proxy.example.com/v1"}}}"#;
+        "api_key_secret":"openai-key","organization_id":"org-1","base_url":"https://proxy.example.com"}}}"#;
     const ON_OPENAI_LATER: &str = r#"{"id":"s-1","name":"Chat 2","status":"enabled","updated_at":"2026-11-02T00:00:00Z",
         "pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-4o-mini",
         "api_key_secret":"openai-key"}}}"#;
@@ -742,6 +743,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_id_only_a_built_in_has_in_another_case_is_reported_as_unknown() {
+        let (result, requests) = connect(
+            &["OpenAI", "--surface", "s-1", "--secret", "openai-key", "--model", "gpt-4o-mini"],
+            connecting(ON_OPENAI),
+        )
+        .await;
+        let text = error_text(result);
+        assert!(text.contains("the Model catalog has no provider 'OpenAI'"), "{text}");
+        assert!(!text.contains("ignores custom provider"), "there is no custom provider: {text}");
+        assert!(
+            !start_lines(&requests)
+                .iter()
+                .any(|line| line.contains("/pipes/")),
+            "{:?}",
+            start_lines(&requests)
+        );
+    }
+
+    #[tokio::test]
     async fn a_custom_provider_a_built_in_shadows_is_refused_before_the_surface_is_read() {
         let custom = r#"{"raw":"{\"providers\":[{\"enum_value\":\"OpenAI\",\"name\":\"Shadow\",\"models\":[{\"name\":\"S\",\"value\":\"shadow\"}]}]}","providers":[]}"#;
         let (result, requests) = connect(
@@ -828,7 +848,7 @@ mod tests {
         assert_eq!(
             saved_provider(&requests),
             json!({"provider_type":"openai","model":"gpt-4o-mini","api_key_secret":"openai-key-2",
-                   "organization_id":"org-1","base_url":"https://proxy.example.com/v1"})
+                   "organization_id":"org-1","base_url":"https://proxy.example.com"})
         );
     }
 
