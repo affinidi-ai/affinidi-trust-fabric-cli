@@ -378,10 +378,10 @@ a note.
 
 ### Against another Agent Stream
 
-Put an access token (`aspat_...`) for an account that can manage surfaces, secrets,
-policies, settings, and the Model catalog in a file, and pass it as `AS_TOKEN_FILE` in place
-of `AS_TEST_TOKEN_FILE`. Use `MODEL=openai`, since a remote Agent Stream cannot reach the mock
-on your machine. The script does not revoke a token it was given.
+Put an access token (`aspat_...`, or the older `atgpat_...`) for an account that can
+manage surfaces, secrets, policies, settings, and the Model catalog in a file, and pass it
+as `AS_TOKEN_FILE` in place of `AS_TEST_TOKEN_FILE`. Use `MODEL=openai`, since a remote
+Agent Stream cannot reach the mock on your machine. The script does not revoke a token it was given.
 
 The run turns on the appliance-wide audit log and its policy decision category until
 cleanup puts the saved settings back. Two runs that overlap can leave the settings changed,

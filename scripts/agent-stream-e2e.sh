@@ -26,8 +26,9 @@
 # Settings (environment):
 #   AS_HOST          Agent Stream address, for example https://localhost:8624 (required,
 #                    https:// only)
-#   AS_TOKEN_FILE    file holding an access token (aspat_...) for an account that can
-#                    manage surfaces, secrets, policies, settings, and the Model catalog
+#   AS_TOKEN_FILE    file holding an access token (aspat_..., or the older
+#                    atgpat_...) for an account that can manage surfaces,
+#                    secrets, policies, settings, and the Model catalog
 #   AS_TEST_TOKEN_FILE  instead of AS_TOKEN_FILE, for a local debug Agent Stream started
 #                    with AS_TEST_MODE=true: the file holding its AS_TEST_TOKEN. The
 #                    script signs in through the debug test sign-in route, then creates
@@ -400,7 +401,8 @@ else
   echo "set AS_TOKEN_FILE or AS_TEST_TOKEN_FILE" >&2
   exit 2
 fi
-[[ "${access_token}" == aspat_* ]] || { echo "no access token (aspat_...) to sign in with" >&2; exit 1; }
+[[ "${access_token}" == aspat_* || "${access_token}" == atgpat_* ]] ||
+  { echo "no access token (aspat_... or atgpat_...) to sign in with" >&2; exit 1; }
 
 # ---- 1. Sign in ----------------------------------------------------------
 created+=(login)
@@ -451,7 +453,7 @@ check_refused() { # id scenario token
     record "$1" wrong-product "$2" fail "exit ${rc}: ${text}"
   fi
 }
-check_refused WP-1 "Agent Gateway command with an aspat_ token is refused" "${access_token}"
+check_refused WP-1 "Agent Gateway command with an Agent Stream access token is refused" "${access_token}"
 if [[ -n "${session}" ]]; then
   check_refused WP-2 "Agent Gateway command with a session token at an Agent Stream host is refused" "${session}"
 fi
