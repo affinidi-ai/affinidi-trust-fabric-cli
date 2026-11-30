@@ -239,12 +239,29 @@ their surface. Agent Stream also deletes a surface's API keys when the surface i
 and exits non-zero.
 
 Your real CLI configuration and credential store hold the run's connection only during the
-sign-in checks (`SI-1` to `SI-3`). Sign-in saves a connection named after the run id, as a
-login does. Right after `SI-3`, the script logs it out and makes your previous connection
-current again. Every later step sends the access token in `FABRIC_HOST` and `FABRIC_TOKEN`,
-which skips the saved connections and the credential store. Before it signs in, the script
-prints the two commands that put your configuration back if the run is killed during the
-sign-in checks, for example by `kill -9`:
+sign-in checks (`SI-1` to `SI-3`), unless logging it out fails. Sign-in saves a connection
+named after the run id, as a login does. Right after `SI-3`, the script logs it out and makes
+your previous connection current again, then prints which connection is current. When either
+step fails, cleanup tries it again, and the run exits non-zero even when the retry works.
+When cleanup cannot log out either, the run's connection and its token stay in your
+configuration and credential store until you run the `logout` command below.
+
+Logout makes the first remaining connection by name current when the removed one was
+current. When no connection was current before the run and others are saved, the CLI has no
+command to clear the current connection again, so the script prints a note naming the
+connection that is current now. Commands without `-c` then go to that connection's Agent
+Stream.
+
+The script reads which connection is current with `fabric agent-stream config list` before
+it signs in, and stops with exit 1 when that fails, so it never changes a configuration it
+cannot put back.
+
+Every later step sends the access token in `FABRIC_HOST` and `FABRIC_TOKEN`, which skips the
+credential store. A current connection is still read from the configuration, but its host
+and token are replaced by those two.
+
+Before it signs in, the script prints the two commands that put your configuration back if
+the run is killed during the sign-in checks, for example by `kill -9`:
 
 ```bash
 fabric agent-stream logout -c <run id>
@@ -253,6 +270,27 @@ fabric agent-stream config use <previous connection>
 
 When no connection was current before the run, it says so instead of printing the second
 command.
+
+A run killed with `kill -9` after the sign-in checks skips cleanup, so the run's records stay
+on the Agent Stream. Each is named after the run id (`e2e-<UTC time>-<6 characters>`, printed
+on the first line):
+
+| Record | Name | Find it with |
+| --- | --- | --- |
+| Surfaces | `<run id>` and `<run id>-fakekey` | `fabric agent-stream surfaces list` |
+| Secrets | `<run id>-model-key` and `<run id>-fake-key` | `fabric agent-stream secrets list` |
+| Policy | `<run id>-allow` | `fabric agent-stream policies list` |
+| LLM provider (`MODEL=mock`) | `<run id>-mock` | `fabric agent-stream providers list` |
+| API keys | client ids `<run id>` and `<run id>-revoke` on surface `<run id>`, and `<run id>-fakekey` on surface `<run id>-fakekey` | `fabric agent-stream api-keys list --agent-id <surface>` |
+| Access token (`AS_TEST_TOKEN_FILE`) | `<run id>`, valid for two hours | `fabric agent-stream tokens list` |
+| Audit settings | the run turned on `audit_enabled` and the `policies` audit category | the values before the run are in `settings-before.json` in `OUT_DIR`; put them back with `jq '{audit_enabled, audit_categories}' settings-before.json \| fabric agent-stream settings set --file -` |
+
+With `MODEL=mock`, the mock model also keeps running on `MOCK_PORT` until you stop it.
+
+After `SI-3`, only `SI-2` has used a saved connection with its token from the credential
+store. Every later Agent Stream command gives the host in `FABRIC_HOST`, so before each one the
+CLI first asks the host which product it is with an anonymous `GET /api/v1/permissions/public`,
+without the token. A saved connection used with its stored `aspat_` token skips that request.
 
 These stay on the Agent Stream after the run, because Agent Stream keeps them or the CLI
 cannot remove them:
@@ -336,7 +374,7 @@ a note.
 | `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 and at least one model call |
 | `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS`, and at least one model call |
 | `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, the sixth failing request is answered without reaching the model. A breaker that opens after another count is marked `judge` with the counts. It fails when the breaker does not open within 8 attempts, or the model call count cannot be read |
-| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account. When Agent Stream could not reach OpenAI, it is marked `judge`: no `upstream_status`, and either a 502 whose message holds `error sending request` or a 504 `provider_timeout`. Any other answer fails, as does a failed create of the fake secret, surface, or API key |
+| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account. When Agent Stream could not reach OpenAI, it is marked `judge`: no `upstream_status`, and either a 502 whose whole message holds `error sending request` or a 504 `provider_timeout`. It is also marked `judge` when Agent Stream gives no answer within curl's 60 seconds (status `000`). Any other answer fails, as does a failed create of the fake secret, surface, or API key |
 
 ### Against another Agent Stream
 

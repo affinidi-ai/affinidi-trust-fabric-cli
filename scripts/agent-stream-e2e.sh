@@ -49,10 +49,13 @@
 # The sign-in checks save a connection named after the run id in the real CLI
 # configuration and OS credential store, as a user's login does. Right after
 # them the script logs it out and makes the connection that was current before
-# the run current again; every later step sends the access token in
-# FABRIC_TOKEN and FABRIC_HOST, which skips the saved connections and the
-# credential store. Before it signs in, the script prints the two commands that
-# put the configuration back if the run is killed during the sign-in checks.
+# the run current again, and cleanup tries again when either fails. Every later
+# step sends the access token in FABRIC_TOKEN and FABRIC_HOST, which skips the
+# credential store: a current connection is still read from the configuration,
+# but its host and token are replaced by those two. The script stops before it
+# signs in when it cannot read which connection is current, and prints the two
+# commands that put the configuration back if the run is killed during the
+# sign-in checks.
 #
 # Tokens and keys are kept in shell variables and passed on standard input or
 # in FABRIC_TOKEN, never as arguments or in the logs.
@@ -107,6 +110,12 @@ revoke_client="${run_id}-revoke"
 use_env=""
 # Set once the run's connection is logged out, so cleanup does not log out again.
 signed_out=""
+# Set once the connection that was current before the run is current again, so
+# cleanup does not try again.
+restored=""
+# Set when logging out or putting the previous connection back right after the
+# sign-in checks fails, so the run exits non-zero even when cleanup's retry works.
+sign_out_failed=""
 fake_surface="${run_id}-fakekey"
 fake_secret="${run_id}-fake-key"
 mock_pid=""
@@ -138,8 +147,8 @@ as() {
   fi
 }
 
-# Runs the CLI with the run's access token, without the saved connections or
-# the credential store.
+# Runs the CLI with the run's access token, without the credential store. A
+# current connection is still read, but its host and token are replaced.
 as_token() {
   FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${access_token}" "${fabric}" agent-stream "$@" 2>>"${out_dir}/cli.log"
 }
@@ -204,19 +213,58 @@ connection_saved() {
   jq -e --arg c "${connection}" '.[]? | select(.name == $c)' <<<"${listed}" >/dev/null
 }
 
+# Prints the name of the current connection, or an empty line when none is
+# current; fails when the saved connections cannot be read.
+current_connection() {
+  local listed
+  listed="$("${fabric}" agent-stream config list -o json 2>>"${out_dir}/cli.log")" || return 1
+  jq -er 'if type == "array" then (map(select(.current == true) | .name) | first // "")
+    else error("config list did not answer with a list") end' <<<"${listed}" 2>>"${out_dir}/cli.log"
+}
+
 # Logs out of the run's connection, which deletes its credential store entry
-# and the saved connection, and makes the previous one current again. Returns
-# 1 when logout fails and 2 when only the previous connection could not be
-# made current.
+# and the saved connection. Logout makes the first remaining connection by name
+# current, so put_back_previous follows it.
 log_out() {
   "${fabric}" agent-stream -c "${connection}" logout >/dev/null 2>>"${out_dir}/cli.log" || return 1
   signed_out=1
-  [[ -z "${previous_connection}" ]] ||
-    "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>>"${out_dir}/cli.log" || return 2
+}
+
+# Makes the connection that was current before the run current again, and
+# says which connection is current now. The CLI cannot clear the current
+# connection, so when none was current before the run and logout made one
+# current, it says which one. Fails when the previous connection cannot be made
+# current or the saved connections cannot be read.
+put_back_previous() {
+  local now
+  now="$(current_connection)" || return 1
+  if [[ -n "${previous_connection}" && "${now}" != "${previous_connection}" ]]; then
+    "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>>"${out_dir}/cli.log" || return 1
+    now="$(current_connection)" || return 1
+    [[ "${now}" == "${previous_connection}" ]] || return 1
+  fi
+  restored=1
+  if [[ -n "${previous_connection}" ]]; then
+    echo "${previous_connection} is the current connection, as before the run"
+  elif [[ -n "${now}" ]]; then
+    echo "note: no connection was current before the run, but logout made ${now} current, and the CLI" \
+      "cannot clear the current connection; commands without -c now go to ${now}'s Agent Stream" >&2
+  else
+    echo "no connection is current, as before the run"
+  fi
+}
+
+# What to run when the previous connection could not be made current again.
+put_back_hint() {
+  if [[ -n "${previous_connection}" ]]; then
+    echo "run: fabric agent-stream config use ${previous_connection}"
+  else
+    echo "run: fabric agent-stream config list"
+  fi
 }
 
 cleanup() {
-  local rc=$? item what verb act step_rc cleanup_failed=0
+  local rc=$? item what verb act step_rc logged_out cleanup_failed=0
   # A second Ctrl-C, a TERM, or a closed terminal must not stop the cleanup.
   trap '' INT TERM HUP
   set +e
@@ -242,14 +290,30 @@ cleanup() {
       provider) what="provider ${provider}"; as providers delete "${provider}" </dev/null >/dev/null ;;
       settings) verb="put back" act="put back"; what="the audit settings"; restore_settings ;;
       login)
-        # Already logged out right after the sign-in checks.
-        [[ -z "${signed_out}" ]] || continue
-        if ! connection_saved; then
-          echo "connection ${connection} was not saved, so there is nothing to log out of"
-          continue
+        # Logged out and put back right after the sign-in checks, unless one
+        # of them failed or the run stopped before them.
+        logged_out=""
+        if [[ -n "${signed_out}" ]]; then
+          logged_out=1
+        elif ! connection_saved; then
+          echo "connection ${connection} is not saved, so there is nothing to log out of"
+          logged_out=1
+        elif log_out; then
+          echo "logged out of connection ${connection}"
+          logged_out=1
+        else
+          echo "could not log out of connection ${connection}, see cli.log;" \
+            "run: fabric agent-stream logout -c ${connection}" >&2
+          cleanup_failed=1
         fi
-        verb="logged out of" act="log out of"; what="connection ${connection}"
-        log_out
+        # With the run's connection still saved and none current before the
+        # run, there is nothing to put back.
+        if [[ -z "${restored}" && (-n "${logged_out}" || -n "${previous_connection}") ]] &&
+          ! put_back_previous; then
+          echo "could not put back the connection that was current before the run, see cli.log; $(put_back_hint)" >&2
+          cleanup_failed=1
+        fi
+        continue
         ;;
       token)
         verb="revoked" act="revoke"
@@ -283,6 +347,10 @@ cleanup() {
   done
   [[ -n "${mock_pid}" ]] && kill "${mock_pid}" 2>/dev/null
   echo "results: ${results}"
+  if [[ ${rc} -eq 0 && -n "${sign_out_failed}" ]]; then
+    echo "exits non-zero: the CLI configuration was not put back right after the sign-in checks" >&2
+    rc=1
+  fi
   if [[ ${rc} -eq 0 && ${cleanup_failed} -ne 0 ]]; then
     rc=1
   fi
@@ -294,14 +362,20 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 echo "run ${run_id} against ${AS_HOST} with model ${model}; binary $("${fabric}" --version)"
-previous_connection="$("${fabric}" agent-stream config list -o json 2>/dev/null |
-  jq -r '(.[]? | select(.current == true) | .name) // empty' | head -1)"
+# Without this answer the script cannot put the current connection back after
+# the sign-in checks, so it stops before it changes anything.
+if ! previous_connection="$(current_connection)"; then
+  echo "could not read which Agent Stream connection is current with" \
+    "\`fabric agent-stream config list -o json\`, see ${out_dir}/cli.log; stopping before sign-in" >&2
+  exit 1
+fi
 echo "if this run is killed during the sign-in checks, put your CLI configuration back with:"
 echo "  fabric agent-stream logout -c ${connection}"
 if [[ -n "${previous_connection}" ]]; then
   echo "  fabric agent-stream config use ${previous_connection}"
 else
-  echo "  (no connection was current before the run, so there is none to make current again)"
+  echo "  (no connection was current before the run; if logout makes another one current," \
+    "fabric agent-stream config list shows which)"
 fi
 
 # ---- Get an access token -------------------------------------------------
@@ -354,21 +428,16 @@ fi
 # The real configuration holds the run's connection only for the checks above;
 # the steps below send the access token in the environment.
 use_env=1
-log_out
-case $? in
-  0)
-    if [[ -n "${previous_connection}" ]]; then
-      echo "removed the sign-in connection ${connection}; ${previous_connection} is current again"
-    else
-      echo "removed the sign-in connection ${connection}; no connection was current before the run"
-    fi
-    ;;
-  2)
-    echo "removed the sign-in connection ${connection}, but could not make ${previous_connection} current again;" \
-      "run: fabric agent-stream config use ${previous_connection}" >&2
-    ;;
-  *) echo "could not remove the sign-in connection ${connection}, see cli.log; cleanup tries again" >&2 ;;
-esac
+if ! log_out; then
+  sign_out_failed=1
+  echo "could not remove the sign-in connection ${connection}, see cli.log; cleanup tries again" >&2
+else
+  echo "removed the sign-in connection ${connection}"
+  if ! put_back_previous; then
+    sign_out_failed=1
+    echo "could not put back the connection that was current before the run, see cli.log; cleanup tries again" >&2
+  fi
+fi
 
 # ---- 2. Wrong product is refused -----------------------------------------
 check_refused() { # id scenario token
@@ -838,7 +907,9 @@ if [[ -n "${fake_caller_key}" ]]; then
   status="$(endpoint="${fake_endpoint}" \
     chat fake-key "${fake_caller_key}" "$(jq -nc '{model: "gpt-4o-mini", messages: [{role: "user", content: "hi"}]}')")"
   upstream="$(jq -r '.error.upstream_status // empty' "${out_dir}/fake-key.json" 2>/dev/null)"
-  fake_message="$(jq -r '.error.message // empty' "${out_dir}/fake-key.json" 2>/dev/null | cut -c1-90)"
+  # The whole message is matched below; only the printed detail is cut short.
+  fake_message_full="$(jq -r '.error.message // empty' "${out_dir}/fake-key.json" 2>/dev/null)"
+  fake_message="$(printf '%s\n' "${fake_message_full}" | cut -c1-90)"
   # Parts of the random tail, compared in the shell so the key is never an argument.
   fake_reply="$(cat "${out_dir}/fake-key.json" 2>/dev/null)"
   if [[ "${fake_reply}" == *"${fake_key:10:8}"* || "${fake_reply}" == *"${fake_key: -4}"* ]]; then
@@ -846,11 +917,16 @@ if [[ -n "${fake_caller_key}" ]]; then
   elif [[ "${status}" == 502 && "${upstream}" == 401 ]]; then
     record PR-3 provider "a refused stored key does not reach the caller" pass \
       "HTTP 502, OpenAI answered 401, reply: ${fake_message}"
+  # curl got no answer within its time limit (status 000), so Agent Stream may
+  # still have been trying to reach OpenAI.
+  elif [[ "${status}" == 000 ]]; then
+    record PR-3 provider "a refused stored key does not reach the caller" judge \
+      "no answer from Agent Stream within 60 seconds (curl status 000), so it may not have reached api.openai.com"
   # Agent Stream never reached OpenAI: no upstream status, and either the
   # request could not be sent (a 502 whose message holds the HTTP client's
   # "error sending request") or it timed out (504 provider_timeout).
   elif [[ -z "${upstream}" ]] &&
-    { [[ "${status}" == 502 && "${fake_message}" == *"error sending request"* ]] ||
+    { [[ "${status}" == 502 && "${fake_message_full}" == *"error sending request"* ]] ||
       [[ "${status}" == 504 && "$(error_code fake-key)" == provider_timeout ]]; }; then
     record PR-3 provider "a refused stored key does not reach the caller" judge \
       "HTTP ${status}, Agent Stream could not reach api.openai.com: ${fake_message}"
