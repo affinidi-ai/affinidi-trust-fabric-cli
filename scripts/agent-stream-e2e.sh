@@ -76,6 +76,8 @@ session=""
 access_token=""
 minted_token_id=""
 revoked_key_id=""
+fake_surface="${run_id}-fakekey"
+fake_secret="${run_id}-fake-key"
 mock_pid=""
 previous_connection=""
 created=()
@@ -98,6 +100,8 @@ cleanup() {
     item="${created[i]}"
     case "${item}" in
       surface) as surfaces delete "${surface}" >/dev/null ;;
+      fake-surface) as surfaces delete "${fake_surface}" >/dev/null ;;
+      fake-secret) as secrets delete "${fake_secret}" >/dev/null ;;
       revoked-key) as api-keys delete "${revoked_key_id}" --agent-id "${surface}" --yes >/dev/null ;;
       policy) as policies delete "${policy}" --yes >/dev/null ;;
       secret) as secrets delete "${secret}" >/dev/null ;;
@@ -551,6 +555,42 @@ if mock_only "MB-3 to MB-6"; then
   else
     record MB-6 model-behaviour "repeated model errors open the circuit breaker" fail "could not set circuit_breaker, see cli.log"
   fi
+fi
+
+# ---- 13. A provider that refuses the stored key ----------------------------
+# A second surface on the real OpenAI API with a made-up stored key. OpenAI
+# refuses it, and a provider can echo part of a refused key in its error, so
+# the caller must get a 502 that holds no part of the key. This needs internet
+# access to api.openai.com, but no OpenAI account.
+fake_key="sk-e2efake$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 38)"
+if printf '%s' "${fake_key}" | as secrets create --name "E2E fake key ${run_id}" --secret-id "${fake_secret}" \
+  --value-stdin --type ApiKey >/dev/null; then
+  created+=(fake-secret)
+fi
+if as surfaces create --id "${fake_surface}" --name "E2E fake key ${run_id}" \
+  --set pipe_type.type=llm \
+  --set pipe_type.provider.provider_type=openai \
+  --set pipe_type.provider.model=gpt-4o-mini \
+  --set "pipe_type.provider.api_key_secret=${fake_secret}" \
+  --set "route=/llm/${fake_surface}" \
+  --set "source_auth={\"type\":\"api_key_provider\",\"agent_id\":\"${fake_surface}\",\"extraction\":{\"source\":\"http_header\",\"field\":\"X-API-Key\"}}" \
+  >/dev/null; then
+  created+=(fake-surface)
+  fake_caller_key="$(as api-keys create "${fake_surface}" --client-id "${fake_surface}")"
+  status="$(endpoint="${AS_HOST}/llm/${fake_surface}/v1/chat/completions" \
+    chat fake-key "${fake_caller_key}" "$(jq -nc '{model: "gpt-4o-mini", messages: [{role: "user", content: "hi"}]}')")"
+  upstream="$(jq -r '.error.upstream_status // empty' "${out_dir}/fake-key.json" 2>/dev/null)"
+  if grep -qF -e "${fake_key:0:10}" -e "${fake_key: -4}" "${out_dir}/fake-key.json"; then
+    record PR-3 provider "a refused stored key does not reach the caller" fail "HTTP ${status}: the reply holds part of the key"
+  elif [[ "${status}" == 502 && "${upstream}" == 401 ]]; then
+    record PR-3 provider "a refused stored key does not reach the caller" pass \
+      "HTTP 502, OpenAI answered 401, reply: $(jq -r '.error.message' "${out_dir}/fake-key.json" | cut -c1-90)"
+  else
+    record PR-3 provider "a refused stored key does not reach the caller" judge \
+      "HTTP ${status}, upstream ${upstream:-none}; is api.openai.com reachable? see fake-key.json"
+  fi
+else
+  record PR-3 provider "a refused stored key does not reach the caller" fail "could not create the surface, see cli.log"
 fi
 
 echo "--- ${failures} failed"

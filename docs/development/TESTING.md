@@ -297,6 +297,7 @@ a note.
 | `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 |
 | `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS` |
 | `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, a failing request is answered without reaching the model within 8 attempts. Otherwise it is marked `judge` |
+| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account; without it, it is marked `judge` |
 
 ### Against another Agent Stream
 
