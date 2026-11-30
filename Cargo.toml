@@ -4,17 +4,19 @@ version = "0.1.5"
 edition = "2024"
 rust-version = "1.85.0"
 publish = false
-description = "Command-line client for Affinidi appliances, starting with Agent Gateway"
+description = "Command-line client for Affinidi Agent Gateway and Agent Stream"
 license = "Apache-2.0"
 
 [[bin]]
 name = "fabric"
 path = "src/main.rs"
 
-# The `fabric agent-stream` command group is still being built, so it is only
-# compiled when asked for. The same feature turns on the stop of a command
-# aimed at the other product (`src/product.rs`). Release builds leave both out.
+# The `agent-stream` feature compiles the `fabric agent-stream` command group
+# and the stop of a command aimed at the other product (`src/product.rs`). It
+# is on by default, so release builds have both; `--no-default-features`
+# builds an Agent Gateway-only binary.
 [features]
+default = ["agent-stream"]
 agent-stream = []
 
 [dependencies]

@@ -2,7 +2,7 @@
 
 Audit an Agent Stream from a terminal: read its governance records, check that they are intact, and watch each surface's drift.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md). All of these commands start with `fabric agent-stream`.
+All of these commands start with `fabric agent-stream`.
 
 ## Commands at a glance
 
@@ -101,7 +101,7 @@ With no records, the table reads `No governance records yet.`, or `No matching g
 fabric agent-stream governance records get 6f1c2a9e-5b7d-4c1e-9a3f-2d8b7e6c5a41 --surface support-bot
 ```
 
-Prints the record as JSON: its stages (each with its outcome, reason, policy and digests), metrics, attribution and hashes, with its prompt content replaced. The record ID holds letters, digits, `-` and `_`, at most 64 characters; any other ID is refused before anything is sent.
+Prints the record as JSON: its stages (each with its outcome, reason, policy and digests), metrics, attribution and hashes, with its prompt content replaced. The record ID holds letters, digits, `-` and `_`, at most 64 characters; any other ID is refused before the token or the request is sent.
 
 ### Show prompt content
 

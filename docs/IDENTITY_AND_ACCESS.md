@@ -143,7 +143,7 @@ fabric agent-gateway identities trust-policy set <id> --file trust-policy.json
 
 Good to know:
 
-- `set` refuses a bare policy before anything is sent.
+- `set` refuses a bare policy before the token or the policy is sent.
 - `set` replaces the stored policy as a whole, so send every component, not only the ones you change.
 - `get` answers with the gateway's built-in defaults for an identity that has never had a policy set, so a result does not prove one was configured.
 
@@ -271,7 +271,7 @@ fabric agent-gateway tenant-ownership set surfaces <surface-id> --clear
 | `--clear` | Clear tenant ownership, making the resource globally owned. Can't be combined with `--tenant` |
 
 > [!IMPORTANT]
-> **Pass `--tenant` or `--clear`.** The gateway reads a request with no tenant in it as a request to clear ownership, so `--clear` has to be given outright. `set` with neither flag fails before anything is sent.
+> **Pass `--tenant` or `--clear`.** The gateway reads a request with no tenant in it as a request to clear ownership, so `--clear` has to be given outright. `set` with neither flag fails before the token or the change is sent.
 
 Good to know:
 
@@ -343,7 +343,7 @@ A key pair is:
 
 ### Trust policies
 
-`identities trust-policy set` takes the policy wrapped the same way the response carries it, and refuses a bare policy before anything is sent. `trust-policy get <id> --output json` produces the document to edit and send back (see [Read or set an identity's trust policy](#read-or-set-an-identitys-trust-policy)).
+`identities trust-policy set` takes the policy wrapped the same way the response carries it, and refuses a bare policy before the token or the policy is sent. `trust-policy get <id> --output json` produces the document to edit and send back (see [Read or set an identity's trust policy](#read-or-set-an-identitys-trust-policy)).
 
 ### JWKS sources
 

@@ -2,8 +2,6 @@
 
 Set the cost and safety features of an Agent Stream surface: rate limits, cost tracking and budgets, usage limits and alerts, prompt guard, judge, jury, decider, expert witnesses, routing rules, canary, load balancing, failover, circuit breaker, and retry. Then read the surface's spend against its monthly budget.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
-
 ## Commands at a glance
 
 | Command | What it does |

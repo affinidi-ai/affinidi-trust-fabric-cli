@@ -2,14 +2,15 @@
 
 The documents here explain what the Affinidi Trust Fabric CLI does, how it is built, and how to change it. They describe the checked-out revision exactly, including how each command behaves against the gateway and the edge cases it handles.
 
-The hosted [Affinidi Trust Fabric documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/) covers the products themselves: what Agent Gateway is, how to deploy and operate it, and its concepts.
+The hosted [Affinidi Trust Fabric documentation](https://docs.affinidi.com/products/affinidi-trust-fabric/) covers the products themselves: what Agent Gateway and Agent Stream are, how to deploy and operate them, and their concepts.
 
 ## Start Here
 
 | Document | Scope |
 | --- | --- |
 | [README](../README.md) | What the CLI is, installing it, and a quickstart |
-| [Authentication](AUTHENTICATION.md) | Signing in, saved connections, session lifetime, and personal access tokens |
+| [Authentication](AUTHENTICATION.md) | Signing in to either product, saved connections, session lifetime, personal access tokens, and the check that stops a command aimed at the other product |
+| [Agent Stream quickstart](agent-stream/QUICKSTART.md) | Signing in to an Agent Stream, putting a model behind a surface with a guardrail, and reading the audit event of a request |
 | [Project glossary](../CONTEXT.md) | The terms used in commands, help text, and these documents |
 | [Scripting and output](SCRIPTING_AND_OUTPUT.md) | How results and errors print, JSON output, environment variables, and exit codes |
 | [Interactive shell](INTERACTIVE_SHELL.md) | Running Agent Gateway commands without the `fabric agent-gateway` prefix |
@@ -28,7 +29,7 @@ Every command also documents its options in its help text: `fabric agent-gateway
 
 ## Agent Stream Commands
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out.
+Start with the [Agent Stream quickstart](agent-stream/QUICKSTART.md). Signing in and saved connections are in [Authentication](AUTHENTICATION.md#agent-stream).
 
 | Document | Command groups |
 | --- | --- |
@@ -37,6 +38,8 @@ Every command also documents its options in its help text: `fabric agent-gateway
 | [Members and teams](agent-stream/TEAMS.md) | `members` and `teams`: register callers by identifier, group them into teams, add or remove members, and set team budgets, token caps, and member rate limits |
 | [LLM providers](agent-stream/PROVIDERS.md) | `providers`: the Model catalog's built-in and custom providers, their models, and prices, and connecting a provider to a surface |
 | [Surface features](agent-stream/SURFACE_FEATURES.md) | `surfaces features`, `add-feature`, `remove-feature`, and `budget`: rate limits, cost tracking and budgets, usage limits and alerts, guardrails, routing, and failover on a surface |
+
+The other command groups document their options in their help text: `fabric agent-stream <group> <command> --help`.
 
 ## Development
 

@@ -1,6 +1,7 @@
 //! `fabric agent-stream`: the commands addressed to Affinidi Agent Stream.
-//! Only compiled with the `agent-stream` Cargo feature while the group is
-//! being built. Each command group lives in its own file here.
+//! Compiled with the `agent-stream` Cargo feature, which is on by default, so
+//! release builds have it and `--no-default-features` leaves it out. Each
+//! command group lives in its own file here.
 //!
 //! Agent Stream connections are kept apart from the Agent Gateway ones: in
 //! their own file (`agent-stream.toml`) and under their own keyring service,

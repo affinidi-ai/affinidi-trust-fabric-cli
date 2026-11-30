@@ -28,7 +28,7 @@ every place on this list that applies to a command that changes a surface: all b
 | 2 | An `Args` struct beside it, such as `AddTransitPointArgs` | Hold the arguments when there are more than one or two. |
 | 3 | The group's handler, such as `run_surfaces` | Add the arm. The compiler finds this. |
 | 4 | A handler function, such as `add_transit_point` | Do the work through the `GatewayClient`. |
-| 5 | `resolve_surface_command` | Surface commands only: resolve a surface name to its ID. The compiler finds this. Do any validation that needs no gateway here too, so a bad argument fails before a request. |
+| 5 | `resolve_surface_command` | Surface commands only: resolve a surface name to its ID. The compiler finds this. Do any validation that needs no gateway here too, so a bad argument fails before the token is sent. |
 | 6 | `update_confirmation`, `delete_confirmation`, `create_kind` | If the command changes, removes, or creates something, add it so table output prints one confirmation line. Not found by the compiler. |
 | 7 | `list_layout` | If the command prints a list, give it a layout; see [Add a table layout for a list](#add-a-table-layout-for-a-list). Not found by the compiler. |
 | 8 | Tests | Unit tests in the relevant `#[cfg(test)]` module of `commands.rs`, and an integration test in [`tests/`](../../tests/) if the output on standard output or standard error matters. |

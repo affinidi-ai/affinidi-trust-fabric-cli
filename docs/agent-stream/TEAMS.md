@@ -2,8 +2,6 @@
 
 Register the callers of an Agent Stream as members, group them into teams, and set their limits. Agent Stream counts usage, limits, and spend against the member a call comes from and against its teams.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
-
 ## Commands at a glance
 
 | Command | What it does |

@@ -1,9 +1,10 @@
 //! Telling Agent Gateway and Agent Stream apart, so a command written for one
 //! never sends a token to, or writes anything on, the other.
 //!
-//! The stop only acts in a binary built with the `agent-stream` Cargo feature.
-//! A binary built without it, as every release is, has one product to talk to,
-//! so [`check_product`] returns at once there: it refuses nothing and sends
+//! The stop only acts in a binary built with the `agent-stream` Cargo feature,
+//! which is on by default, so release builds have it. A binary built without
+//! it (`--no-default-features`) has one product to talk to, so
+//! [`check_product`] returns at once there: it refuses nothing and sends
 //! nothing. The whole file is compiled in both builds, so its tests run in
 //! both.
 
@@ -28,7 +29,12 @@ pub const AGENT_STREAM_PAT_PREFIXES: [&str; 2] = ["aspat_", "atgpat_"];
 /// [`AGENT_STREAM_ONLY_PERMISSION`].
 const PUBLIC_PERMISSIONS_PATH: &str = "/api/v1/permissions/public";
 
-/// A permission that exists on Agent Stream and not on Agent Gateway.
+/// A permission that exists on Agent Stream and not on Agent Gateway: Agent
+/// Stream lists it in `src/auth_manager/permissions.rs` (agent-stream 2169405),
+/// and Agent Gateway has no such key (agent-gateway be6967d1). If Agent Gateway
+/// ever adds it, every Agent Gateway command that asks the host refuses its own
+/// gateway as an Agent Stream; if Agent Stream drops it, Agent Stream commands
+/// refuse Agent Stream hosts. Both fail with a wrong-product error.
 const AGENT_STREAM_ONLY_PERMISSION: &str = "pipes.view";
 
 /// How long the whole probe may take. It is a small extra before a command,
@@ -197,8 +203,8 @@ pub struct Given {
 /// anything is sent with the token or written, in a binary built with the
 /// `agent-stream` Cargo feature (see [`stop_if_other_product`] for the rules).
 ///
-/// In a binary built without the feature, as every release is, this returns
-/// `Ok` at once: no token is refused and no host is asked, so an Agent Gateway
+/// In a binary built without the feature (`--no-default-features`), this
+/// returns `Ok` at once: no token is refused and no host is asked, so an Agent Gateway
 /// command sends exactly the requests it sent before the stop existed.
 pub async fn check_product(
     expected: Product,
@@ -253,7 +259,7 @@ async fn stop_if_other_product(
         None if expected == Product::AgentGateway => Ok(()),
         None => bail!(
             "could not confirm that {host} is an {}, because its public permission list at {PUBLIC_PERMISSIONS_PATH} \
-             could not be read, so nothing was sent; check that the host is right and can be reached",
+             could not be read, so the token was not sent; check that the host is right and can be reached",
             expected.name()
         ),
     }
@@ -913,7 +919,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.contains(&format!("could not confirm that {host} is an Agent Stream")), "{text}");
-        assert!(text.contains("nothing was sent"), "{text}");
+        assert!(text.contains("so the token was not sent"), "{text}");
         assert!(!text.contains(SESSION_TOKEN), "{text}");
     }
 

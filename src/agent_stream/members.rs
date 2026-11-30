@@ -91,8 +91,8 @@ pub enum MemberCommand {
     /// `id`: Agent Stream gives every new member an id of its own, so the CLI
     /// sends an empty one and any id in the file is replaced.
     ///
-    /// Before anything is sent, the CLI checks the member as Agent Stream
-    /// would: at least one identifier, each with a kind it knows and a value
+    /// Before the token or the member is sent, the CLI checks the member as
+    /// Agent Stream would: at least one identifier, each with a kind it knows and a value
     /// that is not blank, an email that looks like one, and only field names
     /// Agent Stream knows. A budget, token cap, budget period, rate limit, or
     /// allowed models in --file is refused: set rate limits with `members

@@ -4,7 +4,7 @@ This file holds the project rules for both human contributors and AI agents. Age
 
 ## Project
 
-`fabric` is a single Rust binary: the command-line client for Affinidi Trust Fabric appliances, starting with Agent Gateway. Commands are clap derive definitions in `src/commands.rs`; each one calls the gateway's management API through `GatewayClient` in `src/client.rs` and prints a table or JSON.
+`fabric` is a single Rust binary: the command-line client for Affinidi Trust Fabric appliances, Agent Gateway and Agent Stream. Commands are clap derive definitions in `src/commands.rs`, and the Agent Stream ones in `src/agent_stream/`; each one calls the appliance's management API through `GatewayClient` in `src/client.rs` and prints a table or JSON.
 
 ## Rules
 
@@ -22,8 +22,8 @@ Before calling a change done:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo clippy --all-targets --features agent-stream -- -D warnings
-cargo test --features agent-stream
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo test --no-default-features
 ```
 
 Commits must follow [Conventional Commits](https://www.conventionalcommits.org) and should be signed.

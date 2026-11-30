@@ -13,9 +13,10 @@ target: [`Cargo.toml`](Cargo.toml) declares a single `[[bin]]` whose entry point
 [`src/main.rs`](src/main.rs). Arguments are defined with clap's derive API.
 
 Every command is addressed to an appliance first, so a command line reads
-`fabric agent-gateway <group> <command>`. A second appliance, `agent-stream`, is being
-built behind the `agent-stream` Cargo feature in [`src/agent_stream/`](src/agent_stream/):
-it is off by default and in releases, so the shipped binary rejects `fabric agent-stream`.
+`fabric agent-gateway <group> <command>` or `fabric agent-stream <group> <command>`. The
+second appliance, Agent Stream, lives in [`src/agent_stream/`](src/agent_stream/) behind the
+`agent-stream` Cargo feature. The feature is on by default, so release builds have
+`fabric agent-stream`; a `--no-default-features` build leaves it out and rejects it.
 The CLI talks to the gateway's management API over HTTP; it has no server component of
 its own, apart from the short-lived loopback listener used during browser login.
 
@@ -42,10 +43,10 @@ The CLI keeps two pieces of local state, and keeps them apart.
 Because the bound host shares the account namespace, `login` refuses a connection name
 containing `#`, and `Config::hash_name_warnings` warns about any such name already saved.
 
-Agent Stream connections (feature build only) use the same `Config` type and
-`CredentialStore` trait, but live in `fabric/agent-stream.toml` beside `config.toml` and
-under the keyring service `affinidi-trust-fabric-cli/agent-stream`, so each product can
-have a connection named `default` and a CLI from before the feature never sees the file.
+Agent Stream connections use the same `Config` type and `CredentialStore` trait, but
+live in `fabric/agent-stream.toml` beside `config.toml` and under the keyring service
+`affinidi-trust-fabric-cli/agent-stream`, so each product can have a connection named
+`default` and a CLI from before the feature never sees the file.
 `agent_stream::dispatch` treats that file as `dispatch` treats `config.toml`. It prints
 the `#` name warnings and moves a `token` line it finds into the Agent Stream keyring
 service before any command rewrites the file, except on a command other than `login`,
@@ -92,7 +93,8 @@ flowchart TB
    line (`--token`, `--pat`, `--value`, `--password`) and prints a `warning:` for each,
    naming the safer source to use instead. It stops at `--`.
 2. clap parses the arguments into `Cli`. The tree is `Cli` → `Appliance` (`AgentGateway`,
-   plus `AgentStream` in the feature build) → `AgentGatewayArgs` → `Command`.
+   plus `AgentStream` in a build with the `agent-stream` feature) → `AgentGatewayArgs`
+   → `Command`.
 3. `env_token_and_host_note` prints a `note:` when both the token and the host came from
    environment variables (`FABRIC_TOKEN` and `FABRIC_HOST`), so the two do not meet
    silently. It runs once per process, here, rather than inside `run`, because the
@@ -128,10 +130,10 @@ token and is not `login`, `logout` or `config`, because such a command never rea
 credential store, so a server with no desktop session never reaches the keyring.
 
 Before a token is sent, the command calls `product::check_product`. In a binary built
-without the `agent-stream` Cargo feature, as every release is, that call returns at
+without the `agent-stream` Cargo feature (`--no-default-features`), that call returns at
 once: no token is refused, no host is asked anything, and a gateway command sends
 exactly the requests it sent before the check existed. The rest of this part describes
-a binary built with the feature.
+a binary built with the feature, as release builds are.
 
 There, `check_product` makes sure the command is not aimed at the other product. A
 token whose prefix says the other product issued it (`agpat_` is Agent Gateway;
@@ -416,7 +418,7 @@ host if saving fails.
 ## Surface editing
 
 Agent Surfaces have the richest editing in the CLI. Four modules do the work locally, so
-a bad edit fails with a clear message before anything is sent.
+a bad edit fails with a clear message before the edit is sent.
 
 | Module | Owns | Used by |
 | --- | --- | --- |
@@ -444,7 +446,7 @@ reuses `surface_patch::build_patch`, `surface_validate::merge`, and
 `surface_validate::changes`, but not `check_surface`, which checks Agent Gateway fields.
 Agent Stream serves surfaces at `/v1/pipes`, has no `PATCH`, no dry run, and no version
 check, and drops a field it does not know without an error. So field names are checked
-before anything is sent. A top-level name must be in `SURFACE_FIELDS`, a copy of the
+before the surface is sent. A top-level name must be in `SURFACE_FIELDS`, a copy of the
 field names of Agent Stream's `PipeConfig`, or in the stored surface. On `update`, from
 the flags or `--file`, a name inside an object the stored surface has must already be in
 that object unless `--allow-new-field` is given; a name inside an object the surface

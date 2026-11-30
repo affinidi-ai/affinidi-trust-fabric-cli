@@ -82,8 +82,8 @@ pub enum PromptCommand {
     /// Each --message adds one message, in order, to version 1, which becomes
     /// the default version. With --file, the document is sent as it is.
     ///
-    /// Before anything is sent, the CLI checks the template as Agent Stream
-    /// would: an id of letters, digits, `-`, and `_`, up to 128 characters; a
+    /// Before the token or the template is sent, the CLI checks the template
+    /// as Agent Stream would: an id of letters, digits, `-`, and `_`, up to 128 characters; a
     /// name; no two versions with one number; at least one message in each
     /// version, each with a role; a default version that exists; and only
     /// field names Agent Stream knows. The CLI also needs at least one

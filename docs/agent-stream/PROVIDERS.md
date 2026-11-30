@@ -2,8 +2,6 @@
 
 Manage the Model catalog of an Agent Stream: the LLM providers it knows, with their endpoints, models, and prices. Agent Stream uses the catalog to route calls and to work out what each call costs.
 
-`fabric agent-stream` exists only in builds with the `agent-stream` Cargo feature, which releases leave out. See [Build From Source](../development/GETTING_STARTED.md).
-
 ## Commands at a glance
 
 | Command | What it does |
@@ -72,7 +70,7 @@ fabric agent-stream providers create --file provider.json --dry-run
 - Its id can't be one another provider, built-in or custom, already has, whatever its case.
 - If an id is a built-in provider's, the refusal points to `providers update <id>` instead; the next catalog refresh undoes a change made that way.
 - If an id is already a custom provider's, an earlier `create` may have saved it, for example one whose answer was lost after a timeout or a 502 or 504 from a proxy; see it with `providers get <id>`. Pressing Ctrl-C while a save is running prints nothing, and the change may have been saved too.
-- Before anything is sent, the CLI checks the provider the way Agent Stream would: an id and a name; `api_key_validation`, when set, of `mandatory`, `optional`, or `none`; a name and a path on each endpoint; a name and a value on each model; and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also requires a base URL that resolves to a public address.
+- Before the token or the provider is sent, the CLI checks the provider the way Agent Stream would: an id and a name; `api_key_validation`, when set, of `mandatory`, `optional`, or `none`; a name and a path on each endpoint; a name and a value on each model; and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also requires a base URL that resolves to a public address.
 - Agent Stream keeps fields it doesn't know, so the CLI doesn't refuse them.
 
 ## Change a provider

@@ -84,8 +84,8 @@ pub enum TeamCommand {
     /// from `id`: Agent Stream gives every new team an id of its own, so the
     /// CLI sends an empty one and any id in the file is replaced.
     ///
-    /// Before anything is sent, the CLI checks the team as Agent Stream
-    /// would: a name, no member twice, and only field names Agent Stream
+    /// Before the token or the team is sent, the CLI checks the team as Agent
+    /// Stream would: a name, no member twice, and only field names Agent Stream
     /// knows. A budget or token cap in --file is refused: set them with
     /// `teams set-limits` once the team exists. Agent Stream refuses a member
     /// that is deleted or not visible to you.
@@ -185,7 +185,7 @@ pub enum TeamCommand {
     /// Add a member to a team.
     ///
     /// The member is named by id or by identifier; an identifier that matches
-    /// no member, or more than one, is refused before anything is sent. A
+    /// no member, or more than one, is refused before the team is changed. A
     /// member already in the team sends nothing. Agent Stream adds the member
     /// to the team as it is stored, so nothing else in the team is changed.
     /// A deleted team is refused, as `teams update` refuses it. Table output
