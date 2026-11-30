@@ -13,10 +13,19 @@ use crate::{
 };
 
 /// Configuration keys that hold a credential without naming one: a webhook
-/// URL is a bearer secret and a Redis URL can carry a password. These, the
-/// endings below, and the header parts follow the keys Agent Stream leaves
-/// out of its own integration answers and keeps when an update leaves them
-/// out.
+/// URL is a bearer secret and a Redis URL can carry a password.
+///
+/// These keys, [`INTEGRATION_CREDENTIAL_KEY_ENDINGS`], and
+/// [`INTEGRATION_CREDENTIAL_HEADER_PARTS`] copy the lists Agent Stream leaves
+/// out of its integration answers and puts back when an update leaves them
+/// out, so the CLI may remove these values instead of masking them. Checked
+/// against `affinidi-ai/agent-stream` at commit `2169405`, in
+/// `src/storage/integration_credentials.rs`: `CREDENTIAL_KEYS` (without its
+/// `headers`, which [`HEADERS`] covers), `CREDENTIAL_KEY_SUFFIXES`, and
+/// `CREDENTIAL_HEADER_PARTS`, matched by `is_credential_key` and
+/// `is_credential_header` and put back by `keep_stored_credentials`. If
+/// Agent Stream narrows one of its lists, narrow the CLI's list too, or an
+/// edited `get` answer sent back with `update` deletes that credential.
 const INTEGRATION_CREDENTIAL_KEYS: &[&str] = &["redis_url", "url", "webhook_url"];
 
 /// Key endings that name a credential, such as `smtp_password`,
