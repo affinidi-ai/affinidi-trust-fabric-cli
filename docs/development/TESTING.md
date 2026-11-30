@@ -216,16 +216,26 @@ send requests, and read the audit entry. It also checks that an Agent Gateway co
 the Agent Stream is refused, and runs the scenarios in [Scenarios](#scenarios). CI does not
 run it, because it needs a running Agent Stream and writes to it.
 
+It needs `curl` and `jq`, and `python3` with `MODEL=mock` to run the mock model. The setup
+below also uses `openssl` to make the test token.
+
 Each step prints one line with an id, such as `GR-2`, and `pass`, `fail`, or `judge` (a
-result a person must read). The lines are also saved in `results.tsv` in `OUT_DIR` (default
-`target/e2e/<run id>`), with the CLI's standard error in `cli.log` next to it. The script
+result a person must read). The last line counts both, as in `--- 0 failed, 1 need a person
+to read`. The lines are also saved in `results.tsv` in `OUT_DIR` (default
+`target/e2e/<run id>`), with the CLI's standard error in `cli.log` next to it. A run with
+`MODEL=mock` and `AS_TEST_TOKEN_FILE` records up to 29 checks. The other modes run fewer: 28
+with `MODEL=mock` and `AS_TOKEN_FILE`, 24 with `MODEL=openai` and `AS_TEST_TOKEN_FILE`, and 23
+with `MODEL=openai` and `AS_TOKEN_FILE`. `WP-2` needs the test sign-in, and the five mock only
+scenarios are skipped with `openai`. A run also records fewer when a step it depends on fails,
+for example `AU-3` and `PO-4` when the deny policy cannot be set. The script
 tests the binary in `FABRIC_BIN` (default `target/debug/fabric`), and refuses an `AS_HOST`
 that does not start with `https://`. It clears `FABRIC_HOST`, `FABRIC_TOKEN`, and
 `FABRIC_CONNECTION` first, because they would override the connection it signs in with.
 The script exits non-zero when a step fails or the mock model does not start.
 
 Every record the script creates is named after the run id and deleted when it exits, and the
-audit settings are put back. When a cleanup step fails, the script names the record it left
+audit settings are put back. The API keys it creates are deleted by their client id before
+their surface. Agent Stream also deletes a surface's API keys when the surface is deleted. When a cleanup step fails, the script names the record it left
 and exits non-zero. Sign-in saves a connection named after the run id in your real CLI
 configuration and credential store, as a login does; the script logs it out on exit and
 makes your previous connection current again.
@@ -248,7 +258,7 @@ the surface checks the base address, and each request checks the full endpoint.
 
 ```bash
 ./scripts/_prepare.sh debug envs/local-e2e --auto-accept   # prints the instance's ports
-openssl rand -hex 24 > /path/to/test-token
+(umask 077; openssl rand -hex 24 > /path/to/test-token)
 cd envs/local-e2e
 AS_TEST_MODE=true AS_TEST_TOKEN="$(cat /path/to/test-token)" \
   AS_TEST_SERVICE_ENDPOINT_ALLOWLIST=http://127.0.0.1:18999,http://127.0.0.1:18999/v1/chat/completions \
@@ -303,16 +313,16 @@ a note.
 | --- | --- | --- |
 | `MB-1` | A streamed request gets the reply in chunks | HTTP 200, `text/event-stream`, two or more chunks, last line `[DONE]`. With the mock, the joined text holds `<EMAIL>` and not the address; with `openai` it is marked `judge` |
 | `MB-2` | A tool call from the model reaches the caller (mock only) | HTTP 200 with a `get_weather` tool call and `finish_reason` `tool_calls` |
-| `RQ-3` | A wrong caller key is refused | HTTP 401 or 403 |
-| `RQ-4` | A revoked caller key is refused | A second key gets HTTP 200, then 401 or 403 after `api-keys revoke` |
-| `PO-3` | A deny policy refuses the request | With the policy's Rego set to `default allow := false`, HTTP 403 and, with the mock, no model call. Another 4xx is marked `judge` |
-| `AU-3` | The audit log records the deny | `audit list --decision deny --filter <surface>` has a `deny` policy decision for the surface, asked up to five times a second apart |
+| `RQ-3` | A wrong API key is refused | HTTP 401 or 403 |
+| `RQ-4` | A revoked API key is refused | A second key gets HTTP 200, then 401 or 403 after `api-keys revoke` |
+| `PO-3` | A deny policy refuses the request | With the policy's Rego set to `default allow := false`, HTTP 403 and, with the mock, no model call. Another 4xx is marked `judge`. With the mock, it fails when the model call count cannot be read; with `openai` model calls are not measured |
+| `AU-3` | The audit log records the deny | `audit list --decision deny --filter <surface>` has an entry for the surface whose `event.policy_decision.decision` is `deny`, asked up to five times a second apart |
 | `PO-4` | The allow policy is put back and requests pass again | HTTP 200 |
-| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error`, no caller key in the body, and at least one model call |
+| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error`, no API key in the body, and at least one model call |
 | `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 and at least one model call |
 | `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS`, and at least one model call |
-| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, the sixth failing request is answered without reaching the model. A breaker that opens after another count, or not within 8 attempts, is marked `judge` with the counts |
-| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account; without it, it is marked `judge` |
+| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, the sixth failing request is answered without reaching the model. A breaker that opens after another count is marked `judge` with the counts. It fails when the breaker does not open within 8 attempts, or the model call count cannot be read |
+| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account. When Agent Stream could not reach OpenAI, it is marked `judge`: no `upstream_status`, and either a 502 whose message holds `error sending request` or a 504 `provider_timeout`. Any other answer fails, as does a failed create of the fake secret, surface, or API key |
 
 ### Against another Agent Stream
 
