@@ -46,10 +46,13 @@
 #   FABRIC_BIN       the binary under test (default target/debug/fabric)
 #   OUT_DIR          where results.tsv and step logs go (default target/e2e/RUN_ID)
 #
-# Sign-in saves a connection named after the run id in the real CLI
-# configuration and OS credential store, as a user's login does. On exit the
-# script logs it out and makes the connection that was current before the run
-# current again.
+# The sign-in checks save a connection named after the run id in the real CLI
+# configuration and OS credential store, as a user's login does. Right after
+# them the script logs it out and makes the connection that was current before
+# the run current again; every later step sends the access token in
+# FABRIC_TOKEN and FABRIC_HOST, which skips the saved connections and the
+# credential store. Before it signs in, the script prints the two commands that
+# put the configuration back if the run is killed during the sign-in checks.
 #
 # Tokens and keys are kept in shell variables and passed on standard input or
 # in FABRIC_TOKEN, never as arguments or in the logs.
@@ -99,7 +102,11 @@ access_token=""
 minted_token_id=""
 revoked_key_id=""
 revoke_client="${run_id}-revoke"
-token_revoked=""
+# Set after the sign-in checks: `as` then sends the access token in the
+# environment instead of using the saved connection.
+use_env=""
+# Set once the run's connection is logged out, so cleanup does not log out again.
+signed_out=""
 fake_surface="${run_id}-fakekey"
 fake_secret="${run_id}-fake-key"
 mock_pid=""
@@ -120,8 +127,22 @@ record() { # id capability scenario result(pass|fail|judge) detail
   return 0
 }
 
-# Runs the CLI on the saved connection; stdout to the caller, stderr to the step log.
-as() { "${fabric}" agent-stream -c "${connection}" "$@" 2>>"${out_dir}/cli.log"; }
+# Runs the CLI on the saved connection during the sign-in checks, and with the
+# access token in the environment after them; stdout to the caller, stderr to
+# the step log.
+as() {
+  if [[ -n "${use_env}" ]]; then
+    as_token "$@"
+  else
+    "${fabric}" agent-stream -c "${connection}" "$@" 2>>"${out_dir}/cli.log"
+  fi
+}
+
+# Runs the CLI with the run's access token, without the saved connections or
+# the credential store.
+as_token() {
+  FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${access_token}" "${fabric}" agent-stream "$@" 2>>"${out_dir}/cli.log"
+}
 
 # Notes that a record's create call failed, so cleanup expects its delete to fail.
 create_failed() { # item
@@ -148,8 +169,12 @@ as_session() {
   FABRIC_HOST="${AS_HOST}" FABRIC_TOKEN="${session}" "${fabric}" agent-stream "$@" 2>>"${out_dir}/cli.log"
 }
 
-# Revokes the access token the run created, with the debug sign-in session.
+# Revokes the access token the run created with the token itself, and with the
+# debug sign-in session when Agent Stream refuses that.
 revoke_minted_token() {
+  if [[ -n "${access_token}" ]] && as_token tokens revoke "${minted_token_id}" --yes >/dev/null; then
+    return 0
+  fi
   as_session tokens revoke "${minted_token_id}" --yes >/dev/null
 }
 
@@ -179,11 +204,15 @@ connection_saved() {
   jq -e --arg c "${connection}" '.[]? | select(.name == $c)' <<<"${listed}" >/dev/null
 }
 
-# Logs out of the run's connection and makes the previous one current again.
+# Logs out of the run's connection, which deletes its credential store entry
+# and the saved connection, and makes the previous one current again. Returns
+# 1 when logout fails and 2 when only the previous connection could not be
+# made current.
 log_out() {
-  as logout >/dev/null || return 1
+  "${fabric}" agent-stream -c "${connection}" logout >/dev/null 2>>"${out_dir}/cli.log" || return 1
+  signed_out=1
   [[ -z "${previous_connection}" ]] ||
-    "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>>"${out_dir}/cli.log"
+    "${fabric}" agent-stream config use "${previous_connection}" >/dev/null 2>>"${out_dir}/cli.log" || return 2
 }
 
 cleanup() {
@@ -213,21 +242,16 @@ cleanup() {
       provider) what="provider ${provider}"; as providers delete "${provider}" </dev/null >/dev/null ;;
       settings) verb="put back" act="put back"; what="the audit settings"; restore_settings ;;
       login)
+        # Already logged out right after the sign-in checks.
+        [[ -z "${signed_out}" ]] || continue
         if ! connection_saved; then
           echo "connection ${connection} was not saved, so there is nothing to log out of"
           continue
-        fi
-        # The saved connection can revoke the token before logout; if it
-        # cannot, the token step below tries again with the session.
-        if [[ -n "${minted_token_id}" ]] && as tokens revoke "${minted_token_id}" --yes >/dev/null; then
-          echo "revoked access token ${minted_token_id}"
-          token_revoked=1
         fi
         verb="logged out of" act="log out of"; what="connection ${connection}"
         log_out
         ;;
       token)
-        [[ -z "${token_revoked}" ]] || continue
         verb="revoked" act="revoke"
         # A run stopped during the create call has no id yet; the token is
         # found by its name, the run id.
@@ -270,6 +294,15 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 echo "run ${run_id} against ${AS_HOST} with model ${model}; binary $("${fabric}" --version)"
+previous_connection="$("${fabric}" agent-stream config list -o json 2>/dev/null |
+  jq -r '(.[]? | select(.current == true) | .name) // empty' | head -1)"
+echo "if this run is killed during the sign-in checks, put your CLI configuration back with:"
+echo "  fabric agent-stream logout -c ${connection}"
+if [[ -n "${previous_connection}" ]]; then
+  echo "  fabric agent-stream config use ${previous_connection}"
+else
+  echo "  (no connection was current before the run, so there is none to make current again)"
+fi
 
 # ---- Get an access token -------------------------------------------------
 if [[ -n "${AS_TOKEN_FILE:-}" ]]; then
@@ -296,8 +329,6 @@ fi
 [[ "${access_token}" == aspat_* ]] || { echo "no access token (aspat_...) to sign in with" >&2; exit 1; }
 
 # ---- 1. Sign in ----------------------------------------------------------
-previous_connection="$("${fabric}" agent-stream config list -o json 2>/dev/null |
-  jq -r '(.[]? | select(.current == true) | .name) // empty' | head -1)"
 created+=(login)
 if printf '%s' "${access_token}" |
   "${fabric}" agent-stream -c "${connection}" login --host "${AS_HOST}" --token-stdin \
@@ -319,6 +350,25 @@ if jq -e --arg c "${connection}" '.[] | select(.name == $c and .current == true)
 else
   record SI-3 sign-in "the new connection is saved and current" fail "$(jq -c 'map(.name)' <<<"${listed}")"
 fi
+
+# The real configuration holds the run's connection only for the checks above;
+# the steps below send the access token in the environment.
+use_env=1
+log_out
+case $? in
+  0)
+    if [[ -n "${previous_connection}" ]]; then
+      echo "removed the sign-in connection ${connection}; ${previous_connection} is current again"
+    else
+      echo "removed the sign-in connection ${connection}; no connection was current before the run"
+    fi
+    ;;
+  2)
+    echo "removed the sign-in connection ${connection}, but could not make ${previous_connection} current again;" \
+      "run: fabric agent-stream config use ${previous_connection}" >&2
+    ;;
+  *) echo "could not remove the sign-in connection ${connection}, see cli.log; cleanup tries again" >&2 ;;
+esac
 
 # ---- 2. Wrong product is refused -----------------------------------------
 check_refused() { # id scenario token

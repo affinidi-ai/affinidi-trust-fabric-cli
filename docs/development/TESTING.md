@@ -236,9 +236,23 @@ The script exits non-zero when a step fails or the mock model does not start.
 Every record the script creates is named after the run id and deleted when it exits, and the
 audit settings are put back. The API keys it creates are deleted by their client id before
 their surface. Agent Stream also deletes a surface's API keys when the surface is deleted. When a cleanup step fails, the script names the record it left
-and exits non-zero. Sign-in saves a connection named after the run id in your real CLI
-configuration and credential store, as a login does; the script logs it out on exit and
-makes your previous connection current again.
+and exits non-zero.
+
+Your real CLI configuration and credential store hold the run's connection only during the
+sign-in checks (`SI-1` to `SI-3`). Sign-in saves a connection named after the run id, as a
+login does. Right after `SI-3`, the script logs it out and makes your previous connection
+current again. Every later step sends the access token in `FABRIC_HOST` and `FABRIC_TOKEN`,
+which skips the saved connections and the credential store. Before it signs in, the script
+prints the two commands that put your configuration back if the run is killed during the
+sign-in checks, for example by `kill -9`:
+
+```bash
+fabric agent-stream logout -c <run id>
+fabric agent-stream config use <previous connection>
+```
+
+When no connection was current before the run, it says so instead of printing the second
+command.
 
 These stay on the Agent Stream after the run, because Agent Stream keeps them or the CLI
 cannot remove them:
