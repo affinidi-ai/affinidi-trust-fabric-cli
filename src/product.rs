@@ -254,7 +254,7 @@ async fn stop_if_other_product(
         None if expected == Product::AgentGateway => Ok(()),
         None => bail!(
             "could not confirm that {host} is an {}, because its public permission list at {PUBLIC_PERMISSIONS_PATH} \
-             could not be read, so nothing was sent; check that the host is right and can be reached",
+             could not be read, so the token was not sent; check that the host is right and can be reached",
             expected.name()
         ),
     }
@@ -914,7 +914,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.contains(&format!("could not confirm that {host} is an Agent Stream")), "{text}");
-        assert!(text.contains("nothing was sent"), "{text}");
+        assert!(text.contains("so the token was not sent"), "{text}");
         assert!(!text.contains(SESSION_TOKEN), "{text}");
     }
 

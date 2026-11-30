@@ -10,7 +10,7 @@ The hosted [Affinidi Trust Fabric documentation](https://docs.affinidi.com/produ
 | --- | --- |
 | [README](../README.md) | What the CLI is, installing it, and a quickstart |
 | [Authentication](AUTHENTICATION.md) | Signing in to either product, saved connections, session lifetime, personal access tokens, and the check that stops a command aimed at the other product |
-| [Agent Stream quickstart](agent-stream/QUICKSTART.md) | Signing in to an Agent Stream, putting a model behind a surface with a guardrail, and reading the audit entry of a request |
+| [Agent Stream quickstart](agent-stream/QUICKSTART.md) | Signing in to an Agent Stream, putting a model behind a surface with a guardrail, and reading the audit event of a request |
 | [Project glossary](../CONTEXT.md) | The terms used in commands, help text, and these documents |
 | [Scripting and output](SCRIPTING_AND_OUTPUT.md) | How results and errors print, JSON output, environment variables, and exit codes |
 | [Interactive shell](INTERACTIVE_SHELL.md) | Running Agent Gateway commands without the `fabric agent-gateway` prefix |

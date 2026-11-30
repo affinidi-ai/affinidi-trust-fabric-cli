@@ -5,8 +5,8 @@
 //!
 //! Agent Stream drops a surface field it does not know without an error, and
 //! a save replaces the whole surface with no version check. So the field names
-//! are checked on this machine before anything is sent, and `update` reads the
-//! surface again just before it saves and stops when it was saved meanwhile.
+//! are checked on this machine before the surface is sent, and `update` reads
+//! the surface again just before it saves and stops when it was saved meanwhile.
 
 use std::path::PathBuf;
 
@@ -180,10 +180,10 @@ pub enum SurfaceCommand {
     /// letters, digits, `-`, and `_`, up to 128 characters, and can't be one
     /// an earlier surface used, deleted ones included.
     ///
-    /// Before anything is sent, the CLI checks that the surface has a
-    /// `pipe_type.type` of `llm`, `webhook`, or `ide_catalog`, a `status`, if
-    /// given, of `enabled` or `disabled`, and only top-level field
-    /// names Agent Stream knows, because Agent Stream drops a field it does
+    /// Before the token or the surface is sent, the CLI checks that the
+    /// surface has a `pipe_type.type` of `llm`, `webhook`, or `ide_catalog`,
+    /// a `status`, if given, of `enabled` or `disabled`, and only top-level
+    /// field names Agent Stream knows, because Agent Stream drops a field it does
     /// not know without an error. Names below the top level are not checked,
     /// since there is no stored surface to compare them with.
     ///

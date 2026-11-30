@@ -83,8 +83,8 @@ pub enum ProviderCommand {
     /// provider with no `enabled` as on, but some dashboard pages show it as
     /// disabled, so the CLI always writes it.
     ///
-    /// Before anything is sent, the CLI checks the provider as Agent Stream
-    /// would: an id and a name; when set, an `api_key_validation` of
+    /// Before the token or the provider is sent, the CLI checks the provider
+    /// as Agent Stream would: an id and a name; when set, an `api_key_validation` of
     /// mandatory, optional, or none; a name and a path on each endpoint; a
     /// name and a value on each model, with no two models sharing a value;
     /// and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also

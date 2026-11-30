@@ -930,7 +930,7 @@ pub(crate) enum SettingsCommand {
     #[command(after_long_help = SETTINGS_RESET_EXAMPLES)]
     Reset {
         /// Confirm the reset. Without it the command lists what it would
-        /// clear and sends nothing.
+        /// clear and sends neither the token nor the reset.
         #[arg(long)]
         force: bool,
     },
@@ -12526,7 +12526,8 @@ pub(crate) enum TrustPolicyCommand {
     Set {
         id: String,
         /// JSON document `{"config": {...}}`. A bare policy, without the
-        /// `config` wrapper, is rejected before anything is sent.
+        /// `config` wrapper, is rejected before the token or the policy is
+        /// sent.
         #[arg(short, long)]
         file: PathBuf,
     },
@@ -12707,7 +12708,8 @@ enum TenantOwnershipCommand {
     },
     /// Assign a resource to a tenant, or clear its tenant ownership.
     ///
-    /// Pass exactly one of --tenant or --clear; with neither, nothing is sent.
+    /// Pass exactly one of --tenant or --clear; with neither, the command
+    /// fails before the token or the change is sent.
     /// The change applies at once, with no confirmation prompt. The gateway
     /// blocks a move that would make one of the resource's references cross
     /// tenants, and any move of a system-owned resource; the error then points
@@ -13507,8 +13509,8 @@ pub(crate) enum OwnershipTarget {
 
 impl OwnershipTarget {
     /// Reads the --tenant and --clear flags of either product's `set`, and
-    /// refuses neither or both before any request, so an absent tenant is
-    /// never read as a clear.
+    /// refuses neither or both before the change is sent, so an absent tenant
+    /// is never read as a clear.
     pub(crate) fn from_flags(
         tenant: Option<String>,
         clear: bool,
@@ -13523,7 +13525,8 @@ impl OwnershipTarget {
 }
 
 /// Agent Gateway's `set` takes --tenant and --clear as two optional flags, so
-/// a command with neither, or with both, is refused here, before any request.
+/// a command with neither, or with both, is refused here, before the change
+/// is sent.
 impl TryFrom<TenantOwnershipCommand> for OwnershipChange {
     type Error = anyhow::Error;
 

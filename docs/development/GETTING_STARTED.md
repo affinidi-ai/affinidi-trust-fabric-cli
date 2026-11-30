@@ -140,9 +140,9 @@ cargo deny check
 | Check | CI job | Notes |
 | --- | --- | --- |
 | `cargo fmt --check` | `fmt` | Style is set in [`rustfmt.toml`](../../rustfmt.toml), including a 120-column line width. Run `cargo fmt` to fix. |
-| `cargo clippy --all-targets -- -D warnings` | `clippy` | Every warning fails the build. CI passes `-D warnings` as the Rust flags of the check, test, fmt, clippy, and coverage jobs. |
+| `cargo clippy --all-targets -- -D warnings` | `clippy`, `agent-stream` | Every warning fails the build. CI passes `-D warnings` as the Rust flags of the check, test, fmt, clippy, coverage, and agent-stream jobs. The `clippy` job lints the library and binary only; the `agent-stream` job lints every target, tests included. |
 | `cargo test` | `test` | Unit and integration tests. See [`TESTING.md`](TESTING.md). |
-| `cargo clippy --all-targets --no-default-features -- -D warnings` | `agent-stream` | The same lint on the build without the `agent-stream` feature, which the `clippy` job does not build, since the feature is on by default. |
+| `cargo clippy --all-targets --no-default-features -- -D warnings` | `agent-stream` | The same lint on every target of the build without the `agent-stream` feature, which the `clippy` job does not build, since the feature is on by default. |
 | `cargo test --no-default-features` | `agent-stream` | The same tests on the build without the `agent-stream` feature, plus the ones only that build has. The job also checks that the default binary knows `fabric agent-stream` and that the binary without the feature rejects it, which `cargo test` and `cargo test --no-default-features` already cover locally. |
 | `cargo deny check` | `cargo-deny` | Licences, advisories, bans, and sources, configured in [`deny.toml`](../../deny.toml). Run it whenever you add or update a dependency. |
 

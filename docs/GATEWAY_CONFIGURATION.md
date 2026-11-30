@@ -118,7 +118,7 @@ fabric agent-gateway settings reset --force
 > - every entry in `feature_flags`.
 > - every window, interval, and threshold, back to its default.
 
-Because of those security controls, `reset` refuses unless you pass `--force`, and prints what it would clear. Nothing is sent to the gateway when it refuses.
+Because of those security controls, `reset` refuses unless you pass `--force`, and prints what it would clear. When it refuses, neither the token nor the reset is sent to the gateway.
 
 > [!WARNING]
 > **A `settings show` backup does not restore the Prometheus password.** `show` blanks `prometheus_auth_password_hash`, and re-enabling Prometheus authentication from that document is refused with `400 Password is required when enabling Prometheus authentication for the first time`. Keep the plaintext password somewhere else before resetting, and send it back as `prometheus_auth_password`.

@@ -418,7 +418,7 @@ host if saving fails.
 ## Surface editing
 
 Agent Surfaces have the richest editing in the CLI. Four modules do the work locally, so
-a bad edit fails with a clear message before anything is sent.
+a bad edit fails with a clear message before the edit is sent.
 
 | Module | Owns | Used by |
 | --- | --- | --- |
@@ -446,7 +446,7 @@ reuses `surface_patch::build_patch`, `surface_validate::merge`, and
 `surface_validate::changes`, but not `check_surface`, which checks Agent Gateway fields.
 Agent Stream serves surfaces at `/v1/pipes`, has no `PATCH`, no dry run, and no version
 check, and drops a field it does not know without an error. So field names are checked
-before anything is sent. A top-level name must be in `SURFACE_FIELDS`, a copy of the
+before the surface is sent. A top-level name must be in `SURFACE_FIELDS`, a copy of the
 field names of Agent Stream's `PipeConfig`, or in the stored surface. On `update`, from
 the flags or `--file`, a name inside an object the stored surface has must already be in
 that object unless `--allow-new-field` is given; a name inside an object the surface

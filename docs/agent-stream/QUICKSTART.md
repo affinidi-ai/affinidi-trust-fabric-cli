@@ -1,6 +1,6 @@
 # Agent Stream quickstart
 
-Sign in to an Agent Stream, put a model behind a surface with a guardrail, send it a request, and read the audit entry that request left.
+Sign in to an Agent Stream, put a model behind a surface with a guardrail, send it a request, and read the audit event that request left.
 
 All commands start with `fabric agent-stream`. Each step names the guide or help text with the details.
 
@@ -65,7 +65,7 @@ jq '{audit_enabled: true, audit_categories: ((.audit_categories // {}) + {polici
 
 ## 4. Create a surface
 
-An LLM surface fronts one provider and model, at a route on the Agent Stream:
+An LLM Surface fronts one provider and model, at a route on the Agent Stream:
 
 ```sh
 fabric agent-stream surfaces create --id quickstart --name "Quickstart" \
@@ -111,13 +111,13 @@ curl https://stream.example.com/llm/quickstart/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Write one line to jane@example.com"}]}'
 ```
 
-## 7. Read the audit entry
+## 7. Read the audit event
 
 ```sh
 fabric agent-stream audit list --category policy_decision --scope pipe --limit 1
 ```
 
-The newest entry is the policy's decision on the request: `allow`, with the surface and the policy. An entry never holds the request body, headers, or credentials. `fabric agent-stream audit list --help` lists the other filters.
+The newest event is the policy's decision on the request: `allow`, with the surface and the policy. An event never holds the request body, headers, or credentials. `fabric agent-stream audit list --help` lists the other filters.
 
 ## Clean up
 

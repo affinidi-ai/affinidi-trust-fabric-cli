@@ -394,7 +394,7 @@ There is no separate refresh token. Once the session has been idle past the time
 | `fabric agent-stream config list` / `use <name>` / `remove <name>` | List, pick, or forget saved Agent Stream connections, without contacting Agent Stream |
 | `fabric agent-stream logout` | Forget a connection, and end its session on Agent Stream when the saved token is a session token |
 | `fabric agent-stream whoami` | Show the current connection and check its token live |
-| `fabric agent-stream tokens` | List, create, revoke, and rotate Agent Stream access tokens |
+| `fabric agent-stream tokens` | List, get, create, revoke, and rotate Agent Stream access tokens, and list the scopes a token can have |
 
 ### Sign in to an Agent Stream
 
@@ -423,17 +423,19 @@ Each product has its own saved connections, so both can have one named `default`
 
 - `fabric agent-stream config` lists and changes only `agent-stream.toml`, and `fabric agent-gateway config` only `config.toml`. An Agent Gateway connection is never used by an Agent Stream command, or the other way around.
 - `FABRIC_CONNECTION` names an Agent Gateway connection, so Agent Stream commands don't read it.
-- `FABRIC_HOST` and `FABRIC_TOKEN` are read by both products. The rules in [How connections and tokens behave](#how-connections-and-tokens-behave), such as a saved token only going to its own host and `--allow-host-override`, apply to Agent Stream commands too.
+- `FABRIC_HOST` and `FABRIC_TOKEN` are read by both products. With only one of them and no saved connection, an Agent Stream command fails with `no Agent Stream connection configured`.
+- These rules from [How connections and tokens behave](#how-connections-and-tokens-behave) apply to Agent Stream commands too: [a saved token only goes to its own host](#a-saved-token-only-goes-to-its-own-host) unless you pass `--allow-host-override`, [`--host` and `--token` last for one command](#--host-and---token-last-for-one-command), a command given both a host and a token [runs without a saved connection](#run-without-a-saved-connection), and a plain `http://` host other than this machine needs `--allow-http`. The files, the credential-store service, and how a connection is selected differ, as the table above shows.
 - Connections saved before this version are all Agent Gateway connections, in `config.toml`, and stay as they are.
 
 ### A command aimed at the other product is stopped
 
-Both products answer on similar routes, so a command for one product could otherwise send a token to the other. Before a token is sent, every command checks that it is aimed at the right product:
+Both products answer on similar routes, so a command for one product could otherwise send a token to the other. Before a token is sent, every command checks that it is aimed at the right product, as far as the token and the host show it:
 
 - A token whose prefix names the other product is refused before the token is sent: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
 - When the host was given on this run, with `--host` or `FABRIC_HOST`, or the token was given on this run and has no product prefix, such as a browser session token, the CLI first asks the host which product it is. It asks without the token, through the public route `/api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused, and nothing more is sent. `login` on either product asks before it reads the token, and Agent Gateway's before it opens the browser.
 - A saved connection used with its own saved token is not asked, because the host and the token belong to that product's store.
-- When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops with nothing sent.
+- A token without a product prefix, such as a browser session token, can't be traced to a product, so it goes to whichever host the command targets once that host answers as the right product. For example, an Agent Gateway session token given to `fabric agent-stream --host https://stream.example.com` is sent to that Agent Stream.
+- When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops before the token is sent.
 - The interactive shell asks a host once for the whole session.
 
 The refusal names the command group to use instead, for example:

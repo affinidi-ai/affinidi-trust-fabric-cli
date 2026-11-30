@@ -75,14 +75,15 @@ jobs:
       useRedis: false
 
   # The `agent-stream` Cargo feature is on by default, so the shared jobs above
-  # build, test, lint, and measure coverage with `fabric agent-stream` in, as
-  # release builds have it. This job checks the other side: it first checks
-  # that the default binary, the one releases ship, knows `fabric
-  # agent-stream`, then tests and lints a `--no-default-features` build, which
-  # runs the tests marked `#[cfg(not(feature = "agent-stream"))]`, and checks
-  # that its binary rejects `fabric agent-stream`. The shared workflows take no
-  # features input, so this job runs cargo directly, with the same toolchain
-  # and flags.
+  # build, test, and measure coverage with `fabric agent-stream` in, as release
+  # builds have it. The shared `clippy` job lints only the library and binary,
+  # not the tests, so this job lints every target of the default build,
+  # including the Agent Stream tests. It then checks that the default binary,
+  # the one releases ship, knows `fabric agent-stream`, tests and lints every
+  # target of a `--no-default-features` build, which runs the tests marked
+  # `#[cfg(not(feature = "agent-stream"))]`, and checks that its binary rejects
+  # `fabric agent-stream`. The shared workflows take no features or targets
+  # input, so this job runs cargo directly, with the same toolchain and flags.
   agent-stream:
     runs-on: ubuntu-24.04
     env:
@@ -96,6 +97,9 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy
           rustup default 1.96.0
+
+      - name: Lint every target with default features
+        run: cargo clippy --locked --all-targets
 
       - name: Build with default features
         run: cargo build --locked

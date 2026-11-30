@@ -79,7 +79,7 @@ Good to know:
 
 - A message file is read as UTF-8, and one line break at its end is dropped, since editors add one.
 - With flags, version 1 becomes the default version.
-- Before anything is sent, the CLI checks the template the way Agent Stream would: the id, a name that is not blank, no two versions with one number, at least one message per version, each with a role, and a default version that exists. It also refuses a field name Agent Stream does not know, because Agent Stream would drop it without an error.
+- Before the token or the template is sent, the CLI checks the template the way Agent Stream would: the id, a name that is not blank, no two versions with one number, at least one message per version, each with a role, and a default version that exists. It also refuses a field name Agent Stream does not know, because Agent Stream would drop it without an error.
 - The CLI also needs at least one version. This rule is the CLI's own: Agent Stream would save a template with no versions, but could not render it.
 
 ## Change a template
