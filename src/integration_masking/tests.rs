@@ -411,6 +411,15 @@ fn a_secret_shaped_value_gets_the_placeholder_under_any_key() {
         "X-Api-Key: 12345",
         "Authorization:Bearer sk_live_abc",
         "Accept: */*\nX-Auth-Token:abc",
+        "X-Auth-Token:12345abc",
+        "Authorization:abc",
+        "Authorization:token ghp_abc",
+        "Authorization:Digest abc",
+        "Proxy-Authorization:abc",
+        "Cookie:sid=abc",
+        "apikey:abc",
+        "API-KEY:abc",
+        "x-api-key:abc",
     ];
     for text in values {
         let (configuration, hidden) =
@@ -472,6 +481,13 @@ fn a_login_name_address_or_path_that_only_resembles_user_info_is_kept() {
         "templated_header": "Authorization: Bearer ${TOKEN}",
         "time": "10:30",
         "brokers": "kafka-auth:9092",
+        "broker_list": "kafka-auth:9092,kafka-auth-2:9092",
+        "spaced_broker_list": "kafka-auth-1:9092, kafka-auth-2:9092",
+        "session_store": "session-store:6379/0",
+        "issuer": "auth-server:8443/realms/x",
+        "pulsar_brokers": "pulsar://auth-broker:6650",
+        "authorization_port": "authorization:8080",
+        "templated_compact_header": "X-Api-Key:${KEY}",
         "host": "keycloak:8080",
         "smtp_host": "mail-auth:25",
         "topic": "session:events"

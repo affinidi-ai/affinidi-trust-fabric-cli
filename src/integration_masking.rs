@@ -137,6 +137,12 @@ const OPAQUE_SCHEMES: &[&str] = &["mailto", "sip", "sips", "tel", "xmpp", "im", 
 const INTEGRATION_CREDENTIAL_HEADER_PARTS: &[&str] =
     &["auth", "cookie", "cred", "key", "pass", "secret", "session", "token"];
 
+/// Header names, lowercased, that only ever carry a credential, so a
+/// `Name:value` line with one of them counts even with no white space after
+/// the colon and no `-` in the name.
+const WELL_KNOWN_CREDENTIAL_HEADERS: &[&str] =
+    &["authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "apikey"];
+
 /// The `configuration` key holding the headers a webhook sends. Agent Stream
 /// leaves the credential entries of a top-level `headers` object out of its
 /// answers in any letter case of the key, but keeps them on update only
@@ -825,13 +831,16 @@ fn is_secret_text(text: &str) -> bool {
 /// [`is_integration_credential_header`] counts and whose value holds a
 /// secret, such as `Authorization: Bearer abc` or `X-Api-Key: abc`. The name
 /// is made of letters, digits, `-`, and `_`, so a URL or an address is not
-/// one. A line with no white space after the colon counts only when its
-/// value starts with a `Bearer` or `Basic` scheme, or its name holds a `-`
-/// and its value is not a port of 1 to 5 digits, so `X-Auth-Token:abc` and
-/// `Authorization:Bearer abc` are one, while a `host:port` such as
-/// `keycloak:8080` or `kafka-auth:9092`, and a `topic:subject` such as
-/// `session:events`, are not. A value that is empty or only `${VARIABLE}` placeholders, after an
-/// optional `Bearer` or `Basic` scheme, holds no secret, so a header name
+/// one. A line with no white space after the colon counts when its value
+/// starts with a `Bearer` or `Basic` scheme, or when its name holds a `-` or
+/// is a well-known credential header ([`is_well_known_credential_header`])
+/// and its value does not start with a port ([`starts_with_port`]). So
+/// `X-Auth-Token:abc`, `Authorization:Bearer abc`, `Authorization:abc`, and
+/// `Cookie:sid=abc` are one, while a `host:port` such as `keycloak:8080`,
+/// `authorization:8080`, `kafka-auth:9092,kafka-auth-2:9092`, or
+/// `session-store:6379/0`, and a `topic:subject` such as `session:events`,
+/// are not. A value that is empty or only `${VARIABLE}` placeholders, after
+/// an optional `Bearer` or `Basic` scheme, holds no secret, so a header name
 /// alone, `X-Api-Key:`, and `Authorization: Bearer ${TOKEN}` are not one.
 fn has_credential_header_line(text: &str) -> bool {
     text.lines()
@@ -840,15 +849,13 @@ fn has_credential_header_line(text: &str) -> bool {
             let name = name.trim();
             let spaced = value.starts_with(char::is_whitespace);
             let value = value.trim();
-            let port = (1..=5).contains(&value.len())
-                && value
-                    .chars()
-                    .all(|character| character.is_ascii_digit());
+            let port = starts_with_port(value);
             let scheme_credential = value
                 .split_once(char::is_whitespace)
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
                 .map(|(_, credential)| credential);
-            let compact_header = scheme_credential.is_some() || (name.contains('-') && !port);
+            let compact_header =
+                scheme_credential.is_some() || ((name.contains('-') || is_well_known_credential_header(name)) && !port);
             let credential = scheme_credential.unwrap_or(value);
             !name.is_empty()
                 && name
@@ -858,6 +865,30 @@ fn has_credential_header_line(text: &str) -> bool {
                 && is_integration_credential_header(name)
                 && holds_setting_secret(credential)
         })
+}
+
+/// Whether `name` is, in any letter case, a header that only ever carries a
+/// credential: `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key`,
+/// `Api-Key`, or `ApiKey`.
+fn is_well_known_credential_header(name: &str) -> bool {
+    WELL_KNOWN_CREDENTIAL_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Whether `value` starts with a port of 1 to 5 digits that ends the text or
+/// is followed by `,`, `/`, `;`, or white space, as in `9092`,
+/// `9092,kafka-2:9092`, `6379/0`, or `8443/realms/x`, so `12345abc` is not one.
+fn starts_with_port(value: &str) -> bool {
+    let digits = value
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .count();
+    (1..=5).contains(&digits)
+        && value[digits..]
+            .chars()
+            .next()
+            .is_none_or(|next| matches!(next, ',' | '/' | ';') || next.is_whitespace())
 }
 
 /// Whether `text` holds a PEM private key, such as `-----BEGIN PRIVATE
