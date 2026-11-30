@@ -10323,10 +10323,9 @@ const SECRET_LOOKING_KEY_ENDINGS: &[&str] = &[
 ];
 
 /// Words that look like a credential only as the whole key or its last
-/// part, split at `_`, `-`, `.`, and a lower-case letter followed by an
-/// upper-case one, such as `key` in `signing_key` or `signingKey`, `pass` in
-/// `smtp_pass`, or `tokens` in `access_tokens`, so that a key like `bypass`,
-/// `keyword`, or `monkey` is not one.
+/// part ([`key_parts`]), such as `key` in `signing_key`, `signingKey`, or
+/// `HMACKey`, `pass` in `smtp_pass`, or `tokens` in `access_tokens`, so that
+/// a key like `bypass`, `keyword`, or `monkey` is not one.
 const SECRET_LOOKING_KEY_WORDS: &[&str] = &[
     "pass",
     "key",
@@ -10345,34 +10344,38 @@ const SECRET_LOOKING_KEY_WORDS: &[&str] = &[
 /// Parts before a last `key` or `keys` that name something other than a
 /// credential, such as a Kafka `partition_key`, a RabbitMQ `routing_key`, or a
 /// `prompt_cache_key`.
-const NON_SECRET_KEY_QUALIFIERS: &[&str] = &[
-    "partition",
-    "routing",
-    "ordering",
-    "sort",
-    "hash",
-    "range",
-    "primary",
-    "foreign",
-    "cache",
-    "idempotency",
-    "dedup",
-    "deduplication",
-    "message",
-    "object",
-    "lookup",
-];
+const NON_SECRET_KEY_QUALIFIERS: &[&str] =
+    &["partition", "routing", "ordering", "sort", "range", "foreign", "cache", "idempotency", "dedup", "deduplication"];
 
-/// A key part that marks a public value, such as `public_key_pem`, which
-/// [`looks_like_a_credential_key`] never counts.
+/// Last key parts that say how a value is written rather than what it is,
+/// which [`looks_like_a_credential_key`] looks past, such as the `base64` of
+/// `jwt_secret_base64` or the `hex` of `hmac_key_hex`. A `v` followed by
+/// digits, such as the `v2` of `signing_key_v2`, and digits alone count too.
+const KEY_ENCODING_PARTS: &[&str] = &["base64", "b64", "hex", "pem", "der", "raw", "enc", "encoded"];
+
+/// A key part that, before a last `key` or `keys`, marks a public key, such as
+/// `public_key_pem` or `publicKey`, which [`looks_like_a_credential_key`] does
+/// not count.
 const PUBLIC_KEY_PART: &str = "public";
+
+/// Last key parts that count things, so a number under them, such as
+/// `max_tokens: 1000` or `keys: 3`, is kept although the key looks like a
+/// credential.
+const COUNT_KEY_PARTS: &[&str] = &["tokens", "keys"];
+
+/// Keys, matched whole in any letter case, that describe a credential
+/// rather than hold it, such as the `type` and `header` of an `api_key`
+/// object. A string under one is kept below a credential-looking key unless
+/// [`is_secret_text`] counts it.
+const CREDENTIAL_DESCRIPTION_KEYS: &[&str] =
+    &["type", "kind", "scheme", "header", "header_name", "name", "in", "algorithm", "alg", "format", "encoding"];
 
 /// URL query parameters that carry a credential although their name does
 /// not look like one, such as the `sig` of a shared access signature.
 const SECRET_QUERY_PARAMETERS: &[&str] = &["sig", "signature"];
 
-/// `name=value` names in a `;`-separated connection string that carry its
-/// password, such as `Server=db;User Id=app;Password=hunter2`.
+/// `name=value` names in a connection string that carry its password, such
+/// as `Server=db;User Id=app;Password=hunter2` or `host=db password=hunter2`.
 const CONNECTION_STRING_PASSWORD_NAMES: &[&str] = &["password", "pwd"];
 
 /// URL schemes whose user info, when it has no password, is a login name
@@ -10583,16 +10586,17 @@ impl HiddenIntegrationCredentials {
 /// so. Every other credential is replaced with
 /// [`INTEGRATION_CREDENTIAL_PLACEHOLDER`], at any depth and inside arrays:
 ///
-/// - by key name, a string or number, or each string or number of an array,
-///   under a key Agent Stream names a credential below the top level, and a
-///   string, or each string of an array, under a key that only looks like
-///   one ([`looks_like_a_credential_key`]) at any depth. An object under
-///   such a key is searched like any other, a boolean is always kept, and so
-///   is a number under a key that only looks like a credential, so
-///   `require_authorization: true`, `max_tokens: 1000`, and the
-///   `token_secret_id` of an `authorization` object stay;
+/// - by key name, every string and number under a key that names or looks
+///   like a credential ([`is_integration_credential_key`] or
+///   [`looks_like_a_credential_key`]), however deep in the objects and arrays
+///   below it, such as the `value` of `api_key: {"header": "X-Key", "value":
+///   "..."}` or each item of `passwords: [1234]`. Kept there are a boolean, a
+///   `<key>_secret_id` reference, a number whose own key counts things
+///   ([`COUNT_KEY_PARTS`]), such as `max_tokens: 1000`, and a string whose
+///   own key describes the credential ([`CREDENTIAL_DESCRIPTION_KEYS`]), such
+///   as `type`, unless [`is_secret_text`] counts it;
 /// - by header name, a credential-named entry of any other `headers` object,
-///   as a string, or searched when it is an object or array;
+///   the same way;
 /// - a top-level `headers`, in any letter case, that is not an object, and
 ///   the credential-named entries of a top-level `headers` object spelled
 ///   other than `headers`, whatever their value, which Agent Stream leaves
@@ -10634,33 +10638,9 @@ fn hide_integration_credentials(value: &mut Value) -> HiddenIntegrationCredentia
     hidden
 }
 
-/// How [`hide_credentials_in`] searches a value it did not hide whole.
-#[derive(Clone, Copy)]
-enum Search {
-    /// Under any key: by key name inside objects and by value everywhere.
-    Below,
-    /// Under a key or header name that only looks like a credential: each
-    /// string of an array too.
-    SecretNamed,
-    /// Under a key Agent Stream names a credential: each string or number of
-    /// an array too.
-    CredentialNamed,
-}
-
-impl Search {
-    /// Whether the key name alone hides `value`: a string holding something
-    /// under a credential-named or credential-looking key, and a number under
-    /// a key Agent Stream names a credential. A boolean is always kept.
-    fn hides_by_name(
-        self,
-        value: &Value,
-    ) -> bool {
-        match self {
-            Self::Below => false,
-            Self::SecretNamed => holds_secret_text(value),
-            Self::CredentialNamed => holds_secret_text(value) || value.is_number(),
-        }
-    }
+/// Whether `value` holds entries or items rather than being a leaf.
+fn is_container(value: &Value) -> bool {
+    value.is_object() || value.is_array()
 }
 
 fn hide_credentials_in(
@@ -10694,37 +10674,42 @@ fn hide_credentials_in(
             hide_headers(headers, &field, Hiding::Mask(ReadBack::Returned), hidden);
             return true;
         }
-        let lower = key.to_ascii_lowercase();
-        let credential_named = is_integration_credential_key(&lower);
+        let credential_named = is_integration_credential_key(&key.to_ascii_lowercase());
         if top_level && credential_named && holds_integration_secret(child) {
             return hidden.hide(child, &field, Hiding::Remove);
         }
-        let search = if credential_named {
-            Search::CredentialNamed
-        } else if looks_like_a_credential_key(key) || key.eq_ignore_ascii_case(HEADERS) {
-            Search::SecretNamed
-        } else {
-            Search::Below
-        };
-        if search.hides_by_name(child) || is_secret_value(child) {
+        let under_credential =
+            credential_named || looks_like_a_credential_key(key) || key.eq_ignore_ascii_case(HEADERS);
+        if under_credential && !is_container(child) {
+            hide_credential_leaves(child, &field, key, hidden);
+            return true;
+        }
+        if is_secret_value(child) {
             return hidden.hide(child, &field, Hiding::Mask(ReadBack::Returned));
         }
-        nested.push((key.clone(), search));
+        if is_container(child) {
+            nested.push((key.clone(), under_credential));
+        }
         true
     });
-    for (key, search) in nested {
+    for (key, under_credential) in nested {
         if let Some(child) = entries.get_mut(&key) {
-            hide_credentials_below(child, &format!("{path}.{key}"), search, hidden);
+            let field = format!("{path}.{key}");
+            if under_credential {
+                hide_credential_leaves(child, &field, &key, hidden);
+            } else {
+                hide_credentials_below(child, &field, hidden);
+            }
         }
     }
 }
 
 /// Hides the entries of the `headers` object at `field`. A credential-named
-/// one is hidden the way `credential_hiding` says: whatever its value when
-/// Agent Stream treats this `headers` as one of its own, and otherwise as a
-/// string, or searched when it is an object or array. Any other entry is
-/// masked when [`is_secret_value`] counts it, and searched when it is an
-/// object or array.
+/// one is hidden the way `credential_hiding` says: whole, whatever its
+/// value, when Agent Stream treats this `headers` as one of its own, and
+/// otherwise every string and number in it, however deep, that
+/// [`hide_credential_leaves`] hides. Any other entry is masked when
+/// [`is_secret_value`] counts it, and searched when it is an object or array.
 fn hide_headers(
     headers: &mut serde_json::Map<String, Value>,
     field: &str,
@@ -10737,31 +10722,29 @@ fn hide_headers(
         let credential_named = is_integration_credential_header(name);
         if credential_named {
             match credential_hiding {
-                Hiding::Remove | Hiding::Mask(ReadBack::InSecrets) if holds_integration_secret(header) => {
-                    return hidden.hide(header, &entry, credential_hiding);
+                Hiding::Mask(ReadBack::Returned) if !is_container(header) => {
+                    hide_credential_leaves(header, &entry, name, hidden);
+                    return true;
                 }
-                Hiding::Mask(ReadBack::Returned) if holds_secret_text(header) => {
-                    return hidden.hide(header, &entry, Hiding::Mask(ReadBack::Returned));
-                }
-                _ => {}
+                Hiding::Mask(ReadBack::Returned) => {}
+                _ => return !holds_integration_secret(header) || hidden.hide(header, &entry, credential_hiding),
             }
-        }
-        if is_secret_value(header) {
+        } else if is_secret_value(header) {
             return hidden.hide(header, &entry, Hiding::Mask(ReadBack::Returned));
         }
-        if header.is_object() || header.is_array() {
-            let search = if credential_named {
-                Search::SecretNamed
-            } else {
-                Search::Below
-            };
-            nested.push((name.clone(), search));
+        if is_container(header) {
+            nested.push((name.clone(), credential_named));
         }
         true
     });
-    for (name, search) in nested {
+    for (name, credential_named) in nested {
         if let Some(header) = headers.get_mut(&name) {
-            hide_credentials_below(header, &format!("{field}.{name}"), search, hidden);
+            let entry = format!("{field}.{name}");
+            if credential_named {
+                hide_credential_leaves(header, &entry, &name, hidden);
+            } else {
+                hide_credentials_below(header, &entry, hidden);
+            }
         }
     }
 }
@@ -10787,27 +10770,83 @@ fn is_secret_reference(
 }
 
 /// Hides the credentials in `value`, below the top level of
-/// `configuration`, at any depth: in the objects it holds, and each item of
-/// an array that [`is_secret_value`] counts or that `search` hides by the
-/// key name alone ([`Search::hides_by_name`]).
+/// `configuration` and under a key that does not look like a credential, at
+/// any depth: by key name in the objects it holds, and each item of an array
+/// that [`is_secret_value`] counts.
 fn hide_credentials_below(
     value: &mut Value,
     path: &str,
-    search: Search,
     hidden: &mut HiddenIntegrationCredentials,
 ) {
     match value {
         Value::Object(object) => hide_credentials_in(object, path, false, hidden),
         Value::Array(items) => {
             for item in items {
-                if search.hides_by_name(item) || is_secret_value(item) {
+                if is_secret_value(item) {
                     hidden.hide(item, path, Hiding::Mask(ReadBack::Returned));
                 } else {
-                    hide_credentials_below(item, path, search, hidden);
+                    hide_credentials_below(item, path, hidden);
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Hides every string and number in `value`, which sits at `path` under the
+/// credential-looking key or header name `key`, however deep in the objects
+/// and arrays it holds, that [`hides_under_a_credential`] counts. An object's
+/// entries are each judged by their own key, apart from a `<key>_secret_id`
+/// reference, which is kept, and an array's items by the key that holds it.
+fn hide_credential_leaves(
+    value: &mut Value,
+    path: &str,
+    key: &str,
+    hidden: &mut HiddenIntegrationCredentials,
+) {
+    match value {
+        Value::Object(entries) => {
+            for (name, child) in entries.iter_mut() {
+                if !is_secret_reference(name, child, false) {
+                    hide_credential_leaves(child, &format!("{path}.{name}"), name, hidden);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                hide_credential_leaves(item, path, key, hidden);
+            }
+        }
+        leaf => {
+            if hides_under_a_credential(key, leaf) {
+                hidden.hide(leaf, path, Hiding::Mask(ReadBack::Returned));
+            }
+        }
+    }
+}
+
+/// Whether the leaf `value`, whose own key is `key`, is hidden below a
+/// credential-looking key: a string that holds something
+/// ([`holds_integration_secret`]), unless `key` is one of
+/// [`CREDENTIAL_DESCRIPTION_KEYS`] and [`is_secret_text`] does not count it,
+/// and a number, unless `key` counts things ([`COUNT_KEY_PARTS`]). A boolean
+/// and null are kept.
+fn hides_under_a_credential(
+    key: &str,
+    value: &Value,
+) -> bool {
+    match value {
+        Value::String(text) => {
+            is_secret_text(text)
+                || (holds_integration_secret(value)
+                    && !CREDENTIAL_DESCRIPTION_KEYS
+                        .iter()
+                        .any(|description| key.eq_ignore_ascii_case(description)))
+        }
+        Value::Number(_) => !meaningful_key_parts(key)
+            .last()
+            .is_some_and(|last| COUNT_KEY_PARTS.contains(&last.as_str())),
+        _ => false,
     }
 }
 
@@ -10820,19 +10859,29 @@ fn is_integration_credential_key(key: &str) -> bool {
             .any(|ending| key.ends_with(ending))
 }
 
-/// The lower-cased parts of `key`, split at `_`, `-`, `.`, and a lower-case
-/// letter or digit followed by an upper-case letter, so `signingKey` and
-/// `signing-key` both give `signing` and `key`.
+/// The lower-cased parts of `key`, split at `_`, `-`, `.`, an upper-case
+/// letter after a lower-case letter or digit, and the last upper-case letter
+/// of a run that a lower-case letter follows, so `signingKey`, `signing-key`,
+/// and `SIGNING_KEY` all give `signing` and `key`, and `HMACKey` gives `hmac`
+/// and `key`.
 fn key_parts(key: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut previous: Option<char> = None;
-    for character in key.chars() {
+    let mut characters = key.chars().peekable();
+    while let Some(character) = characters.next() {
         if matches!(character, '_' | '-' | '.') {
             parts.push(std::mem::take(&mut part));
         } else {
+            let next_is_lower = characters
+                .peek()
+                .is_some_and(char::is_ascii_lowercase);
             if character.is_ascii_uppercase()
-                && previous.is_some_and(|previous| previous.is_ascii_lowercase() || previous.is_ascii_digit())
+                && previous.is_some_and(|previous| {
+                    previous.is_ascii_lowercase()
+                        || previous.is_ascii_digit()
+                        || (previous.is_ascii_uppercase() && next_is_lower)
+                })
             {
                 parts.push(std::mem::take(&mut part));
             }
@@ -10845,32 +10894,70 @@ fn key_parts(key: &str) -> Vec<String> {
     parts
 }
 
+/// The [`key_parts`] of `key` without the last ones that say how its value
+/// is written: one of [`KEY_ENCODING_PARTS`], a `v` followed by digits, or
+/// digits alone, keeping at least one part, so `signing_key_v2` and
+/// `hmac_key_hex` end in `key`.
+fn meaningful_key_parts(key: &str) -> Vec<String> {
+    let mut parts = key_parts(key);
+    while parts.len() > 1
+        && parts
+            .last()
+            .is_some_and(|last| is_encoding_part(last))
+    {
+        parts.pop();
+    }
+    parts
+}
+
+/// Whether the key part `part` says how a value is written rather than what
+/// it is ([`meaningful_key_parts`]).
+fn is_encoding_part(part: &str) -> bool {
+    let version = part
+        .strip_prefix('v')
+        .unwrap_or(part);
+    KEY_ENCODING_PARTS.contains(&part)
+        || (!version.is_empty()
+            && version
+                .chars()
+                .all(|character| character.is_ascii_digit()))
+}
+
 /// Whether `key` looks like a credential although Agent Stream does not
-/// treat it as one: it ends in one of [`SECRET_LOOKING_KEY_ENDINGS`], in any
-/// letter case, or its last part ([`key_parts`]) is one of
+/// treat it as one. Its [`meaningful_key_parts`] decide: a key ending in
+/// `key` or `keys` with a `public` part before, such as `public_key_pem`,
+/// does not count; otherwise it counts when the key, or its meaningful parts
+/// joined by `_`, ends in one of [`SECRET_LOOKING_KEY_ENDINGS`], when those
+/// joined parts end in one of [`INTEGRATION_CREDENTIAL_KEY_ENDINGS`], such as
+/// `jwt_secret_base64`, or when its last meaningful part is one of
 /// [`SECRET_LOOKING_KEY_WORDS`], apart from a `key` or `keys` that one of
-/// [`NON_SECRET_KEY_QUALIFIERS`] comes before. A key with a `public` part,
-/// such as `public_key_pem`, never counts.
+/// [`NON_SECRET_KEY_QUALIFIERS`] comes before. Letter case does not matter.
 fn looks_like_a_credential_key(key: &str) -> bool {
-    let parts = key_parts(key);
-    if parts
-        .iter()
-        .any(|part| part == PUBLIC_KEY_PART)
+    let parts = meaningful_key_parts(key);
+    let Some((last, before)) = parts.split_last() else {
+        return false;
+    };
+    let names_a_key = matches!(last.as_str(), "key" | "keys");
+    if names_a_key
+        && before
+            .iter()
+            .any(|part| part == PUBLIC_KEY_PART)
     {
         return false;
     }
     let lower = key.to_ascii_lowercase();
+    let joined = parts.join("_");
     if SECRET_LOOKING_KEY_ENDINGS
         .iter()
-        .any(|ending| lower.ends_with(ending))
+        .any(|ending| lower.ends_with(ending) || joined.ends_with(ending))
+        || INTEGRATION_CREDENTIAL_KEY_ENDINGS
+            .iter()
+            .any(|ending| joined.ends_with(ending))
     {
         return true;
     }
-    let Some((last, before)) = parts.split_last() else {
-        return false;
-    };
     SECRET_LOOKING_KEY_WORDS.contains(&last.as_str())
-        && !(matches!(last.as_str(), "key" | "keys")
+        && !(names_a_key
             && before
                 .last()
                 .is_some_and(|qualifier| NON_SECRET_KEY_QUALIFIERS.contains(&qualifier.as_str())))
@@ -10893,13 +10980,6 @@ fn holds_integration_secret(value: &Value) -> bool {
         Value::String(text) => !text.is_empty() && !is_template_only(text),
         _ => true,
     }
-}
-
-/// Whether `value` is a string that holds something secret by
-/// [`holds_integration_secret`], which a credential-named or
-/// credential-looking key or header name alone masks.
-fn holds_secret_text(value: &Value) -> bool {
-    value.is_string() && holds_integration_secret(value)
 }
 
 /// Whether `value` is a string [`is_secret_text`] counts.
@@ -10957,12 +11037,29 @@ fn holds_setting_secret(value: &str) -> bool {
     !value.is_empty() && !is_template_only(value)
 }
 
-/// Whether `text` is a `;`-separated connection string with a password part
+/// Whether `text` is a connection string, its `name=value` settings split at
+/// `;` or white space, with a password setting
 /// ([`CONNECTION_STRING_PASSWORD_NAMES`], in any letter case), such as
-/// `Server=db;User Id=app;Password=hunter2` or
-/// `jdbc:sqlserver://db:1433;user=app;password=hunter2`.
+/// `Server=db;User Id=app;Password=hunter2`,
+/// `jdbc:sqlserver://db:1433;user=app;password=hunter2`, or the libpq
+/// `host=db user=app password=hunter2`. White space around an `=` belongs
+/// to its setting, so `PWD = hunter2` counts too.
 fn has_connection_string_password(text: &str) -> bool {
-    text.split(';')
+    let mut settings = String::with_capacity(text.len());
+    let mut after_equals = false;
+    for character in text.chars() {
+        if character == '=' {
+            settings.truncate(settings.trim_end().len());
+            after_equals = true;
+        } else if after_equals && character.is_whitespace() {
+            continue;
+        } else {
+            after_equals = false;
+        }
+        settings.push(character);
+    }
+    settings
+        .split(|character: char| character == ';' || character.is_whitespace())
         .filter_map(|setting| setting.split_once('='))
         .any(|(name, value)| {
             let name = name.trim();
@@ -11172,11 +11269,11 @@ mod integrations_tests {
                 "signing_secret": "0123456789abcdef0123456789abcdef",
                 "url": "https://hooks.slack.com/services/T0/B0/x",
                 "headers": {"Authorization": "Bearer abc", "Content-Type": "application/json"},
-                "auth": {"provider": {"API_KEY": "k-1", "region": "eu"}},
+                "vendor": {"provider": {"API_KEY": "k-1", "region": "eu"}},
                 "brokers": [{"host": "kafka-1", "sasl_password": "p-1"}],
                 "routes": [[{"headers": {"X-Token": "t-1", "Accept": "*/*"}}]]
             }},
-            {"id": "in-2", "configuration": {"smtp_password": "other", "auth": {"provider": {"API_KEY": "k-2"}}}},
+            {"id": "in-2", "configuration": {"smtp_password": "other", "vendor": {"provider": {"API_KEY": "k-2"}}}},
             {"id": "in-3", "configuration": {
                 "headers": {"X-Custom": {"token": "t-3", "region": "eu"}, "X-List": [{"api_key": "k-3"}], "X-Session": "s-3"},
                 "pinned_destination": {"url": "kafka-1:9092"},
@@ -11198,11 +11295,11 @@ mod integrations_tests {
                 {"id": "in-1", "configuration": {
                     "smtp_host": "smtp.example.com",
                     "headers": {"Content-Type": "application/json"},
-                    "auth": {"provider": {"API_KEY": PUT_BACK, "region": "eu"}},
+                    "vendor": {"provider": {"API_KEY": PUT_BACK, "region": "eu"}},
                     "brokers": [{"host": "kafka-1", "sasl_password": PUT_BACK}],
                     "routes": [[{"headers": {"X-Token": PUT_BACK, "Accept": "*/*"}}]]
                 }},
-                {"id": "in-2", "configuration": {"auth": {"provider": {"API_KEY": PUT_BACK}}}},
+                {"id": "in-2", "configuration": {"vendor": {"provider": {"API_KEY": PUT_BACK}}}},
                 {"id": "in-3", "configuration": {
                     "headers": {"X-Custom": {"token": PUT_BACK, "region": "eu"}, "X-List": [{"api_key": PUT_BACK}]},
                     "pinned_destination": {"url": "kafka-1:9092"},
@@ -11227,9 +11324,9 @@ mod integrations_tests {
                     "configuration.headers.X-Session".to_owned(),
                 ],
                 vec![
-                    "configuration.auth.provider.API_KEY".to_owned(),
                     "configuration.brokers.sasl_password".to_owned(),
                     "configuration.routes.headers.X-Token".to_owned(),
+                    "configuration.vendor.provider.API_KEY".to_owned(),
                     "configuration.headers.X-Custom.token".to_owned(),
                     "configuration.headers.X-List.api_key".to_owned(),
                     "configuration.options.headers.X-Api-Key".to_owned(),
@@ -11238,10 +11335,10 @@ mod integrations_tests {
                     "configuration.options.pinned_destination.password".to_owned(),
                 ],
                 vec![
-                    "'configuration.auth.provider.API_KEY' of in-1".to_owned(),
                     "'configuration.brokers.sasl_password' of in-1".to_owned(),
                     "'configuration.routes.headers.X-Token' of in-1".to_owned(),
-                    "'configuration.auth.provider.API_KEY' of in-2".to_owned(),
+                    "'configuration.vendor.provider.API_KEY' of in-1".to_owned(),
+                    "'configuration.vendor.provider.API_KEY' of in-2".to_owned(),
                     "'configuration.headers.X-Custom.token' of in-3".to_owned(),
                     "'configuration.headers.X-List.api_key' of in-3".to_owned(),
                     "'configuration.options.headers.X-Api-Key' of in-3".to_owned(),
@@ -11351,7 +11448,20 @@ mod integrations_tests {
             "mailto": "mailto:ops@example.com",
             "contact": "ops@example.com",
             "proxy": "http://:@proxy.example.com:3128",
-            "tls": {"passphrase": "${TLS_PASSPHRASE}", "private_key_pem": "", "certificate_pem": "-----BEGIN CERTIFICATE-----", "ca_pem": "-----BEGIN CERTIFICATE-----"}
+            "tls": {"passphrase": "${TLS_PASSPHRASE}", "private_key_pem": "", "certificate_pem": "-----BEGIN CERTIFICATE-----", "ca_pem": "-----BEGIN CERTIFICATE-----"},
+            "public_key": "ssh-ed25519 AAAA",
+            "public_key_pem": "-----BEGIN PUBLIC KEY-----",
+            "publicKey": "pk-0",
+            "publicKeys": ["pk-1"],
+            "partition_key": "user_id",
+            "partition_key_v2": "tenant_id",
+            "routing_key": "alerts.high",
+            "prompt_cache_key": "agent-1",
+            "keyword": "deploy",
+            "monkey": "george",
+            "key_id": "kid-1",
+            "auth_type": "sasl",
+            "certificate_pem": "-----BEGIN CERTIFICATE-----"
         });
         let mut value = json!({"id": "in-1", "configuration": configuration});
 
@@ -11401,7 +11511,25 @@ mod integrations_tests {
             "auth": "user:pass",
             "cookie": "session=1",
             "connection_string": "Server=db;User Id=app",
-            "nested": {"Cookies": ["c-1"], "SIGNING_KEYS": [["k-6"], {"kid": "k-7"}]}
+            "nested": {"Cookies": ["c-1"], "SIGNING_KEYS": [["k-6"], {"kid": "k-7"}]},
+            "passphrases": ["p-2"],
+            "keys": ["k-8"],
+            "pass": "p-3",
+            "primaryKey": "k-9",
+            "hash_key": "k-10",
+            "message_key": "k-11",
+            "object_key": "k-12",
+            "lookup_key": "k-13",
+            "HMACKey": "k-14",
+            "TLSKey": "k-15",
+            "SSHKey": "k-16",
+            "AESKey": "k-17",
+            "jwt_secret_base64": "c2VjcmV0",
+            "signing_key_v2": "k-18",
+            "hmac_key_hex": "0a1b",
+            "token_2": "t-3",
+            "public_key_passphrase": "p-4",
+            "public_jwt": "eyJ0"
         }));
 
         assert_eq!(
@@ -11424,11 +11552,42 @@ mod integrations_tests {
                 "auth": PUT_BACK,
                 "cookie": PUT_BACK,
                 "connection_string": PUT_BACK,
-                "nested": {"Cookies": [PUT_BACK], "SIGNING_KEYS": [[PUT_BACK], {"kid": "k-7"}]}
+                "nested": {"Cookies": [PUT_BACK], "SIGNING_KEYS": [[PUT_BACK], {"kid": PUT_BACK}]},
+                "passphrases": [PUT_BACK],
+                "keys": [PUT_BACK],
+                "pass": PUT_BACK,
+                "primaryKey": PUT_BACK,
+                "hash_key": PUT_BACK,
+                "message_key": PUT_BACK,
+                "object_key": PUT_BACK,
+                "lookup_key": PUT_BACK,
+                "HMACKey": PUT_BACK,
+                "TLSKey": PUT_BACK,
+                "SSHKey": PUT_BACK,
+                "AESKey": PUT_BACK,
+                "jwt_secret_base64": PUT_BACK,
+                "signing_key_v2": PUT_BACK,
+                "hmac_key_hex": PUT_BACK,
+                "token_2": PUT_BACK,
+                "public_key_passphrase": PUT_BACK,
+                "public_jwt": PUT_BACK
             })
         );
         assert!(hidden.removed.is_empty(), "{hidden:?}");
         assert!(all_returned(&hidden), "{hidden:?}");
+    }
+
+    #[test]
+    fn key_parts_split_an_acronym_before_a_word_and_meaningful_parts_drop_how_the_value_is_written() {
+        assert_eq!(key_parts("HMACKey"), ["hmac", "key"]);
+        assert_eq!(key_parts("signingKeyV2"), ["signing", "key", "v2"]);
+        assert_eq!(key_parts("SIGNING_KEYS"), ["signing", "keys"]);
+        assert_eq!(key_parts("X-Api-Key"), ["x", "api", "key"]);
+        assert_eq!(meaningful_key_parts("signing_key_v2"), ["signing", "key"]);
+        assert_eq!(meaningful_key_parts("jwt_secret_base64_2"), ["jwt", "secret"]);
+        assert_eq!(meaningful_key_parts("private_key_pem"), ["private", "key"]);
+        assert_eq!(meaningful_key_parts("v2"), ["v2"]);
+        assert_eq!(meaningful_key_parts("version"), ["version"]);
     }
 
     #[test]
@@ -11441,6 +11600,8 @@ mod integrations_tests {
             "basic YWxhZGRpbjpvcGVu",
             "Server=db;User Id=app;Password=hunter2",
             "Data Source=db; PWD = hunter2",
+            "host=db user=app password=hunter2",
+            "host=db\tuser=app\npassword = hunter2",
             "jdbc:sqlserver://db:1433;user=app;password=hunter2",
             "https://hooks.example.com/in?token=abc",
             "https://store.example.com/blob?sv=2024&sig=abc%3D",
@@ -11493,6 +11654,7 @@ mod integrations_tests {
             "endpoint": "https://hooks.example.com/in?to=ops@example.com&page=2",
             "broker_url": "jdbc:postgresql://${DB_USER}:${DB_PASSWORD}@db/app",
             "dsn": "Server=db;Password=${DB_PASSWORD}",
+            "libpq": "host=db user=app password=${DB_PASSWORD} sslmode=require",
             "note": "Bearer ${TOKEN}",
             "plan": "basic",
             "query": "https://hooks.example.com/in?token=${TOKEN}&sig="
@@ -11505,26 +11667,44 @@ mod integrations_tests {
     }
 
     #[test]
-    fn a_nested_number_under_an_agent_stream_credential_key_is_masked_and_named_in_the_note() {
+    fn a_number_under_a_credential_looking_key_is_masked_unless_its_key_counts_things() {
         let (configuration, hidden) = hide_configuration(json!({
             "require_authorization": true,
-            "options": {"password": 1234, "api_key": [5678, true], "token": false},
-            "authorization": {"password": 1234},
-            "nested": {"max_tokens": 1000}
+            "smtp_pass": 123456,
+            "db_pwd": 1234,
+            "passphrase": 987654,
+            "passwords": [1234, true],
+            "max_tokens": 1000,
+            "keys": 3,
+            "options": {"password": 1234, "api_key": [5678, true], "token": false, "maxTokens": 5},
+            "authorization": {"password": 1234}
         }));
 
         assert_eq!(
             configuration,
             json!({
                 "require_authorization": true,
-                "options": {"password": PUT_BACK, "api_key": [PUT_BACK, true], "token": false},
-                "authorization": {"password": PUT_BACK},
-                "nested": {"max_tokens": 1000}
+                "smtp_pass": PUT_BACK,
+                "db_pwd": PUT_BACK,
+                "passphrase": PUT_BACK,
+                "passwords": [PUT_BACK, true],
+                "max_tokens": 1000,
+                "keys": 3,
+                "options": {"password": PUT_BACK, "api_key": [PUT_BACK, true], "token": false, "maxTokens": 5},
+                "authorization": {"password": PUT_BACK}
             })
         );
         assert_eq!(
             hidden.masked,
-            ["configuration.authorization.password", "configuration.options.password", "configuration.options.api_key"],
+            [
+                "configuration.db_pwd",
+                "configuration.passphrase",
+                "configuration.smtp_pass",
+                "configuration.authorization.password",
+                "configuration.options.password",
+                "configuration.options.api_key",
+                "configuration.passwords",
+            ],
             "{hidden:?}"
         );
         let note = hidden
@@ -11540,23 +11720,21 @@ mod integrations_tests {
     }
 
     #[test]
-    fn a_credential_looking_key_name_alone_masks_only_strings_and_searches_the_objects_under_it() {
+    fn every_string_and_number_under_a_credential_looking_key_is_masked_apart_from_descriptions_and_references() {
         let (configuration, hidden) = hide_configuration(json!({
             "require_authorization": true,
             "authorization": {"token_secret_id": "token-ref", "type": "bearer", "token": "t-1"},
-            "max_tokens": 1000,
             "tokens": ["t-2", 3, false, null],
-            "public_key": "ssh-ed25519 AAAA",
-            "public_key_pem": "-----BEGIN PUBLIC KEY-----",
-            "publicKeys": ["pk-1"],
-            "partition_key": "user_id",
-            "routing_key": "alerts.high",
-            "prompt_cache_key": "agent-1",
-            "keyword": "deploy",
-            "monkey": "george",
-            "key_id": "kid-1",
             "api_key": 42,
-            "signing_secret": {"rotated": true}
+            "signing_secret": {"rotated": true},
+            "x": {
+                "api_key": {"header": "X-Key", "value": "sk_live_1"},
+                "authorization": {"type": "basic", "value": "dXNlcjpwYXNz", "scheme": "Bearer abc"},
+                "client_credential": {"value": "c-1", "enabled": true, "expires_at": null},
+                "api_keys": [{"value": "a-1", "name": "primary"}],
+                "auth": {"region": "eu", "port": 443, "nested": [{"Type": "hmac"}], "token": "${TOKEN}", "label": ""},
+                "headers": {"Authorization": {"value": "abc", "type": "basic"}, "X-Api-Key": 5, "Accept": "*/*"}
+            }
         }));
 
         assert_eq!(
@@ -11564,21 +11742,57 @@ mod integrations_tests {
             json!({
                 "require_authorization": true,
                 "authorization": {"token_secret_id": "token-ref", "type": "bearer", "token": PUT_BACK},
-                "max_tokens": 1000,
                 "tokens": [PUT_BACK, 3, false, null],
-                "public_key": "ssh-ed25519 AAAA",
-                "public_key_pem": "-----BEGIN PUBLIC KEY-----",
-                "publicKeys": ["pk-1"],
-                "partition_key": "user_id",
-                "routing_key": "alerts.high",
-                "prompt_cache_key": "agent-1",
-                "keyword": "deploy",
-                "monkey": "george",
-                "key_id": "kid-1"
+                "x": {
+                    "api_key": {"header": "X-Key", "value": PUT_BACK},
+                    "authorization": {"type": "basic", "value": PUT_BACK, "scheme": PUT_BACK},
+                    "client_credential": {"value": PUT_BACK, "enabled": true, "expires_at": null},
+                    "api_keys": [{"value": PUT_BACK, "name": "primary"}],
+                    "auth": {"region": PUT_BACK, "port": PUT_BACK, "nested": [{"Type": "hmac"}], "token": "${TOKEN}", "label": ""},
+                    "headers": {"Authorization": {"value": PUT_BACK, "type": "basic"}, "X-Api-Key": PUT_BACK, "Accept": "*/*"}
+                }
             })
         );
         assert_eq!(hidden.removed, ["configuration.api_key", "configuration.signing_secret"], "{hidden:?}");
-        assert_eq!(hidden.masked, ["configuration.authorization.token", "configuration.tokens"], "{hidden:?}");
+        assert_eq!(
+            hidden.masked,
+            [
+                "configuration.authorization.token",
+                "configuration.tokens",
+                "configuration.x.headers.X-Api-Key",
+                "configuration.x.headers.Authorization.value",
+                "configuration.x.api_key.value",
+                "configuration.x.api_keys.value",
+                "configuration.x.auth.port",
+                "configuration.x.auth.region",
+                "configuration.x.authorization.scheme",
+                "configuration.x.authorization.value",
+                "configuration.x.client_credential.value",
+            ],
+            "{hidden:?}"
+        );
+        assert!(all_returned(&hidden), "{hidden:?}");
+        assert_eq!(
+            agent_stream_read_back(&["configuration", "x", "headers", "Authorization", "value"]),
+            ReadBack::Returned
+        );
+    }
+
+    #[test]
+    fn a_credential_object_at_the_top_level_is_still_removed_whole() {
+        let (configuration, hidden) = hide_configuration(json!({
+            "client_secret": {"type": "basic", "value": "s-1"},
+            "auth_token": [{"value": "t-1"}],
+            "headers": {"Authorization": {"type": "bearer", "value": "t-2"}}
+        }));
+
+        assert_eq!(configuration, json!({"headers": {}}));
+        assert_eq!(
+            hidden.removed,
+            ["configuration.auth_token", "configuration.client_secret", "configuration.headers.Authorization"],
+            "{hidden:?}"
+        );
+        assert!(hidden.masked.is_empty(), "{hidden:?}");
     }
 
     #[test]
@@ -11854,7 +12068,7 @@ mod integrations_tests {
     #[cfg(feature = "agent-stream")]
     #[tokio::test]
     async fn agent_stream_integration_answers_mask_a_nested_credential() {
-        let body = r#"{"id":"in-1","configuration":{"auth":{"API_KEY":"k-1","region":"eu"}}}"#;
+        let body = r#"{"id":"in-1","configuration":{"provider":{"API_KEY":"k-1","region":"eu"}}}"#;
         let (host, _) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
         let client = GatewayClient::for_agent_stream(host, "aspat_test").expect("client");
 
@@ -11862,7 +12076,7 @@ mod integrations_tests {
             .await
             .expect("get");
 
-        assert_eq!(value, json!({"id": "in-1", "configuration": {"auth": {"API_KEY": PUT_BACK, "region": "eu"}}}));
+        assert_eq!(value, json!({"id": "in-1", "configuration": {"provider": {"API_KEY": PUT_BACK, "region": "eu"}}}));
     }
 
     /// The long help of `command`, as `--help` prints it at 100 columns, up
