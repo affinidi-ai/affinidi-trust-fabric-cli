@@ -205,8 +205,9 @@ pub enum ProviderCommand {
     /// disabled in the catalog, and about a plain http --base-url, to which
     /// Agent Stream would send the API key unencrypted.
     ///
-    /// On a surface already on the provider, its other provider settings and
-    /// its `pipe_type.endpoint_path` are kept. Moving a surface to another
+    /// On a surface already on the provider, whatever the case of its
+    /// `provider_type`, its other provider settings and its
+    /// `pipe_type.endpoint_path` are kept. Moving a surface to another
     /// provider keeps only `temperature`, `max_tokens`, `top_p`,
     /// `frequency_penalty`, and `presence_penalty`, and drops the rest, such
     /// as a base URL or an organization id, which belong to the provider it

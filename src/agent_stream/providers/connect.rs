@@ -245,8 +245,10 @@ struct Target {
 
 impl Target {
     /// The surface `before` with its provider settings pointing at this
-    /// target. A surface already on the provider keeps its other provider
-    /// settings and its `pipe_type.endpoint_path`. One on another provider
+    /// target. A surface already on the provider, whose `provider_type` Agent
+    /// Stream matches to it in any case, keeps its other provider settings and
+    /// its `pipe_type.endpoint_path`, and gets the catalog's spelling of the
+    /// id. One on another provider
     /// keeps only [`SHARED_SETTINGS`]. Its `endpoint_path`, which Agent Stream
     /// adds to the base URL for a provider that [`appends_path`], becomes the
     /// new provider's default from [`default_endpoint_path`], or is removed,
@@ -275,7 +277,7 @@ impl Target {
         let same_provider = current
             .and_then(|settings| settings.get("provider_type"))
             .and_then(Value::as_str)
-            == Some(self.provider.as_str());
+            .is_some_and(|stored| stored.eq_ignore_ascii_case(&self.provider));
         let model = self.model(surface_id, current, same_provider)?;
         let mut settings = match current {
             Some(settings) if same_provider => settings.clone(),
@@ -604,6 +606,11 @@ mod tests {
     const ON_OPENAI: &str = r#"{"id":"s-1","name":"Chat","status":"enabled","updated_at":"2026-11-01T00:00:00Z",
         "pipe_type":{"type":"llm","endpoint_path":"/v1/responses","provider":{"provider_type":"openai","model":"gpt-4o-mini",
         "api_key_secret":"openai-key","organization_id":"org-1","base_url":"https://proxy.example.com"}}}"#;
+    /// [`ON_OPENAI`] with its provider id in another case, which Agent Stream
+    /// accepts and stores as written.
+    const ON_OPENAI_MIXED_CASE: &str = r#"{"id":"s-1","name":"Chat","status":"enabled","updated_at":"2026-11-01T00:00:00Z",
+        "pipe_type":{"type":"llm","endpoint_path":"/v1/responses","provider":{"provider_type":"OpenAI","model":"gpt-4o-mini",
+        "api_key_secret":"openai-key","organization_id":"org-1","base_url":"https://proxy.example.com"}}}"#;
     const ON_OPENAI_LATER: &str = r#"{"id":"s-1","name":"Chat 2","status":"enabled","updated_at":"2026-11-02T00:00:00Z",
         "pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-4o-mini",
         "api_key_secret":"openai-key"}}}"#;
@@ -838,6 +845,22 @@ mod tests {
         assert_eq!(super::default_endpoint_path(&entry("", json!([chat("/chat", true)]))), Some("/chat".to_owned()));
         assert_eq!(super::default_endpoint_path(&entry("/v1", json!([]))), None);
         assert_eq!(super::default_endpoint_path(&json!({"enum_value": "p"})), None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_stored_in_another_case_is_the_same_provider() {
+        let (result, requests) =
+            connect(&["openai", "--surface", "s-1", "--secret", "openai-key-2"], connecting(ON_OPENAI_MIXED_CASE))
+                .await;
+        result.unwrap();
+        let sent = saved_surface(&requests);
+        assert_eq!(
+            sent["pipe_type"]["provider"],
+            json!({"provider_type":"openai","model":"gpt-4o-mini","api_key_secret":"openai-key-2",
+                   "organization_id":"org-1","base_url":"https://proxy.example.com"}),
+            "only the secret and the id's case change"
+        );
+        assert_eq!(sent["pipe_type"]["endpoint_path"], "/v1/responses");
     }
 
     #[tokio::test]
