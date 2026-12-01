@@ -2546,6 +2546,16 @@ mod tests {
         let text = error.to_string();
         assert!(text.starts_with("Agent Stream did not accept the access token"), "{text}");
         assert!(!text.contains("current_owner_authorization"), "{text}");
+
+        let error = product_error(
+            Product::AgentGateway,
+            Credential::SessionToken,
+            Route::Other,
+            StatusCode::UNAUTHORIZED,
+            body,
+            &[],
+        );
+        assert_eq!(error.to_string(), "gateway rejected the bearer token: Current owner authorization rejected");
     }
 
     #[test]
