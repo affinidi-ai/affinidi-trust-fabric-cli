@@ -134,8 +134,11 @@ pub enum ProviderCommand {
     ///
     /// A built-in provider is deleted on its own. A custom provider is removed
     /// by sending the custom catalog without it, as `providers update` does.
-    /// Deleting a custom provider stops the surfaces that use it. Deleting a built-in one leaves its surfaces
-    /// working, since Agent Stream supports those providers itself, but
+    /// Deleting a custom provider stops the surfaces that use it, except a
+    /// custom entry Agent Stream ignores because a built-in provider has its id
+    /// in another case: deleting that one stops nothing. Deleting a built-in
+    /// one leaves its surfaces working, since Agent Stream supports those
+    /// providers itself, but
     /// without the catalog's prices and model switches, until the next
     /// catalog refresh brings the provider back. A custom entry Agent Stream
     /// refuses blocks every custom save, deletes of other custom providers

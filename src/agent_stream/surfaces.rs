@@ -245,16 +245,17 @@ pub enum SurfaceCommand {
     /// The surface stops serving at once. Agent Stream keeps its record,
     /// marked deleted, so usage already counted against it still resolves:
     /// `get` still returns it, `list` leaves it out, and its id can't be used
-    /// again. The delete also removes the surface's API keys, its usage and
-    /// operational metrics, and its drift data (dimension series, baseline,
-    /// captured sessions, and run history), and moves its governance records
-    /// to an archive.
+    /// again. The delete also removes the surface's usage and operational
+    /// metrics and its drift data (dimension series, baseline, captured
+    /// sessions, and run history), moves its governance records to an archive,
+    /// and deletes its API keys, unless Agent Stream also holds an Agent
+    /// Surface with the same id, which keeps them.
     ///
     /// The command asks for confirmation first unless you pass --yes. The
     /// question names the surface and how many of its API keys your login can
-    /// list; every key of the surface is deleted, including ones your login
-    /// can't see. Without a terminal the command refuses before sending
-    /// anything unless --yes is given.
+    /// list; the delete also removes keys your login can't see. Without a
+    /// terminal the command refuses before sending anything unless --yes is
+    /// given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// ID of the surface (see `fabric agent-stream surfaces list`).
@@ -627,8 +628,9 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
 /// The question `surfaces delete` asks: the surface, by name when it has one,
 /// and what Agent Stream deletes with it, with the number of its API keys the
 /// login can list. Agent Stream filters that list by the login's scope but
-/// deletes every key of the surface, so the keys are named even when the
-/// login lists none, and the number is left out when the list can't be read.
+/// deletes every key of the surface, unless an Agent Surface has the same id,
+/// so the keys are named even when the login lists none, and the number is
+/// left out when the list can't be read.
 async fn delete_question(
     client: &GatewayClient,
     path: &str,

@@ -126,7 +126,7 @@ fabric agent-stream providers get acme-llm > provider.json
 fabric agent-stream providers delete acme-llm
 ```
 
-- A custom provider is removed by sending the custom catalog without it. Surfaces that use it stop working.
+- A custom provider is removed by sending the custom catalog without it. Surfaces that use it stop working, except for a custom entry Agent Stream ignores because a built-in provider has its id in another case: deleting that one stops nothing, and clears its block on custom saves.
 - A built-in provider is deleted on its own. Agent Stream supports those providers itself, so surfaces on it keep working, but without the catalog's prices and model switches, until the next catalog refresh brings the provider back.
 - `--output json` prints `{"deleted": "<id>"}` for either store.
 - The command asks before it deletes, and the question says whether the provider is built-in or custom and what that does to its surfaces. Only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything.

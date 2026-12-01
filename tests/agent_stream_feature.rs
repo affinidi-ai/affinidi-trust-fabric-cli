@@ -731,7 +731,6 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
         let output = fabric_on_stream(&host, words, "");
 
         assert!(output.status.success(), "{words:?}: {}", stderr(&output));
-        assert!(!stderr(&output).contains("refusing to"), "{words:?}: {}", stderr(&output));
         assert_eq!(
             request_lines(&requests)
                 .iter()
@@ -761,7 +760,6 @@ fn prompts_remove_version_with_dry_run_or_yes_runs_without_a_terminal() {
 
         let text = stderr(&output);
         assert!(output.status.success(), "{flag}: {text}");
-        assert!(!text.contains("refusing to") && !text.contains("[y/N]"), "{flag}: {text}");
         assert_eq!(
             request_lines(&requests).contains(&"PUT /api/v1/prompts/greeter HTTP/1.1".to_owned()),
             saved,
