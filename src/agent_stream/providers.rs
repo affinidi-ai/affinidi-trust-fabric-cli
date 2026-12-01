@@ -207,7 +207,9 @@ pub enum ProviderCommand {
     ///
     /// On a surface already on the provider, whatever the case of its
     /// `provider_type`, its other provider settings and its
-    /// `pipe_type.endpoint_path` are kept. Moving a surface to another
+    /// `pipe_type.endpoint_path` are kept, and `provider_type` is saved in
+    /// the catalog's spelling, so a surface saved as `OpenAI` becomes
+    /// `openai` and the changes list `provider_type`. Moving a surface to another
     /// provider keeps only `temperature`, `max_tokens`, `top_p`,
     /// `frequency_penalty`, and `presence_penalty`, and drops the rest, such
     /// as a base URL or an organization id, which belong to the provider it
