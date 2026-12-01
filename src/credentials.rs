@@ -70,22 +70,36 @@ fn keyring_service(product: Product) -> &'static str {
 /// from the config file while deleting its keyring entries failed with
 /// `error`: its token and bound host may still be in the keyring, and how to
 /// delete both entries with the operating system's own tool, since `config
-/// remove` refuses a name that is no longer in the file.
+/// remove` refuses a name that is no longer in the file. The example command
+/// is left out when the name had to be cleaned for the terminal, since it
+/// would then name another entry.
 pub fn keyring_entries_left_warning(
     product: Product,
     connection: &str,
     error: &anyhow::Error,
 ) -> String {
     let service = keyring_service(product);
-    let connection = crate::client::sanitize_whole(connection);
-    let bound_host = bound_host_key(&connection);
+    let shown = crate::client::sanitize_whole(connection);
     let reason = crate::client::sanitize_for_terminal(&error.root_cause().to_string());
+    let how = if shown == connection {
+        delete_entry_how(service, connection, &bound_host_key(connection)).unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
-        "warning: '{connection}' was removed from the config file, but its token could not be deleted from the OS \
+        "warning: '{shown}' was removed from the config file, but its token could not be deleted from the OS \
          keyring ({reason}), so the token may still be stored there. To delete it, remove the entries for service \
-         '{service}' with the accounts '{connection}' and '{bound_host}'{}",
-        delete_entry_how(service, &connection, &bound_host)
+         '{service}' with the accounts '{shown}' and '{}'{how}",
+        bound_host_key(&shown)
     )
+}
+
+/// `value` as one POSIX shell word: in single quotes, with each single quote
+/// in it closed, escaped and reopened, so a pasted command never runs part
+/// of a connection name.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 /// How to delete the keyring entries `account` and `bound_host` of `service`
@@ -95,11 +109,12 @@ fn delete_entry_how(
     service: &str,
     account: &str,
     bound_host: &str,
-) -> String {
-    format!(
-        ", for example: security delete-generic-password -s '{service}' -a '{account}'; security \
-         delete-generic-password -s '{service}' -a '{bound_host}'"
-    )
+) -> Option<String> {
+    let [service, account, bound_host] = [service, account, bound_host].map(shell_word);
+    Some(format!(
+        ", for example: security delete-generic-password -s {service} -a {account}; security \
+         delete-generic-password -s {service} -a {bound_host}"
+    ))
 }
 
 /// How to delete the keyring entries `account` and `bound_host` of `service`
@@ -109,21 +124,31 @@ fn delete_entry_how(
     service: &str,
     account: &str,
     bound_host: &str,
-) -> String {
-    format!(
-        ", for example: secret-tool clear service '{service}' username '{account}'; secret-tool clear service \
-         '{service}' username '{bound_host}'"
-    )
+) -> Option<String> {
+    let [service, account, bound_host] = [service, account, bound_host].map(shell_word);
+    Some(format!(
+        ", for example: secret-tool clear service {service} username {account}; secret-tool clear service \
+         {service} username {bound_host}"
+    ))
 }
 
-/// Windows Credential Manager names an entry `<account>.<service>`.
+/// How to delete the keyring entries `account` and `bound_host` of `service`
+/// with the Windows tool, which names an entry `<account>.<service>`. `cmd`
+/// has no quoting that makes every character literal, so there is no example
+/// for a name with anything but letters, digits and `-_.#@/+:=`.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn delete_entry_how(
     service: &str,
     account: &str,
     bound_host: &str,
-) -> String {
-    format!(", for example: cmdkey /delete:{account}.{service} and cmdkey /delete:{bound_host}.{service}")
+) -> Option<String> {
+    let plain = |value: &str| {
+        value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.#@/+:=".contains(c))
+    };
+    (plain(service) && plain(account) && plain(bound_host))
+        .then(|| format!(", for example: cmdkey /delete:{account}.{service} and cmdkey /delete:{bound_host}.{service}"))
 }
 
 /// Account key the bound host of `connection` is kept under, next to its token.
@@ -609,6 +634,32 @@ mod tests {
             keyring_entries_left_warning(Product::AgentGateway, "prod", &error)
                 .contains("service 'affinidi-trust-fabric-cli' "),
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_quote_in_a_connection_name_stays_inside_the_suggested_command() {
+        let error = anyhow::anyhow!("no keychain");
+
+        let text = keyring_entries_left_warning(Product::AgentStream, "o'x; touch pwned", &error);
+
+        assert!(text.contains(r"'o'\''x; touch pwned'"), "{text}");
+        assert!(text.contains(r"'o'\''x; touch pwned#bound-host'"), "{text}");
+        let command = &text[text
+            .find("for example")
+            .expect("a command")..];
+        assert!(!command.contains("'o'x;"), "{text}");
+    }
+
+    #[test]
+    fn a_connection_name_cleaned_for_the_terminal_gets_no_example_command() {
+        let error = anyhow::anyhow!("no keychain");
+
+        let text = keyring_entries_left_warning(Product::AgentStream, "prod\u{1b}[2J", &error);
+
+        assert!(!text.contains("for example"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("service 'affinidi-trust-fabric-cli/agent-stream'"), "{text}");
     }
 
     #[test]

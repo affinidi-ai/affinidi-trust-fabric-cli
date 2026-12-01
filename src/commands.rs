@@ -4060,9 +4060,11 @@ pub(crate) fn remove_connection(
                 .connection_noun()
         );
     }
-    let keyring = credentials
-        .delete_token(name)
-        .and_then(|()| credentials.delete_bound_host(name));
+    // Both entries are tried, so a failed token delete never leaves the bound
+    // host behind as well.
+    let token = credentials.delete_token(name);
+    let bound_host = credentials.delete_bound_host(name);
+    let keyring = token.and(bound_host);
     config
         .connections
         .remove(name);
@@ -22162,8 +22164,10 @@ mod tests {
             .insert("staging".to_owned(), Connection::new("https://staging.example".to_owned()));
         config.save_to(&path).unwrap();
 
-        remove_connection(&mut config, &UnreachableCredentials::default(), "prod", &path).expect("local removal");
+        let credentials = UnreachableCredentials::default();
+        remove_connection(&mut config, &credentials, "prod", &path).expect("local removal");
 
+        assert_eq!(credentials.calls(), 2, "the bound host is tried even after the token delete failed");
         let saved = Config::load_from(&path).unwrap();
         assert!(
             !saved
