@@ -515,6 +515,9 @@ async fn run_with(
                 .read(&client, &args.id)
                 .await?;
             let after = without_version(&before, args.version)?;
+            // Checked here too, before the question, so a template Agent
+            // Stream would refuse is refused without asking.
+            check_template(&after, Some(&before))?;
             let question = async {
                 format!(
                     "Remove version {} of prompt template {}? Agent Stream keeps no copy of it.",
@@ -1972,6 +1975,32 @@ mod tests {
             assert_eq!(prompter.questions.len(), asked, "{words:?}");
             assert_eq!(start_lines(&requests).contains(&PUT_LINE.to_owned()), saved, "{words:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_leaves_a_template_agent_stream_refuses_is_refused_before_the_question() {
+        let stored = r#"{"id":"greeter","name":"Greeter","status":"enabled","default_version":1,
+            "versions":[{"version":1,"messages":[{"role":"","content":"Hi"}]},
+                        {"version":2,"messages":[{"role":"system","content":"Hello"}]}],
+            "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) = run_prompts_answering(
+            &["prompts", "remove-version", "greeter", "2"],
+            vec![("GET /api/v1/prompts/greeter", "HTTP/1.1 200 OK", stored), PUT_OK],
+            &mut prompter,
+        )
+        .await;
+
+        let error = result.expect_err("version 1 has a message with a blank role");
+        assert!(
+            error
+                .to_string()
+                .contains("needs a `role`"),
+            "{error:#}"
+        );
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), [GET_LINE]);
     }
 
     #[tokio::test]

@@ -1176,6 +1176,14 @@ async fn edit_custom(
     before: &Value,
     edit: impl FnOnce(&mut Vec<Value>),
 ) -> Result<Value> {
+    save_custom(client, id, before, edited_custom(before, edit)).await
+}
+
+/// The custom catalog `before` with `edit` applied to its providers.
+fn edited_custom(
+    before: &Value,
+    edit: impl FnOnce(&mut Vec<Value>),
+) -> Value {
     let mut after = before.clone();
     if let Some(providers) = after
         .get_mut("providers")
@@ -1183,7 +1191,7 @@ async fn edit_custom(
     {
         edit(providers);
     }
-    save_custom(client, id, before, after).await
+    after
 }
 
 /// Sends `after` as the whole custom catalog, once a fresh read shows the
@@ -1199,17 +1207,7 @@ async fn save_custom(
     after: Value,
 ) -> Result<Value> {
     let built_in = read_built_in(client).await?;
-    let blocking = blocking_entries(&built_in, &after);
-    if !blocking.is_empty() {
-        bail!(
-            "the custom catalog would still hold entries Agent Stream refuses, which block every custom save: {} \
-             (an id that is not 1 to {MAX_ID_LEN} letters, digits, '-', or '_', an id a built-in provider also has \
-             in any case, or two custom ids that differ only in case); delete one whose id differs only in case \
-             with `fabric agent-stream providers delete <id>`, and fix an id that isn't valid, or that exactly \
-             matches a built-in id, in the dashboard's custom catalog",
-            blocking.join(", ")
-        );
-    }
+    refuse_blocking_entries(&built_in, &after)?;
     if &read_custom(client).await? != before {
         bail!(
             "the custom catalog was saved by someone else after it was read, so nothing was saved; run the command \
@@ -1239,6 +1237,26 @@ fn may_have_saved(
         "no answer came back from Agent Stream after the change was sent, so it may have saved it; check with \
          `fabric agent-stream providers get {id}` before running this command again"
     ))
+}
+
+/// Fails when the custom catalog `after` would hold entries Agent Stream
+/// refuses in any save, given the `built_in` providers, naming them.
+fn refuse_blocking_entries(
+    built_in: &[Value],
+    after: &Value,
+) -> Result<()> {
+    let blocking = blocking_entries(built_in, after);
+    if !blocking.is_empty() {
+        bail!(
+            "the custom catalog would still hold entries Agent Stream refuses, which block every custom save: {} \
+             (an id that is not 1 to {MAX_ID_LEN} letters, digits, '-', or '_', an id a built-in provider also has \
+             in any case, or two custom ids that differ only in case); delete one whose id differs only in case \
+             with `fabric agent-stream providers delete <id>`, and fix an id that isn't valid, or that exactly \
+             matches a built-in id, in the dashboard's custom catalog",
+            blocking.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// The entries of the custom catalog `custom` that Agent Stream refuses in
@@ -1296,13 +1314,20 @@ async fn delete(
     prompter: &mut impl Prompter,
 ) -> Result<()> {
     let catalog = Catalog::read(client).await?;
-    let same_built_in = catalog
-        .built_in
+    let built_in = catalog.built_in.clone();
+    let same_built_in = built_in
         .iter()
         .map(enum_value)
         .find(|built_in| built_in.eq_ignore_ascii_case(id))
         .map(str::to_owned);
     let found = catalog.find(id)?;
+    let remove = |providers: &mut Vec<Value>| providers.retain(|provider| enum_value(provider) != id);
+    // A custom delete that the entries left behind would block is refused
+    // before the question, not after a yes. `save_custom` checks again on a
+    // fresh read, for a catalog changed meanwhile.
+    if found.source == Source::Custom {
+        refuse_blocking_entries(&built_in, &edited_custom(&found.custom, remove))?;
+    }
     let question = async { delete_question(client, &found, same_built_in.as_deref(), id) };
     let aborted = format!("Aborted. Provider '{}' was not deleted.", sanitize_whole(id));
     if !ask_first(prompter, yes, "delete", id, question, &aborted).await? {
@@ -1314,10 +1339,7 @@ async fn delete(
             .await
             .map_err(|error| may_have_saved(error, id))?,
         Source::Custom => {
-            edit_custom(client, id, &found.custom, |providers| {
-                providers.retain(|provider| enum_value(provider) != id);
-            })
-            .await?;
+            edit_custom(client, id, &found.custom, remove).await?;
             json!({ "deleted": id })
         }
     };
@@ -2470,6 +2492,24 @@ mod tests {
                  clears its block on custom saves."
             )]
         );
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn a_custom_delete_the_entries_left_behind_would_block_is_refused_before_the_question() {
+        let clashing = r#"{"raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\"},{\"enum_value\":\"OPENAI\",\"name\":\"Copy\"}]}","providers":[]}"#;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) = run_providers_answering(
+            &["providers", "delete", "acme"],
+            vec![GET_BUILT_IN, ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", clashing), PUT_CUSTOM],
+            &mut prompter,
+        )
+        .await;
+
+        let text = error_text(result);
+        assert!(text.contains("block every custom save: 'OPENAI'"), "{text}");
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
         assert_eq!(sent_writes(&requests), 0);
     }
 
