@@ -381,6 +381,38 @@ mod tests {
         assert!(start_lines(&requests).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_transfer_whose_proof_agent_stream_rejects_blames_the_proof_and_not_the_access_token() {
+        let (host, requests) = scripted_agent_stream(vec![(
+            "POST /api/v1/identities/i-1/transfer",
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":"Current owner authorization rejected"}"#,
+        )])
+        .await;
+        let document =
+            json_file(r#"{"new_controller":"did:web:partner.example.com","current_owner_authorization":"x"}"#);
+
+        let error = run_shared(
+            &client(host),
+            SharedCommand::Identities(
+                IdentityCommand::Transfer {
+                    id: "i-1".to_owned(),
+                    file: document.path().to_path_buf(),
+                }
+                .into(),
+            ),
+            Output::Table,
+        )
+        .await
+        .expect_err("Agent Stream rejects the proof");
+
+        let text = error.to_string();
+        assert!(text.starts_with("Agent Stream rejected the transfer's `current_owner_authorization`"), "{text}");
+        assert!(text.contains("`fabric agent-stream identities history <id>`"), "{text}");
+        assert!(!text.contains("log in"), "{text}");
+        assert_eq!(start_lines(&requests), ["POST /api/v1/identities/i-1/transfer HTTP/1.1"]);
+    }
+
     #[test]
     fn get_has_no_reveal_flag_since_agent_stream_never_sends_the_private_key() {
         Cli::try_parse_from(["fabric", "agent-stream", "identities", "get", "i-1"]).expect("get parses");

@@ -642,7 +642,9 @@ enum Credential {
 /// [`gateway_error`] for an answer of `product` to a request that carried
 /// `credential`. The message is the server's own reason when it gave one, else
 /// the status. The body's `code`, when it has one, is kept on the error for
-/// [`response_code`], whatever the message says. Three answers read
+/// [`response_code`], whatever the message says. On both products, a 401
+/// whose `error` is [`TRANSFER_PROOF_REJECTED`] says that the transfer's proof
+/// was refused rather than the token. Three answers read
 /// differently on Agent Stream. A 401, which comes with an empty body, says
 /// what to do next, which depends on whether the request carried an access
 /// token or a session token, whose session Agent Stream ends after a while
@@ -725,6 +727,14 @@ fn product_error(
             }
         });
     let server_said = message.is_some() || !body_is_empty;
+    let transfer_proof_rejected = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_str)
+        == Some(TRANSFER_PROOF_REJECTED);
+    if status == StatusCode::UNAUTHORIZED && transfer_proof_rejected {
+        return coded_error(status, transfer_proof_rejected_message(product, &detail));
+    }
     if status == StatusCode::UNAUTHORIZED {
         return coded_error(
             status,
@@ -801,6 +811,37 @@ fn agent_stream_unauthorized(
         Some(detail) => format!("{message} (Agent Stream said: {detail})"),
         None => message.to_owned(),
     }
+}
+
+/// The `error` both products answer an `identities transfer` with, as a 401,
+/// when the `current_owner_authorization` in the request body does not prove
+/// control of the identity's current key. It is the only 401 that carries this
+/// text: the one for a rejected access or session token has an empty body on
+/// Agent Stream and other wording on Agent Gateway.
+const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
+
+/// What a [`TRANSFER_PROOF_REJECTED`] answer means: the proof in the request
+/// body was refused, while the token the request carried was accepted, since
+/// the handler only runs after it. `detail` is what the server said, already
+/// cleaned. Only Agent Stream's window for `iat` is stated, because Agent
+/// Gateway checks the proof with other code and says why in `detail`.
+fn transfer_proof_rejected_message(
+    product: Product,
+    detail: &str,
+) -> String {
+    let fresh = match product {
+        Product::AgentStream => "an `iat` at most 5 minutes old",
+        Product::AgentGateway => "a fresh `iat`",
+    };
+    format!(
+        "{name} rejected the transfer's `current_owner_authorization`, not the token this command signed in with, \
+         which is still valid: it must be a compact JWS with alg EdDSA, signed by the identity's current key, with a \
+         `kid` naming one of its verification methods and a payload carrying {fresh} and the challenge \
+         `transfer-ownership:<did>:<version-id>:<new-controller>`, where <version-id> is the latest `version_id` that \
+         `{command} identities history <id>` shows ({name} said: {detail})",
+        name = product.name(),
+        command = product.command(),
+    )
 }
 
 /// The reason to report out of a gateway error body. The handlers use two
@@ -2357,6 +2398,70 @@ mod tests {
             "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
              owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"
         );
+    }
+
+    #[test]
+    fn a_rejected_transfer_proof_on_agent_stream_blames_the_proof_and_not_the_token() {
+        let body = br#"{"error":"Current owner authorization rejected"}"#;
+        for credential in [Credential::AccessToken, Credential::SessionToken] {
+            let error = product_error(Product::AgentStream, credential, StatusCode::UNAUTHORIZED, body, &[]);
+
+            assert_eq!(response_status(&error), Some(StatusCode::UNAUTHORIZED));
+            assert_eq!(
+                error.to_string(),
+                "Agent Stream rejected the transfer's `current_owner_authorization`, not the token this command \
+                 signed in with, which is still valid: it must be a compact JWS with alg EdDSA, signed by the \
+                 identity's current key, with a `kid` naming one of its verification methods and a payload carrying \
+                 an `iat` at most 5 minutes old and the challenge `transfer-ownership:<did>:<version-id>:<new-controller>`, \
+                 where <version-id> is the latest `version_id` that `fabric agent-stream identities history <id>` \
+                 shows (Agent Stream said: Current owner authorization rejected)"
+            );
+            assert!(
+                !error
+                    .to_string()
+                    .contains("log in"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_transfer_proof_on_agent_gateway_keeps_the_reason_it_gives() {
+        let body = br#"{"error":"Current owner authorization rejected","details":"challenge mismatch"}"#;
+        let error = product_error(Product::AgentGateway, Credential::SessionToken, StatusCode::UNAUTHORIZED, body, &[]);
+
+        let text = error.to_string();
+        assert!(text.starts_with("Agent Gateway rejected the transfer's `current_owner_authorization`"), "{text}");
+        assert!(text.contains("a fresh `iat`"), "{text}");
+        assert!(text.contains("`fabric agent-gateway identities history <id>`"), "{text}");
+        assert!(
+            text.ends_with("(Agent Gateway said: Current owner authorization rejected: challenge mismatch)"),
+            "{text}"
+        );
+        assert!(!text.contains("bearer token"), "{text}");
+    }
+
+    #[test]
+    fn only_a_401_whose_error_is_the_transfer_rejection_blames_the_proof() {
+        let blames_proof = |product, status, body: &[u8]| {
+            product_error(product, Credential::AccessToken, status, body, &[])
+                .to_string()
+                .contains("current_owner_authorization")
+        };
+
+        assert!(!blames_proof(Product::AgentStream, StatusCode::UNAUTHORIZED, b""));
+        assert!(!blames_proof(Product::AgentStream, StatusCode::UNAUTHORIZED, br#"{"error":"Token revoked"}"#));
+        assert!(!blames_proof(
+            Product::AgentStream,
+            StatusCode::UNAUTHORIZED,
+            br#"{"message":"Current owner authorization rejected by policy"}"#
+        ));
+        assert!(!blames_proof(
+            Product::AgentStream,
+            StatusCode::FORBIDDEN,
+            br#"{"error":"Current owner authorization rejected"}"#
+        ));
+        assert!(!blames_proof(Product::AgentGateway, StatusCode::UNAUTHORIZED, br#"{"error":"Unauthorized"}"#));
     }
 
     #[test]
