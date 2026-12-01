@@ -2214,9 +2214,18 @@ pub(crate) enum SharedCommand {
     Secrets {
         command: SecretCommand,
         reveal: bool,
+        ask_first: bool,
     },
-    Users(UserCommand),
-    Identities(IdentityCommand),
+    Users {
+        command: UserCommand,
+        ask_first: bool,
+    },
+    /// `ask_first` is set for a deactivate or a transfer that must be
+    /// confirmed at a prompt first.
+    Identities {
+        command: IdentityCommand,
+        ask_first: bool,
+    },
     ApiKeys(ApiKeyCommand),
     Policies {
         command: PolicyCommand,
@@ -2229,11 +2238,22 @@ pub(crate) enum SharedCommand {
         command: CrudCommand,
         ask_first: bool,
     },
-    ConnectionPoints(CrudCommand),
-    Mediators(CrudCommand),
+    ConnectionPoints {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    Mediators {
+        command: CrudCommand,
+        ask_first: bool,
+    },
     Settings(SettingsCommand),
     UserSettings(UserSettingsCommand),
-    Terms(TermsCommand),
+    /// `ask_first` is set for a deactivate that must be confirmed at a prompt
+    /// first.
+    Terms {
+        command: TermsCommand,
+        ask_first: bool,
+    },
     Notifications(NotificationCommand),
     /// Agent Stream tracks ownership for other resource kinds than Agent
     /// Gateway, so the kind arrives as its path name rather than as an
@@ -2356,13 +2376,15 @@ impl Prompter for AtTheTerminal {
 
 /// What a shared command that asks first is about to do: the `verb` and `id`
 /// a refusal names, the `action` its question starts with, the `target` the
-/// question describes, and the `aborted` line reported when the answer is no.
+/// question describes, the `warning` that follows the question, if any, and
+/// the `aborted` line reported when the answer is no.
 #[cfg(feature = "agent-stream")]
 struct Confirmation<'a> {
     verb: &'static str,
     id: &'a str,
     action: &'static str,
     target: Target,
+    warning: Option<&'static str>,
     aborted: String,
 }
 
@@ -2371,6 +2393,12 @@ struct Confirmation<'a> {
 enum Target {
     /// One entity, whose name the question reads from this path.
     Entity(String),
+    /// One entity, whose name the question reads from its entry in the list
+    /// at this path, for an entity whose own route answers with content the
+    /// question must not fetch, such as a secret's value.
+    Listed(String),
+    /// The appliance itself: the question names the host only.
+    Appliance,
     /// Every grant of a user hash, with how many there are once
     /// [`Confirmation::with_grant_count`] has counted them, or `None` when
     /// the grant list could not be read.
@@ -2392,7 +2420,27 @@ impl<'a> Confirmation<'a> {
             id,
             action,
             target: Target::Entity(path),
+            warning: None,
             aborted: format!("Aborted. {what} '{}' was not deleted.", sanitize_whole(id)),
+        }
+    }
+
+    /// The confirmation of an identity action that cannot be undone, such as
+    /// a deactivate or a transfer: `verb` names it in a refusal and in the
+    /// `Aborted.` line, as its past participle `done`.
+    fn identity(
+        id: &'a str,
+        verb: &'static str,
+        action: &'static str,
+        done: &str,
+    ) -> Self {
+        Self {
+            verb,
+            id,
+            action,
+            target: Target::Entity(entity_path(IDENTITIES_PATH, id)),
+            warning: Some("This cannot be undone."),
+            aborted: format!("Aborted. Identity '{}' was not {done}.", sanitize_whole(id)),
         }
     }
 
@@ -2412,10 +2460,24 @@ impl<'a> Confirmation<'a> {
         self
     }
 
-    /// The question asked at the prompt, naming the target and the host. When
-    /// the grant list shows no grant of the user hash, the question still
-    /// offers the revoke, since the revoke itself decides what is removed.
+    /// The question asked at the prompt, naming the target and the host, and
+    /// followed by the warning, if any. When the grant list shows no grant of
+    /// the user hash, the question still offers the revoke, since the revoke
+    /// itself decides what is removed.
     async fn question(
+        &self,
+        client: &GatewayClient,
+    ) -> String {
+        let question = self
+            .bare_question(client)
+            .await;
+        match self.warning {
+            Some(warning) => format!("{question} {warning}"),
+            None => question,
+        }
+    }
+
+    async fn bare_question(
         &self,
         client: &GatewayClient,
     ) -> String {
@@ -2423,6 +2485,8 @@ impl<'a> Confirmation<'a> {
         let id = sanitize_whole(self.id);
         match &self.target {
             Target::Entity(path) => format!("{} {}?", self.action, describe_target(client, path, self.id).await),
+            Target::Listed(path) => format!("{} {}?", self.action, describe_listed(client, path, self.id).await),
+            Target::Appliance => format!("{} on {host}?", self.action),
             Target::UserGrants { count: Some(0) } => {
                 format!("The grant list shows no grants of user hash {id} on {host}. Revoke anyway?")
             }
@@ -2518,6 +2582,7 @@ impl SharedCommand {
                 id,
                 action: "Revoke grant",
                 target: Target::Entity(encoded_path(DELEGATION_VAULT_PATH, id)),
+                warning: None,
                 aborted: format!("Aborted. Grant '{}' was not revoked.", sanitize_whole(id)),
             }),
             Self::DelegationVault {
@@ -2528,9 +2593,79 @@ impl SharedCommand {
                 id: user_hash,
                 action: "Revoke every grant of user hash",
                 target: Target::UserGrants { count: None },
+                warning: None,
                 aborted: format!("Aborted. The grants of user hash '{}' were not revoked.", sanitize_whole(user_hash)),
             }),
+            Self::Secrets {
+                command: SecretCommand::Delete { secret },
+                ask_first: true,
+                ..
+            } => Some(Confirmation {
+                target: Target::Listed(SECRETS_PATH.to_owned()),
+                ..Confirmation::delete(secret, "Delete secret", "Secret", String::new())
+            }),
+            Self::Users {
+                command: UserCommand::Delete { user_id },
+                ask_first: true,
+            } => Some(Confirmation::delete(user_id, "Delete user", "User", entity_path(USERS_PATH, user_id))),
+            Self::ConnectionPoints {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                id,
+                "Delete connection point",
+                "Connection point",
+                entity_path(CONNECTION_POINTS_PATH, id),
+            )),
+            Self::Mediators {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(id, "Delete mediator", "Mediator", entity_path(MEDIATORS_PATH, id))),
+            Self::Identities {
+                command: IdentityCommand::Deactivate { id },
+                ask_first: true,
+            } => Some(Confirmation::identity(id, "deactivate", "Deactivate identity", "deactivated")),
+            Self::Identities {
+                command: IdentityCommand::Transfer { id, .. },
+                ask_first: true,
+            } => Some(Confirmation::identity(id, "transfer", "Transfer identity", "transferred")),
+            Self::Terms {
+                command: TermsCommand::Deactivate,
+                ask_first: true,
+            } => Some(Confirmation {
+                verb: "deactivate",
+                id: "customer Terms of Use",
+                action: "Deactivate the published customer Terms of Use",
+                target: Target::Appliance,
+                warning: None,
+                aborted: "Aborted. The customer Terms of Use were not deactivated.".to_owned(),
+            }),
             _ => None,
+        }
+    }
+
+    /// This command, with the secret of a `secrets delete` that asks first
+    /// given by the id [`resolve_id`] finds for the id, secret_id or name
+    /// typed, so the question names the secret that is deleted, and an unknown
+    /// or ambiguous reference is refused before anything is asked. Every other
+    /// command comes back as it is.
+    async fn with_resolved_secret(
+        self,
+        client: &GatewayClient,
+    ) -> Result<Self> {
+        match self {
+            Self::Secrets {
+                command: SecretCommand::Delete { secret },
+                reveal,
+                ask_first: true,
+            } => Ok(Self::Secrets {
+                command: SecretCommand::Delete {
+                    secret: resolve_id(client, &SECRET_LOOKUP, &secret).await?,
+                },
+                reveal,
+                ask_first: true,
+            }),
+            command => Ok(command),
         }
     }
 
@@ -2578,6 +2713,8 @@ async fn run_shared_command(
 ) -> Result<()> {
     let command = command
         .with_resolved_certificate(client)
+        .await?
+        .with_resolved_secret(client)
         .await?;
     if let Some(confirmation) = command.confirmation() {
         let confirmation = confirmation
@@ -2596,17 +2733,17 @@ async fn run_shared_command(
             let value = run_ownership_change(client, change).await?;
             return print_value(&value, output);
         }
-        SharedCommand::Secrets { command, reveal } => Command::Secrets { command, reveal },
-        SharedCommand::Users(command) => Command::Users { command },
-        SharedCommand::Identities(command) => Command::Identities { command },
+        SharedCommand::Secrets { command, reveal, .. } => Command::Secrets { command, reveal },
+        SharedCommand::Users { command, .. } => Command::Users { command },
+        SharedCommand::Identities { command, .. } => Command::Identities { command },
         SharedCommand::ApiKeys(command) => Command::ApiKeys { command },
         SharedCommand::Policies { command, .. } => Command::Policies { command },
         SharedCommand::Connections { command, .. } => Command::Connections { command },
-        SharedCommand::ConnectionPoints(command) => Command::ConnectionPoints { command },
-        SharedCommand::Mediators(command) => Command::Mediators { command },
+        SharedCommand::ConnectionPoints { command, .. } => Command::ConnectionPoints { command },
+        SharedCommand::Mediators { command, .. } => Command::Mediators { command },
         SharedCommand::Settings(command) => Command::Settings { command },
         SharedCommand::UserSettings(command) => Command::UserSettings { command },
-        SharedCommand::Terms(command) => Command::Terms { command },
+        SharedCommand::Terms { command, .. } => Command::Terms { command },
         SharedCommand::Notifications(command) => Command::Notifications { command },
         // The id was resolved before the question was asked, so the delete
         // goes to exactly the certificate the question named.
@@ -2702,12 +2839,12 @@ async fn run_and_print(
             None => return Ok(()),
         },
         Command::Connections { command } => run_crud(client, "/v1/gateways", command).await?,
-        Command::ConnectionPoints { command } => run_crud(client, "/v1/connection-points", command).await?,
+        Command::ConnectionPoints { command } => run_crud(client, CONNECTION_POINTS_PATH, command).await?,
         Command::Policies { command } => run_policies(client, command).await?,
         Command::Issuers { command } => run_crud(client, "/v1/issuers", command).await?,
         Command::Authorities { command } => run_crud(client, "/v1/authorities", command).await?,
         Command::TrustRegistries { command } => run_crud(client, "/v1/trust-registries", command).await?,
-        Command::Mediators { command } => run_crud(client, "/v1/mediators", command).await?,
+        Command::Mediators { command } => run_crud(client, MEDIATORS_PATH, command).await?,
         Command::McpProxies { command } => run_crud(client, "/v1/mcp-proxies", command).await?,
         Command::A2aProxies { command } => run_crud(client, "/v1/a2a-proxies", command).await?,
         Command::StsClients { command } => run_crud(client, "/v1/sts/clients", command).await?,
@@ -4333,7 +4470,7 @@ async fn unverified_recipient_warning(
     user_id: &str,
 ) -> Result<Vec<String>> {
     let Err(error) = client
-        .request(Method::GET, &entity_path("/v1/users", user_id), None)
+        .request(Method::GET, &entity_path(USERS_PATH, user_id), None)
         .await
     else {
         return Ok(Vec::new());
@@ -9374,6 +9511,10 @@ const DELEGATION_VAULT_REVOKE_USER_EXAMPLES: &str = r#"Examples:
 
 const CERTIFICATES_PATH: &str = "/v1/certificates";
 const SECRETS_PATH: &str = "/v1/secrets";
+const USERS_PATH: &str = "/v1/users";
+const IDENTITIES_PATH: &str = "/v1/identities";
+const CONNECTION_POINTS_PATH: &str = "/v1/connection-points";
+const MEDIATORS_PATH: &str = "/v1/mediators";
 const SURFACES_PATH: &str = "/v1/surfaces";
 const DELEGATION_VAULT_PATH: &str = "/v1/delegation-vault";
 const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/credential-providers";
@@ -12878,22 +13019,22 @@ async fn run_users(
     match command {
         UserCommand::List => {
             client
-                .request(Method::GET, "/v1/users", None)
+                .request(Method::GET, USERS_PATH, None)
                 .await
         }
         UserCommand::Get { user_id } => {
             client
-                .request(Method::GET, &entity_path("/v1/users", &user_id), None)
+                .request(Method::GET, &entity_path(USERS_PATH, &user_id), None)
                 .await
         }
         UserCommand::Update { user_id, file } => {
             client
-                .request(Method::PUT, &entity_path("/v1/users", &user_id), Some(read_json(&file)?))
+                .request(Method::PUT, &entity_path(USERS_PATH, &user_id), Some(read_json(&file)?))
                 .await
         }
         UserCommand::Delete { user_id } => {
             client
-                .request(Method::DELETE, &entity_path("/v1/users", &user_id), None)
+                .request(Method::DELETE, &entity_path(USERS_PATH, &user_id), None)
                 .await
         }
     }
@@ -12960,13 +13101,13 @@ async fn run_identities(
     match command {
         IdentityCommand::List => {
             let value = client
-                .request(Method::GET, "/v1/identities", None)
+                .request(Method::GET, IDENTITIES_PATH, None)
                 .await?;
             Ok(unwrap_collection(value, "identities"))
         }
         IdentityCommand::Get { id, reveal } => {
             let mut value = client
-                .request(Method::GET, &entity_path("/v1/identities", &id), None)
+                .request(Method::GET, &entity_path(IDENTITIES_PATH, &id), None)
                 .await?;
             if !reveal && redact_key_pair(&mut value) {
                 eprintln!("{}", hidden_key_pair_note(client.product()));
@@ -12975,7 +13116,7 @@ async fn run_identities(
         }
         IdentityCommand::Create { file } => {
             client
-                .request(Method::POST, "/v1/identities", Some(create_identity_body(client.product(), file.as_deref())?))
+                .request(Method::POST, IDENTITIES_PATH, Some(create_identity_body(client.product(), file.as_deref())?))
                 .await
         }
         IdentityCommand::Update { id, file } => {
@@ -13020,7 +13161,7 @@ async fn run_identities(
         },
         IdentityCommand::Deactivate { id } => {
             client
-                .request(Method::DELETE, &entity_path("/v1/identities", &id), None)
+                .request(Method::DELETE, &entity_path(IDENTITIES_PATH, &id), None)
                 .await
         }
     }
@@ -13032,7 +13173,7 @@ fn identity_action(
     id: &str,
     action: &str,
 ) -> String {
-    format!("{}/{action}", entity_path("/v1/identities", id))
+    format!("{}/{action}", entity_path(IDENTITIES_PATH, id))
 }
 
 /// Reads a request body from `file`, falling back to an empty JSON object.
@@ -14288,12 +14429,12 @@ mod identity_access_tests {
     #[test]
     fn a_user_delete_names_what_happened_to_the_record() {
         assert_eq!(user_delete_line("u-1", &json!({"outcome": "removed"})), "Deleted user 'u-1'");
-        assert_eq!(user_delete_line("u-1", &json!({"outcome": "disabled"})), "Disabled user 'u-1'");
+        assert_eq!(user_delete_line("u-1", &json!({"outcome": "kept"})), "Disabled user 'u-1'");
     }
 
     #[test]
     fn only_an_agent_stream_table_gets_the_kept_user_note() {
-        let kept = json!({"outcome": "disabled"});
+        let kept = json!({"outcome": "kept"});
 
         assert_eq!(
             user_kept_note(Product::AgentStream, Output::Table, &kept),
@@ -15069,17 +15210,52 @@ async fn describe_target(
         .request(Method::GET, path, None)
         .await
         .ok()
-        .and_then(|entity| {
-            ["name", "client_id"]
+        .and_then(|entity| entity_name(&entity));
+    named_on_host(client, name, id)
+}
+
+/// [`describe_target`], reading the name from the entity whose `id` is `id`
+/// in the list at `path` rather than from the entity's own route.
+#[cfg(feature = "agent-stream")]
+async fn describe_listed(
+    client: &GatewayClient,
+    path: &str,
+    id: &str,
+) -> String {
+    let name = client
+        .request(Method::GET, path, None)
+        .await
+        .ok()
+        .and_then(|listed| {
+            listed
+                .as_array()?
                 .iter()
-                .find_map(|key| {
-                    entity
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(sanitize_for_terminal)
-                })
+                .find(|entity| string_field(entity, "id") == Some(id))
+                .and_then(entity_name)
         });
+    named_on_host(client, name, id)
+}
+
+/// The name a prompt shows for an entity: its `name`, `client_id`,
+/// `username` or `did`, the first that is set, made safe for a terminal.
+fn entity_name(entity: &Value) -> Option<String> {
+    ["name", "client_id", "username", "did"]
+        .iter()
+        .find_map(|key| {
+            entity
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(sanitize_for_terminal)
+        })
+}
+
+/// `'name' (id) on host`, or `id on host` without a name.
+fn named_on_host(
+    client: &GatewayClient,
+    name: Option<String>,
+    id: &str,
+) -> String {
     let id = sanitize_whole(id);
     let host = sanitize_for_terminal(client.host());
     match name {
@@ -19349,8 +19525,8 @@ fn delete_confirmation(command: &Command) -> Option<String> {
 
 /// The line `users delete` prints in table mode. Agent Gateway answers with no
 /// body, and Agent Stream with `{"outcome": "removed"}`, both printed as
-/// `Deleted user '<id>'`; Agent Stream answers `{"outcome": "disabled"}` when
-/// it kept the user's record, printed as `Disabled user '<id>'`.
+/// `Deleted user '<id>'`; Agent Stream answers `{"outcome": "kept"}` when it
+/// kept the user's record, disabled, printed as `Disabled user '<id>'`.
 fn user_delete_line(
     user_id: &str,
     answer: &Value,
@@ -19369,7 +19545,7 @@ fn user_was_kept(answer: &Value) -> bool {
     answer
         .get("outcome")
         .and_then(Value::as_str)
-        == Some("disabled")
+        == Some("kept")
 }
 
 /// The note table output adds on standard error when Agent Stream kept a

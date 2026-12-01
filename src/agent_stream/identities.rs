@@ -66,7 +66,9 @@ pub enum IdentityCommand {
     },
     /// Transfer an identity to a new controller.
     ///
-    /// The transfer takes effect at once, with no confirmation prompt.
+    /// The command asks for confirmation first unless you pass --yes, and the
+    /// transfer cannot be undone. With `--file -` the document comes from
+    /// standard input, which then cannot answer the prompt, so pass --yes.
     /// `new_controller` must be a DID. `current_owner_authorization` proves
     /// control of the identity's current signing key: a compact JWS (alg
     /// EdDSA, with a `kid` naming a verification method of this DID) whose
@@ -82,6 +84,10 @@ pub enum IdentityCommand {
         /// new_owner_authorization?, new_ownership_proof?, transfer_reason?}`.
         #[arg(short, long)]
         file: PathBuf,
+        /// Skip the confirmation prompt. Required when running
+        /// non-interactively or reading the document from standard input.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Show an identity's version history.
     History { id: String },
@@ -97,13 +103,20 @@ pub enum IdentityCommand {
     },
     /// Deactivate an identity.
     ///
-    /// This is the identity's delete route, and it runs at once with no
-    /// confirmation prompt. Agent Stream appends a deactivation entry to the
-    /// DID log and clears the identity's active flag. The record is kept and
-    /// stays readable, but a deactivated identity cannot be updated, rotated,
+    /// This is the identity's delete route. The command asks for
+    /// confirmation first unless you pass --yes, and the deactivation cannot
+    /// be undone. Agent Stream appends a deactivation entry to the DID log
+    /// and clears the identity's active flag. The record is kept and stays
+    /// readable, but a deactivated identity cannot be updated, rotated,
     /// transferred or deactivated again. A connection point's identity cannot
     /// be deactivated.
-    Deactivate { id: String },
+    #[command(after_long_help = DEACTIVATE_EXAMPLES)]
+    Deactivate {
+        id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,14 +189,25 @@ const TRANSFER_EXAMPLES: &str = r#"Examples:
   Find the latest version_id to sign into the challenge:
     fabric agent-stream identities history <id> --output json
 
-  Transfer the identity:
+  Transfer the identity after the prompt:
     fabric agent-stream identities transfer <id> --file transfer.json
   where transfer.json is:
     {
       "new_controller": "did:web:partner.example.com",
       "current_owner_authorization": "<compact JWS>",
       "transfer_reason": "Handed over to partner"
-    }"#;
+    }
+
+  Transfer it from a script, with no prompt:
+    fabric agent-stream identities transfer <id> --file transfer.json --yes"#;
+
+/// Examples shown at the bottom of `identities deactivate --help`.
+const DEACTIVATE_EXAMPLES: &str = r#"Examples:
+  Deactivate an identity after the prompt:
+    fabric agent-stream identities deactivate <id>
+
+  Deactivate it from a script, with no prompt:
+    fabric agent-stream identities deactivate <id> --yes"#;
 
 /// Examples shown at the bottom of `identities trust-policy set --help`.
 const TRUST_POLICY_SET_EXAMPLES: &str = r#"Examples:
@@ -192,6 +216,25 @@ const TRUST_POLICY_SET_EXAMPLES: &str = r#"Examples:
       trust-policy.json
     fabric agent-stream identities trust-policy set <id> \
       --file trust-policy.json"#;
+
+impl IdentityCommand {
+    /// Whether this is a deactivate or a transfer that asks for confirmation
+    /// first, because --yes was not given.
+    fn asks_first(&self) -> bool {
+        matches!(self, Self::Deactivate { yes: false, .. } | Self::Transfer { yes: false, .. })
+    }
+}
+
+impl commands::SharedCommand {
+    /// The shared form of an Agent Stream identity command, which remembers
+    /// whether a deactivate or a transfer asks for confirmation first.
+    pub(crate) fn identities(command: IdentityCommand) -> Self {
+        Self::Identities {
+            ask_first: command.asks_first(),
+            command: command.into(),
+        }
+    }
+}
 
 impl From<IdentityCommand> for commands::IdentityCommand {
     fn from(command: IdentityCommand) -> Self {
@@ -203,7 +246,7 @@ impl From<IdentityCommand> for commands::IdentityCommand {
             IdentityCommand::Create { file } => Self::Create { file },
             IdentityCommand::Update { id, file } => Self::Update { id, file },
             IdentityCommand::RotateKeys { id, file } => Self::RotateKeys { id, file },
-            IdentityCommand::Transfer { id, file } => Self::Transfer { id, file },
+            IdentityCommand::Transfer { id, file, .. } => Self::Transfer { id, file },
             IdentityCommand::History { id } => Self::History { id },
             IdentityCommand::TrustPolicy { command } => Self::TrustPolicy {
                 command: match command {
@@ -211,7 +254,7 @@ impl From<IdentityCommand> for commands::IdentityCommand {
                     TrustPolicyCommand::Set { id, file } => commands::TrustPolicyCommand::Set { id, file },
                 },
             },
-            IdentityCommand::Deactivate { id } => Self::Deactivate { id },
+            IdentityCommand::Deactivate { id, .. } => Self::Deactivate { id },
         }
     }
 }
@@ -222,9 +265,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent_stream::test_support::{scripted_agent_stream, start_lines},
+        agent_stream::test_support::{ScriptedPrompter, scripted_agent_stream, start_lines},
         client::GatewayClient,
-        commands::{Cli, Output, SharedCommand, run_shared},
+        commands::{Cli, Output, SharedCommand, run_shared, run_shared_with},
     };
 
     const TOKEN: &str = "aspat_test";
@@ -272,6 +315,7 @@ mod tests {
             IdentityCommand::Transfer {
                 id: id(),
                 file: path(&document),
+                yes: true,
             },
             IdentityCommand::History { id: id() },
             IdentityCommand::TrustPolicy {
@@ -280,9 +324,9 @@ mod tests {
             IdentityCommand::TrustPolicy {
                 command: TrustPolicyCommand::Set { id: id(), file: path(&policy) },
             },
-            IdentityCommand::Deactivate { id: id() },
+            IdentityCommand::Deactivate { id: id(), yes: true },
         ] {
-            run_shared(&client, SharedCommand::Identities(command.into()), Output::Json)
+            run_shared(&client, SharedCommand::identities(command), Output::Json)
                 .await
                 .expect("the command succeeds");
         }
@@ -313,50 +357,41 @@ mod tests {
 
         let create = run_shared(
             &client,
-            SharedCommand::Identities(
-                IdentityCommand::Create {
-                    file: Some(
-                        bare_key_pair
-                            .path()
-                            .to_path_buf(),
-                    ),
-                }
-                .into(),
-            ),
+            SharedCommand::identities(IdentityCommand::Create {
+                file: Some(
+                    bare_key_pair
+                        .path()
+                        .to_path_buf(),
+                ),
+            }),
             Output::Table,
         )
         .await
         .expect_err("an unwrapped key pair");
         let rotate = run_shared(
             &client,
-            SharedCommand::Identities(
-                IdentityCommand::RotateKeys {
-                    id: "i-1".to_owned(),
-                    file: Some(
-                        bare_key_pair
-                            .path()
-                            .to_path_buf(),
-                    ),
-                }
-                .into(),
-            ),
+            SharedCommand::identities(IdentityCommand::RotateKeys {
+                id: "i-1".to_owned(),
+                file: Some(
+                    bare_key_pair
+                        .path()
+                        .to_path_buf(),
+                ),
+            }),
             Output::Table,
         )
         .await
         .expect_err("an unwrapped key pair");
         let trust_policy = run_shared(
             &client,
-            SharedCommand::Identities(
-                IdentityCommand::TrustPolicy {
-                    command: TrustPolicyCommand::Set {
-                        id: "i-1".to_owned(),
-                        file: bare_policy
-                            .path()
-                            .to_path_buf(),
-                    },
-                }
-                .into(),
-            ),
+            SharedCommand::identities(IdentityCommand::TrustPolicy {
+                command: TrustPolicyCommand::Set {
+                    id: "i-1".to_owned(),
+                    file: bare_policy
+                        .path()
+                        .to_path_buf(),
+                },
+            }),
             Output::Table,
         )
         .await
@@ -388,5 +423,119 @@ mod tests {
             .expect_err("--reveal would show nothing more");
 
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{error}");
+    }
+
+    const IDENTITY: &str = r#"{"id":"i-1","did":"did:webvh:abc:example.com:agents:billing"}"#;
+
+    fn deactivate(yes: bool) -> SharedCommand {
+        SharedCommand::identities(IdentityCommand::Deactivate { id: "i-1".to_owned(), yes })
+    }
+
+    #[tokio::test]
+    async fn a_declined_deactivate_names_the_identity_warns_and_sends_nothing_else() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY)]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), deactivate(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined deactivate is not an error");
+
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Deactivate identity 'did:webvh:abc:example.com:agents:billing' (i-1) on {host}? This cannot be \
+                 undone."
+            )]
+        );
+        assert_eq!(prompter.aborted, ["Aborted. Identity 'i-1' was not deactivated."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/identities/i-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_deactivate_answered_yes_sends_the_delete_after_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY),
+            ("DELETE /api/v1/identities/i-1", "HTTP/1.1 200 OK", "{}"),
+        ])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), deactivate(false), Output::Table, &mut prompter)
+            .await
+            .expect("deactivate");
+
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/identities/i-1 HTTP/1.1", "DELETE /api/v1/identities/i-1 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deactivate_with_yes_sends_the_delete_without_asking() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("DELETE /api/v1/identities/i-1", "HTTP/1.1 200 OK", "{}")]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host), deactivate(true), Output::Table, &mut prompter)
+            .await
+            .expect("deactivate");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["DELETE /api/v1/identities/i-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_declined_transfer_warns_and_sends_no_transfer() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY)]).await;
+        let document = json_file(r#"{"new_controller":"did:web:partner.example.com"}"#);
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(
+            &client(host.clone()),
+            SharedCommand::identities(IdentityCommand::Transfer {
+                id: "i-1".to_owned(),
+                file: document.path().to_path_buf(),
+                yes: false,
+            }),
+            Output::Table,
+            &mut prompter,
+        )
+        .await
+        .expect("a declined transfer is not an error");
+
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Transfer identity 'did:webvh:abc:example.com:agents:billing' (i-1) on {host}? This cannot be undone."
+            )]
+        );
+        assert_eq!(prompter.aborted, ["Aborted. Identity 'i-1' was not transferred."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/identities/i-1 HTTP/1.1"]);
+    }
+
+    #[test]
+    fn only_a_deactivate_or_transfer_without_yes_asks_first_and_agent_gateway_has_no_yes() {
+        assert!(
+            IdentityCommand::Deactivate {
+                id: "i-1".to_owned(),
+                yes: false
+            }
+            .asks_first()
+        );
+        assert!(
+            !IdentityCommand::Deactivate {
+                id: "i-1".to_owned(),
+                yes: true
+            }
+            .asks_first()
+        );
+        assert!(!IdentityCommand::History { id: "i-1".to_owned() }.asks_first());
+        assert!(Cli::try_parse_from(["fabric", "agent-stream", "identities", "deactivate", "i-1", "--yes"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["fabric", "agent-gateway", "identities", "deactivate", "i-1", "--yes"]).is_err(),
+            "Agent Gateway's identities deactivate keeps its flags"
+        );
     }
 }

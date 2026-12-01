@@ -58,10 +58,12 @@ pub enum PolicyCommand {
         #[arg(short, long)]
         file: PathBuf,
     },
-    /// Delete a policy definition.
+    /// Delete a policy definition and all of its saved versions.
     ///
-    /// The command asks for confirmation first unless you pass --yes, and
-    /// Agent Stream does not check whether anything still uses the policy. A
+    /// The command asks for confirmation first unless you pass --yes. The
+    /// saved versions that `policies versions` lists are deleted with the
+    /// policy, so none can be restored afterwards. Agent Stream does not
+    /// check whether anything still uses the policy. A
     /// Surface that enforces the policy then refuses its requests, because
     /// Agent Stream denies a request when a policy the Surface enforces is
     /// gone. When the policy is enforced appliance-wide, Agent Stream then

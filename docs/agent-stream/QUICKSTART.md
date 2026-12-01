@@ -130,7 +130,7 @@ jq '{audit_enabled, audit_categories}' settings-before.json \
 ```
 
 - Delete the surface before the policy, because a surface whose policy is gone refuses every request. Deleting the surface also deletes its API keys.
-- `surfaces delete` and `secrets delete` don't ask first, and `policies delete` asks unless you pass `--yes`.
+- `surfaces delete` doesn't ask first. `policies delete` and `secrets delete` ask unless you pass `--yes`, and refuse to run without a terminal unless you do. Deleting the policy also deletes its saved versions.
 - The last command puts the audit log settings back as they were in `settings-before.json`.
 
 ## Next steps
