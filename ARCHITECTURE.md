@@ -188,8 +188,12 @@ request, asks the host before it reads any other token, and checks the prefix ag
 both builds.
 
 `GatewayClient` carries the product it talks to. Its messages say `gateway` for Agent
-Gateway, as they always have, and `Agent Stream` otherwise. On Agent Stream,
-`product_error` words three answers itself. A 401, which comes with an empty body,
+Gateway, as they always have, and `Agent Stream` otherwise. On both products, a 401 to
+`POST /v1/identities/<id>/transfer` whose `error` is `Current owner authorization
+rejected` says the transfer's proof was rejected, not the token, and that an earlier
+transfer that got no answer may have gone through; `GatewayClient::request` passes the
+route to `product_error` so no other route gets that wording. On Agent Stream,
+`product_error` also words three answers itself. A 401, which comes with an empty body,
 says what it means for the token in use: a session that ended (after a while without
 use, and by default 12 hours after sign-in), or an access token that is revoked,
 expired, or owned by a user who is no longer approved. A 403 with the code

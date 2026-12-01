@@ -688,25 +688,31 @@ enum Credential {
     Basic,
 }
 
-/// [`gateway_error`] for an answer of `product` to a request that carried
-/// `credential`. The message is the server's own reason when it gave one, else
-/// the status. The body's `code`, when it has one, is kept on the error for
-/// [`response_code`], whatever the message says. On both products, a 401 to an
-/// identity transfer whose `error` is [`TRANSFER_PROOF_REJECTED`] says that
-/// the transfer's proof was refused rather than the token; the same answer to
-/// any other route reads as any other 401. Three answers read
-/// differently on Agent Stream. A 401, which comes with an empty body, says
-/// what to do next, which depends on whether the request carried an access
-/// token or a session token, whose session Agent Stream ends after a while
-/// without use and, by default, 12 hours after sign-in. A 403 with the code
-/// `TERMS_ACCEPTANCE_REQUIRED` and no message of its own says to accept the
-/// Terms and Conditions in the Agent Stream dashboard. A 403 with an empty
-/// body to a request that carried a token names its causes: the role or the
-/// access token's scopes do not allow the request, or a resource-scoped access
-/// token was sent without a header it requires; one to a request with Basic
-/// credentials reports the status alone, because no role or scope applies to
-/// them. A 403 whose body names the missing permission, or gives a message,
-/// reads the same on both products.
+/// [`gateway_error`] for an answer of `product` to `route`, a request that
+/// carried `credential`. The message is the server's own reason when it gave
+/// one, else the status. The body's `code`, when it has one, is kept on the
+/// error for [`response_code`], whatever the message says. Four answers are
+/// worded here rather than passed on:
+///
+/// - On both products, a 401 to an identity transfer whose `error` is
+///   [`TRANSFER_PROOF_REJECTED`] says the transfer's proof was refused, not
+///   the token. The same answer to any other route is an ordinary 401.
+/// - Any other 401 on Agent Stream, which comes with an empty body, says what
+///   to do next, which depends on whether the request carried an access token
+///   or a session token, whose session Agent Stream ends after a while without
+///   use and, by default, 12 hours after sign-in. On Agent Gateway it reads
+///   `gateway rejected the bearer token:` and the reason.
+/// - A 403 on Agent Stream with the code `TERMS_ACCEPTANCE_REQUIRED` and no
+///   message of its own says to accept the Terms and Conditions in the Agent
+///   Stream dashboard.
+/// - A 403 on Agent Stream with an empty body to a request that carried a
+///   token names its causes: the role or the access token's scopes do not
+///   allow the request, or a resource-scoped access token was sent without a
+///   header it requires. One to a request with Basic credentials reports the
+///   status alone, because no role or scope applies to them.
+///
+/// A 403 whose body names the missing permission, or gives a message, reads
+/// the same on both products.
 fn product_error(
     product: Product,
     credential: Credential,
@@ -868,7 +874,7 @@ fn agent_stream_unauthorized(
 /// when the `current_owner_authorization` in the request body does not prove
 /// control of the identity's current key. It is the only 401 that carries this
 /// text: the one for a rejected access or session token has an empty body on
-/// Agent Stream and other wording on Agent Gateway.
+/// both products.
 const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
 
 /// What a [`TRANSFER_PROOF_REJECTED`] answer means: the proof in the request
@@ -877,7 +883,11 @@ const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
 /// request's secrets already replaced; it is made safe for a terminal here
 /// too, so the message never depends on the caller having done it. What the
 /// proof must contain is left to the `identities transfer` help of `product`,
-/// so it is described in one place per product.
+/// so it is described in one place per product. Both products write the
+/// transfer to the DID log before they answer, so an earlier transfer that
+/// timed out may have gone through and moved the `version_id` the proof signs;
+/// the message says to check that first, since signing a new proof would write
+/// a second transfer.
 fn transfer_proof_rejected_message(
     product: Product,
     detail: &str,
@@ -885,7 +895,9 @@ fn transfer_proof_rejected_message(
     let detail = sanitize_for_terminal(detail);
     format!(
         "{name} rejected the transfer's `current_owner_authorization`, not the token this command sent, which is \
-         still valid; `{command} identities transfer --help` says what the proof must contain ({name} said: {detail})",
+         still valid. If an earlier transfer of this identity got no answer, it may have gone through: `{command} \
+         identities get <id>` shows the last one under `metadata.last_transfer`, so check that before signing a new \
+         proof. `{command} identities transfer --help` says what the proof must contain ({name} said: {detail})",
         name = product.name(),
         command = product.command(),
     )
@@ -2479,8 +2491,11 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "Agent Stream rejected the transfer's `current_owner_authorization`, not the token this command \
-                 sent, which is still valid; `fabric agent-stream identities transfer --help` says what the proof \
-                 must contain (Agent Stream said: Current owner authorization rejected)"
+                 sent, which is still valid. If an earlier transfer of this identity got no answer, it may have gone \
+                 through: `fabric agent-stream identities get <id>` shows the last one under \
+                 `metadata.last_transfer`, so check that before signing a new proof. `fabric agent-stream identities \
+                 transfer --help` says what the proof must contain (Agent Stream said: Current owner authorization \
+                 rejected)"
             );
             assert!(
                 !error
@@ -2506,6 +2521,7 @@ mod tests {
         let text = error.to_string();
         assert!(text.starts_with("Agent Gateway rejected the transfer's `current_owner_authorization`"), "{text}");
         assert!(text.contains("`fabric agent-gateway identities transfer --help`"), "{text}");
+        assert!(text.contains("`fabric agent-gateway identities get <id>` shows the last one"), "{text}");
         assert!(
             text.ends_with("(Agent Gateway said: Current owner authorization rejected: challenge mismatch)"),
             "{text}"
