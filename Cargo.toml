@@ -49,6 +49,11 @@ url = "2"
 secret-service = "4"
 zbus = { version = "4", default-features = false }
 
+# Already pulled in by keyring; named here only to tell a macOS keychain that
+# can't be reached apart from other Keychain errors.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["time"] }

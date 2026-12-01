@@ -2229,14 +2229,15 @@ mod tests {
         std::fs::write(&path, format!("[connections.default]\nhost = \"{STREAM_HOST}\"\n")).unwrap();
         let saved = Config::load_from(&path).unwrap();
 
-        let error = dispatch_with(
-            config_command(config::ConfigCommand::Remove { name: "default".to_owned() }),
-            saved,
-            &NoKeyring,
-            &path,
-        )
-        .await
-        .expect_err("the saved token cannot be deleted without a keyring");
+        let whoami = AgentStreamArgs {
+            connection: Some("default".to_owned()),
+            command: AgentStreamCommand::Whoami,
+            ..config_command(config::ConfigCommand::List)
+        };
+
+        let error = dispatch_with(whoami, saved, &NoKeyring, &path)
+            .await
+            .expect_err("the saved token cannot be read without a keyring");
 
         let text = format!("{error:#}");
         assert_eq!(
@@ -2246,5 +2247,32 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("saved connections can't be used"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn config_remove_without_a_keyring_still_removes_the_saved_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("agent-stream.toml");
+        std::fs::write(&path, format!("[connections.default]\nhost = \"{STREAM_HOST}\"\n")).unwrap();
+        let saved = Config::load_from(&path).unwrap();
+
+        dispatch_with(
+            config_command(config::ConfigCommand::Remove { name: "default".to_owned() }),
+            saved,
+            &NoKeyring,
+            &path,
+        )
+        .await
+        .expect("the profile is removed from the file");
+
+        assert!(
+            Config::load_from(&path)
+                .unwrap()
+                .connections
+                .is_empty()
+        );
     }
 }

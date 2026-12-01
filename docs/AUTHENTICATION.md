@@ -134,6 +134,8 @@ fabric agent-gateway config remove <name>
 
 `config remove` only removes the local profile and its credential-store entry. It doesn't contact the gateway, so a browser session stays open and a personal access token stays valid there. Use [`logout`](#sign-out) to end the session or revoke the token as well.
 
+A name that is not saved is refused without opening the credential store. Where no credential store can be reached, a saved profile is still removed from the configuration file, and a warning says its token may remain in the store, naming the service and accounts to delete with the system's own tool (`security` on macOS, `secret-tool` on Linux, `cmdkey` on Windows).
+
 When the removed connection was current, another saved connection, if any, becomes current (the first by name).
 
 ## Logout
@@ -300,7 +302,7 @@ These rules apply to `login`, `logout`, `whoami`, and every command that talks t
 
 Tokens are stored in the operating system credential store: macOS Keychain, Windows Credential Manager, or Linux Secret Service. Bearer tokens are never written to the CLI configuration file.
 
-On Linux the CLI reaches the Secret Service over the D-Bus session bus, which a server with no desktop session does not have. There, any command that needs the credential store, such as `login`, `logout`, or `config remove`, fails with an error that suggests `FABRIC_HOST` and `FABRIC_TOKEN`; see [Run without a saved connection](#run-without-a-saved-connection).
+On Linux the CLI reaches the Secret Service over the D-Bus session bus, which a server with no desktop session does not have. A Mac can have no keychain to use either, as in a CI job or a session with no login keychain. There, any command that reads or writes the credential store, such as `login` or a command run on a saved connection, fails with an error that suggests `FABRIC_HOST` and `FABRIC_TOKEN`; see [Run without a saved connection](#run-without-a-saved-connection). `logout` and `config remove` still remove the profile from the configuration file, with a warning that its token may remain in the store; see [Remove a saved connection](#remove-a-saved-connection).
 
 If the configuration file still holds a plaintext token from an older version, the CLI can't move it into the store there either, and the error says so instead. The error names the connection whose token could not be moved and that connection's saved host, which may not be the current connection. Copy that connection's `token` value into `FABRIC_TOKEN`, set `FABRIC_HOST` to the host the error shows, and delete that `token` line from the file. If more than one connection still holds a token, the next command names the next one.
 

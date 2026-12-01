@@ -118,6 +118,7 @@ instead of `OsCredentialStore`.
 | `NoCredentials` | `gateway_config_tests` in `commands.rs` | Holds nothing, and every write fails. For commands that pass `--token`. |
 | `UnreachableKeyring` | `tests` in `commands.rs` | Panics on any use, for commands given both a host and a token, which must never open the credential store |
 | `UnwritableCredentials` | `tests` in `commands.rs` | Wraps `MemoryCredentials`, but `set_token` fails, for the path where a bound host cannot be recorded |
+| `UnreachableCredentials` | `tests` in `commands.rs` | Every call fails, on every system, and is counted, for `config remove` with no reachable keyring: an unknown name must not open it, and a saved profile must still leave the file |
 | `UnusedKeyring` | `agent_stream/test_support.rs` | Every call fails, on every system, for an Agent Stream command given both a host and a token, which must never touch the credential store |
 | `NoKeyring` | `agent_stream/test_support.rs`, on Linux only | Every call fails as the keyring does on a Linux machine with no D-Bus session, for the hint that case adds. The hint is only added on Linux, so the store and its tests are compiled there alone. |
 | `FailingCredentials` | `config.rs` tests | Writes fail, for legacy token migration |

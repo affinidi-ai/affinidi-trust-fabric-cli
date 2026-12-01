@@ -15,7 +15,7 @@ use crate::{
         response_status, sanitize_for_terminal, sanitize_multiline, sanitize_whole,
     },
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
-    credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
+    credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint, keyring_entries_left_warning},
     features,
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
     product::{self, Given, Product},
@@ -817,7 +817,9 @@ pub(crate) enum ConfigCommand {
     /// session stays open and a personal access token stays valid on the
     /// gateway; use `fabric agent-gateway logout` to end the session or revoke
     /// the token as well. When the removed profile was current, another saved
-    /// profile, if any, becomes current (the first by name).
+    /// profile, if any, becomes current (the first by name). Where no OS
+    /// keyring can be reached, the profile is still removed, and a warning says
+    /// how to delete the token if it is still stored.
     Remove {
         /// Name of the saved profile to remove.
         name: String,
@@ -4036,21 +4038,20 @@ fn pat_still_valid_note(
 /// Removes a connection and its token from this machine only, for either
 /// product: `config` holds the connections saved in the file at
 /// `config_path`, and `credentials` is the same product's store, whose product
-/// the error for an unknown name is worded for. The keyring entries go first,
-/// so an entry left behind by a connection that is already gone from the file
-/// is cleaned up too.
+/// the error for an unknown name is worded for. An unknown name is refused
+/// before the keyring is opened. A saved profile is removed from the file even
+/// when its keyring entries can't be deleted, as on a machine with no
+/// reachable keyring; a warning then says the token may remain and how to
+/// delete it.
 pub(crate) fn remove_connection(
     config: &mut Config,
     credentials: &impl CredentialStore,
     name: &str,
     config_path: &Path,
 ) -> Result<()> {
-    credentials.delete_token(name)?;
-    credentials.delete_bound_host(name)?;
-    if config
+    if !config
         .connections
-        .remove(name)
-        .is_none()
+        .contains_key(name)
     {
         bail!(
             "{} '{name}' does not exist",
@@ -4059,6 +4060,12 @@ pub(crate) fn remove_connection(
                 .connection_noun()
         );
     }
+    let keyring = credentials
+        .delete_token(name)
+        .and_then(|()| credentials.delete_bound_host(name));
+    config
+        .connections
+        .remove(name);
     if config.current.as_deref() == Some(name) {
         config.current = config
             .connections
@@ -4067,7 +4074,13 @@ pub(crate) fn remove_connection(
             .cloned();
     }
     config.save_to(config_path)?;
-    println!("Removed local credentials for '{name}'");
+    match keyring {
+        Ok(()) => println!("Removed local credentials for '{name}'"),
+        Err(error) => {
+            println!("Removed '{name}' from the config file");
+            eprintln!("{}", keyring_entries_left_warning(credentials.product(), name, &error));
+        }
+    }
     Ok(())
 }
 
@@ -22079,6 +22092,85 @@ mod tests {
     fn config_list_shows_the_connections_of_the_product_the_store_keeps() {
         assert!(std::ptr::eq(tables::connections(Product::AgentGateway), &tables::CONNECTION_SETTINGS));
         assert!(std::ptr::eq(tables::connections(Product::AgentStream), &tables::AGENT_STREAM_CONNECTIONS));
+    }
+
+    /// A store whose keyring can't be reached: every call fails, and each
+    /// call is counted, so a test can tell whether the keyring was opened.
+    #[derive(Default)]
+    struct UnreachableCredentials(std::sync::atomic::AtomicUsize);
+
+    impl UnreachableCredentials {
+        fn fail(&self) -> anyhow::Error {
+            self.0
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::anyhow!("Platform secure storage failure: A default keychain could not be found.")
+        }
+
+        fn calls(&self) -> usize {
+            self.0
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl CredentialStore for UnreachableCredentials {
+        fn product(&self) -> Product {
+            Product::AgentStream
+        }
+
+        fn get_token(
+            &self,
+            _connection: &str,
+        ) -> Result<Option<String>> {
+            Err(self.fail())
+        }
+
+        fn set_token(
+            &self,
+            _connection: &str,
+            _token: &str,
+        ) -> Result<()> {
+            Err(self.fail())
+        }
+
+        fn delete_token(
+            &self,
+            _connection: &str,
+        ) -> Result<()> {
+            Err(self.fail())
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused_without_opening_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = UnreachableCredentials::default();
+
+        let error = remove_connection(&mut Config::default(), &credentials, "ghost", &dir.path().join("c.toml"))
+            .expect_err("unknown connection");
+
+        assert_eq!(error.to_string(), "Agent Stream connection 'ghost' does not exist");
+        assert_eq!(credentials.calls(), 0);
+    }
+
+    #[test]
+    fn a_saved_profile_is_removed_from_the_file_when_the_keyring_cannot_be_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let mut config = config_with_connection("prod", "https://prod.example");
+        config
+            .connections
+            .insert("staging".to_owned(), Connection::new("https://staging.example".to_owned()));
+        config.save_to(&path).unwrap();
+
+        remove_connection(&mut config, &UnreachableCredentials::default(), "prod", &path).expect("local removal");
+
+        let saved = Config::load_from(&path).unwrap();
+        assert!(
+            !saved
+                .connections
+                .contains_key("prod")
+        );
+        assert_eq!(saved.current.as_deref(), Some("staging"));
     }
 
     #[test]
