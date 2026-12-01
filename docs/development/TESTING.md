@@ -207,6 +207,186 @@ unreachable loopback ports, and it asserts only on standard error.
 | `cargo test --no-run` | Compile the tests without running them |
 | `cargo test --no-default-features` | Everything, with the `fabric agent-stream` commands left out. The `agent-stream` feature is on by default, so tests marked `#[cfg(feature = "agent-stream")]` run in a plain `cargo test`, and tests marked `#[cfg(not(feature = "agent-stream"))]` only run here. `tests/agent_stream_feature.rs` checks the build with the feature lists `fabric agent-stream` and the build without it rejects it. |
 
+## End-to-end run against a real Agent Stream
+
+[`scripts/agent-stream-e2e.sh`](../../scripts/agent-stream-e2e.sh) runs the steps of the
+[Agent Stream quickstart](../agent-stream/QUICKSTART.md) with the built binary against a
+running Agent Stream: sign in, create an LLM provider, create a surface with a prompt guard,
+send requests, and read the audit entry. It also checks that an Agent Gateway command aimed at
+the Agent Stream is refused, and runs the scenarios in [Scenarios](#scenarios). CI does not
+run it, because it needs a running Agent Stream and writes to it.
+
+It needs `curl` and `jq`, and `python3` with `MODEL=mock` to run the mock model. The setup
+below also uses `openssl` to make the test token.
+
+Each step prints one line with an id, such as `GR-2`, and `pass`, `fail`, or `judge` (a
+result a person must read). The last line counts both, as in `--- 0 failed, 1 need a person
+to read`. The lines are also saved in `results.tsv` in `OUT_DIR` (default
+`target/e2e/<run id>`), with the CLI's standard error in `cli.log` next to it. A run with
+`MODEL=mock` and `AS_TEST_TOKEN_FILE` records up to 29 checks. The other modes run fewer: 28
+with `MODEL=mock` and `AS_TOKEN_FILE`, 24 with `MODEL=openai` and `AS_TEST_TOKEN_FILE`, and 23
+with `MODEL=openai` and `AS_TOKEN_FILE`. `WP-2` needs the test sign-in, and the five mock only
+scenarios are skipped with `openai`. A run also records fewer when a step it depends on fails,
+for example `AU-3` and `PO-4` when the deny policy cannot be set. The script
+tests the binary in `FABRIC_BIN` (default `target/debug/fabric`), and refuses an `AS_HOST`
+that does not start with `https://`. It clears `FABRIC_HOST`, `FABRIC_TOKEN`, and
+`FABRIC_CONNECTION` first, because they would override the connection it signs in with.
+The script exits non-zero when a step fails or the mock model does not start.
+
+Every record the script creates is named after the run id and deleted when it exits, and the
+audit settings are put back. The API keys it creates are deleted by their client id before
+their surface. Agent Stream also deletes a surface's API keys when the surface is deleted. When a cleanup step fails, the script names the record it left
+and exits non-zero.
+
+Your real CLI configuration and credential store hold the run's connection only during the
+sign-in checks (`SI-1` to `SI-3`), unless logging it out fails. Sign-in saves a connection
+named after the run id, as a login does. Right after `SI-3`, the script logs it out and makes
+your previous connection current again, then prints which connection is current. When either
+step fails, cleanup tries it again, and the run exits non-zero even when the retry works.
+When cleanup cannot log out either, the run's connection and its token stay in your
+configuration and credential store until you run the `logout` command below.
+
+Logout makes the first remaining connection by name current when the removed one was
+current. When no connection was current before the run and others are saved, the CLI has no
+command to clear the current connection again, so the script prints a note naming the
+connection that is current now. Commands without `-c` then go to that connection's Agent
+Stream.
+
+The script reads which connection is current with `fabric agent-stream config list` before
+it signs in, and stops with exit 1 when that fails, so it never changes a configuration it
+cannot put back.
+
+Every later step sends the access token in `FABRIC_HOST` and `FABRIC_TOKEN`, which skips the
+credential store. A current connection is still read from the configuration, but its host
+and token are replaced by those two.
+
+Before it signs in, the script prints the two commands that put your configuration back if
+the run is killed during the sign-in checks, for example by `kill -9`:
+
+```bash
+fabric agent-stream logout -c <run id>
+fabric agent-stream config use <previous connection>
+```
+
+When no connection was current before the run, it says so instead of printing the second
+command.
+
+A run killed with `kill -9` after the sign-in checks skips cleanup, so the run's records stay
+on the Agent Stream. Each is named after the run id (`e2e-<UTC time>-<6 characters>`, printed
+on the first line):
+
+| Record | Name | Find it with |
+| --- | --- | --- |
+| Surfaces | `<run id>` and `<run id>-fakekey` | `fabric agent-stream surfaces list` |
+| Secrets | `<run id>-model-key` and `<run id>-fake-key` | `fabric agent-stream secrets list` |
+| Policy | `<run id>-allow` | `fabric agent-stream policies list` |
+| LLM provider (`MODEL=mock`) | `<run id>-mock` | `fabric agent-stream providers list` |
+| API keys | client ids `<run id>` and `<run id>-revoke` on surface `<run id>`, and `<run id>-fakekey` on surface `<run id>-fakekey` | `fabric agent-stream api-keys list --agent-id <surface>` |
+| Access token (`AS_TEST_TOKEN_FILE`) | `<run id>`, valid for two hours | `fabric agent-stream tokens list` |
+| Audit settings | the run turned on `audit_enabled` and the `policies` audit category | the values before the run are in `settings-before.json` in `OUT_DIR`; put them back with `jq '{audit_enabled, audit_categories}' settings-before.json \| fabric agent-stream settings set --file -` |
+
+With `MODEL=mock`, the mock model also keeps running on `MOCK_PORT` until you stop it.
+
+After `SI-3`, only `SI-2` has used a saved connection with its token from the credential
+store. Every later Agent Stream command gives the host in `FABRIC_HOST`, so before each one the
+CLI first asks the host which product it is with an anonymous `GET /api/v1/permissions/public`,
+without the token. A saved connection used with its stored `aspat_` token skips that request.
+
+These stay on the Agent Stream after the run, because Agent Stream keeps them or the CLI
+cannot remove them:
+
+- The deleted surfaces, which Agent Stream keeps as records with status `deleted`.
+- The audit entries the requests left.
+- With `AS_TEST_TOKEN_FILE`, the Administrator user the test sign-in creates, named after the
+  run id, and its sign-in session. Agent Stream refuses to delete an administrator or the
+  caller's own account.
+
+### Against a local debug Agent Stream
+
+A debug build of Agent Stream has a test sign-in route, so the script needs no browser.
+From an Agent Stream checkout, prepare a separate instance and start it in test mode, with
+the mock model's addresses allowed. Agent Stream refuses loopback upstreams otherwise: saving
+the surface checks the base address, and each request checks the full endpoint.
+
+```bash
+./scripts/_prepare.sh debug envs/local-e2e --auto-accept   # prints the instance's ports
+(umask 077; openssl rand -hex 24 > /path/to/test-token)
+cd envs/local-e2e
+AS_TEST_MODE=true AS_TEST_TOKEN="$(cat /path/to/test-token)" \
+  AS_TEST_SERVICE_ENDPOINT_ALLOWLIST=http://127.0.0.1:18999,http://127.0.0.1:18999/v1/chat/completions \
+  ../../target/debug/agent-stream --config config/config.toml
+```
+
+Then, from this repository:
+
+```bash
+cargo build
+AS_HOST=https://localhost:<https port> AS_TEST_TOKEN_FILE=/path/to/test-token \
+  ./scripts/agent-stream-e2e.sh
+```
+
+The script signs in through the test route, creates a two-hour access token with
+`fabric agent-stream tokens create`, signs in with that token, and revokes it on exit. The
+token gets only the scopes the run needs (`run_scopes` in the script), not the
+Administrator's whole role.
+
+### Model
+
+| `MODEL` | Model | Guardrail check |
+| --- | --- | --- |
+| `mock` (default) | [`scripts/e2e/mock-llm.py`](../../scripts/e2e/mock-llm.py), started by the script on `MOCK_PORT` (default 18999). It answers with the text it received. | The model received `<EMAIL>` in place of the address |
+| `openai` | OpenAI's `OPENAI_MODEL` (default `gpt-4o-mini`), with the key in `OPENAI_KEY_FILE` (default `~/.config/fabric-e2e/openai.key`) | The reply does not repeat the address, marked `judge` |
+
+The mock picks how it answers from a tag in the last user message, because Agent Stream
+sends the surface's own model name upstream. A request without a tag that sets
+`"stream": true` gets the echo as server-sent events.
+
+| Tag | Mock answer |
+| --- | --- |
+| none | `echo: <last user text>`, so the script sees what Agent Stream sent upstream |
+| none, with `"stream": true` | The echo in three or more `chat.completion.chunk` events, a last chunk with `finish_reason` `stop` and a usage block, then `data: [DONE]` |
+| `[e2e:fail]` | HTTP 500 with an OpenAI-style error body |
+| `[e2e:slow]` | The echo after `SLOW_SECONDS` (default 12; keep it above 5, the surface timeout the slow scenario sets) |
+| `[e2e:badjson]` | HTTP 200 as `application/json` with the body `{not json` |
+| `[e2e:tool]` | A `get_weather` tool call with `finish_reason` `tool_calls` |
+
+`GET /e2e/hits` on the mock returns how many chat completions it answered in each mode
+(`echo`, `stream`, `fail`, `slow`, `badjson`, `tool`). The script reads it to tell how many
+times Agent Stream called the model.
+
+### Scenarios
+
+After the audit entry, the script runs these in order. The model failures run last, and the
+circuit breaker scenario last of all, because once the breaker opens the surface refuses
+requests for 60 seconds. With `MODEL=openai` the scenarios marked mock only are skipped, with
+a note.
+
+| Id | Scenario | Passes when |
+| --- | --- | --- |
+| `MB-1` | A streamed request gets the reply in chunks | HTTP 200, `text/event-stream`, two or more chunks, last line `[DONE]`. With the mock, the joined text holds `<EMAIL>` and not the address; with `openai` it is marked `judge` |
+| `MB-2` | A tool call from the model reaches the caller (mock only) | HTTP 200 with a `get_weather` tool call and `finish_reason` `tool_calls` |
+| `RQ-3` | A wrong API key is refused | HTTP 401 or 403 |
+| `RQ-4` | A revoked API key is refused | A second key gets HTTP 200, then 401 or 403 after `api-keys revoke` |
+| `PO-3` | A deny policy refuses the request | With the policy's Rego set to `default allow := false`, HTTP 403 and, with the mock, no model call. Another 4xx is marked `judge`. With the mock, it fails when the model call count cannot be read; with `openai` model calls are not measured |
+| `AU-3` | The audit log records the deny | `audit list --decision deny --filter <surface>` has an entry for the surface whose `event.policy_decision.decision` is `deny`, asked up to five times a second apart |
+| `PO-4` | The allow policy is put back and requests pass again | HTTP 200 |
+| `MB-3` | A model error becomes a clean 502 (mock only) | HTTP 502 with code `provider_error`, no API key in the body, and at least one model call |
+| `MB-4` | A model that sends broken JSON becomes a 502 (mock only) | HTTP 502 and at least one model call |
+| `MB-5` | A slow model times out with 504 (mock only) | With `request_timeout_seconds` set to 5, HTTP 504 with code `provider_timeout`, sooner than `SLOW_SECONDS`, and at least one model call |
+| `MB-6` | Repeated model errors open the circuit breaker (mock only) | With `circuit_breaker` set to 5 failures, the sixth failing request is answered without reaching the model. A breaker that opens after another count is marked `judge` with the counts. It fails when the breaker does not open within 8 attempts, or the model call count cannot be read |
+| `PR-3` | A refused stored key does not reach the caller | A second surface on the real OpenAI API with a made-up stored key: HTTP 502, `upstream_status` 401, and no part of the key in the reply. Needs internet access to `api.openai.com` but no OpenAI account. When Agent Stream could not reach OpenAI, it is marked `judge`: no `upstream_status`, and either a 502 whose whole message holds `error sending request` or a 504 `provider_timeout`. It is also marked `judge` when Agent Stream gives no answer within curl's 60 seconds (status `000`). Any other answer fails, as does a failed create of the fake secret, surface, or API key |
+
+### Against another Agent Stream
+
+Put an access token (`aspat_...`, or the older `atgpat_...`) for an account that can
+manage surfaces, secrets, policies, settings, and the Model catalog in a file, and pass it
+as `AS_TOKEN_FILE` in place of `AS_TEST_TOKEN_FILE`. Use `MODEL=openai`, since a remote
+Agent Stream cannot reach the mock on your machine. The script does not revoke a token it was given.
+
+The run turns on the appliance-wide audit log and its policy decision category until
+cleanup puts the saved settings back. Two runs that overlap can leave the settings changed,
+because the second run saves the first run's settings as the ones to put back.
+
 ## Coverage
 
 CI's `coverage` job fails below 80% coverage, the threshold set in
