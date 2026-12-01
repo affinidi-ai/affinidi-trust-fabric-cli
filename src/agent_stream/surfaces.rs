@@ -248,8 +248,8 @@ pub enum SurfaceCommand {
     /// again. The delete also removes the surface's usage and operational
     /// metrics and its drift data (dimension series, baseline, captured
     /// sessions, and run history), moves its governance records to an archive,
-    /// and deletes its API keys, unless Agent Stream also holds an Agent
-    /// Surface with the same id, which keeps them.
+    /// and deletes its API keys, unless Agent Stream also holds a Fabric
+    /// surface with the same id, which keeps them.
     ///
     /// The command asks for confirmation first unless you pass --yes. The
     /// question names the surface and how many of its API keys your login can
@@ -628,7 +628,7 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
 /// The question `surfaces delete` asks: the surface, by name when it has one,
 /// and what Agent Stream deletes with it, with the number of its API keys the
 /// login can list. Agent Stream filters that list by the login's scope but
-/// deletes every key of the surface, unless an Agent Surface has the same id,
+/// deletes every key of the surface, unless a Fabric surface has the same id,
 /// so the keys are named even when the login lists none, and the number is
 /// left out when the list can't be read.
 async fn delete_question(

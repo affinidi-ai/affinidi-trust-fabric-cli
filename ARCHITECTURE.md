@@ -483,7 +483,7 @@ command has already read the record: `prompts remove-version` and `providers del
 from that read through `records::named_target`. The question also says what Agent Stream
 deletes with the record: a surface's question names the surface's API keys and how many
 `/v1/api-keys/<id>` lists, which Agent Stream filters by the login's scope although the
-delete removes every key unless an Agent Surface has the same id, and a provider's says whether it is built-in or custom and what
+delete removes every key unless a Fabric surface has the same id, and a provider's says whether it is built-in or custom and what
 that means for the surfaces on it, including that Agent Stream ignores a custom provider
 whose id a built-in one has in another case. With `--yes`, none of those reads are made.
 
