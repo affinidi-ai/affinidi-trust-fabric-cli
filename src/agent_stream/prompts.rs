@@ -20,8 +20,11 @@ use serde_json::{Map, Value, json};
 
 use super::records::{self, Kind, Retry, Status, check_fields, known_names, listed, text_field};
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_multiline},
-    commands::{Output, confirmation_line, print_list, print_outcome, read_json},
+    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_multiline, sanitize_whole},
+    commands::{
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, print_list, print_outcome,
+        read_json, refuse_without_terminal,
+    },
     surface_validate,
     tables::{self, Scope},
 };
@@ -130,13 +133,18 @@ pub enum PromptCommand {
     Update(UpdateArgs),
     /// Delete a prompt template.
     ///
-    /// Requests that name the template are refused from then on, and there
-    /// is no confirmation prompt. A template with the same id can be created
-    /// again later.
+    /// Requests that name the template are refused from then on. A template
+    /// with the same id can be created again later.
+    ///
+    /// The command asks for confirmation first unless you pass --yes. Without
+    /// a terminal it refuses before sending anything unless --yes is given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// Id of the template (see `fabric agent-stream prompts list`).
         id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Add a version to a template.
     ///
@@ -170,6 +178,10 @@ pub enum PromptCommand {
     /// Set another default first. The last version can't be removed either;
     /// delete the template instead. Agent Stream keeps no copy of a removed
     /// version. The save works as `prompts update` does, --dry-run included.
+    ///
+    /// The command asks for confirmation first unless you pass --yes or
+    /// --dry-run. Without a terminal it refuses before sending anything unless
+    /// one of them is given.
     #[command(after_long_help = REMOVE_VERSION_EXAMPLES)]
     RemoveVersion(RemoveVersionArgs),
     /// Show the messages a template gives for some variables, without calling
@@ -202,9 +214,12 @@ const GET_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `prompts delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
-  Keep a copy, then delete the template:
+  Keep a copy, then delete the template after confirming:
     fabric agent-stream prompts get support-greeter > template.json
-    fabric agent-stream prompts delete support-greeter"#;
+    fabric agent-stream prompts delete support-greeter
+
+  Delete without the prompt, for scripts:
+    fabric agent-stream prompts delete support-greeter --yes"#;
 
 /// Examples shown at the bottom of `prompts set-default --help`.
 const SET_DEFAULT_EXAMPLES: &str = r#"Examples:
@@ -214,8 +229,12 @@ const SET_DEFAULT_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `prompts remove-version --help`.
 const REMOVE_VERSION_EXAMPLES: &str = r#"Examples:
-  Remove version 2, which is not the default:
-    fabric agent-stream prompts remove-version support-greeter 2"#;
+  Remove version 2, which is not the default, after confirming:
+    fabric agent-stream prompts remove-version support-greeter 2
+
+  See what would change, then remove it without the prompt:
+    fabric agent-stream prompts remove-version support-greeter 2 --dry-run
+    fabric agent-stream prompts remove-version support-greeter 2 --yes"#;
 
 /// Examples shown at the bottom of `prompts create --help`.
 const CREATE_EXAMPLES: &str = r#"Examples:
@@ -367,6 +386,9 @@ pub struct RemoveVersionArgs {
     /// Show what would change, and save nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Skip the confirmation prompt. Required when running non-interactively.
+    #[arg(short, long)]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -389,11 +411,30 @@ pub struct RenderArgs {
 
 /// Runs one `prompts` command. `connect` gives the client of the Agent Stream
 /// to talk to, and is only called for a command that sends something, so
-/// `create --dry-run` needs no saved login.
+/// `create --dry-run` needs no saved login. A `delete`, or a `remove-version`
+/// without --dry-run, asks at the terminal first unless --yes is given, and is
+/// refused before anything is sent when there is no terminal to ask at.
 pub async fn run(
     command: PromptCommand,
     output: Output,
     connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+) -> Result<()> {
+    match &command {
+        PromptCommand::Delete { id, yes } => refuse_without_terminal("delete", id, *yes)?,
+        PromptCommand::RemoveVersion(args) => {
+            refuse_without_terminal(&remove_verb(args.version), &args.id, args.yes || args.dry_run)?;
+        }
+        _ => {}
+    }
+    run_with(command, output, connect, &mut AtTheTerminal).await
+}
+
+/// [`run`], with the confirmation of a `delete` or `remove-version` answered by `prompter`.
+async fn run_with(
+    command: PromptCommand,
+    output: Output,
+    connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
     let command = match command {
         PromptCommand::Create(args) if args.dry_run => {
@@ -442,9 +483,15 @@ pub async fn run(
             let retry = Retry::for_file(args.file.is_some());
             save(&client, &args.id, &before, after, args.dry_run, retry, output).await
         }
-        PromptCommand::Delete { id } => {
+        PromptCommand::Delete { id, yes } => {
+            let path = PROMPTS.record_path(&id)?;
+            let question = async { format!("Delete prompt template {}?", describe_target(&client, &path, &id).await) };
+            let aborted = format!("Aborted. Prompt template '{}' was not deleted.", sanitize_whole(&id));
+            if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {
+                return Ok(());
+            }
             let answer = client
-                .request(Method::DELETE, &PROMPTS.record_path(&id)?, None)
+                .request(Method::DELETE, &path, None)
                 .await?;
             print_outcome(&answer, output, &confirmation_line("Deleted", "prompt template", &id))
         }
@@ -468,10 +515,32 @@ pub async fn run(
                 .read(&client, &args.id)
                 .await?;
             let after = without_version(&before, args.version)?;
+            let path = PROMPTS.record_path(&args.id)?;
+            let question = async {
+                format!(
+                    "Remove version {} of prompt template {}? Agent Stream keeps no copy of it.",
+                    args.version,
+                    describe_target(&client, &path, &args.id).await
+                )
+            };
+            let aborted = format!(
+                "Aborted. Version {} of prompt template '{}' was not removed.",
+                args.version,
+                sanitize_whole(&args.id)
+            );
+            let skip = args.yes || args.dry_run;
+            if !ask_first(prompter, skip, &remove_verb(args.version), &args.id, question, &aborted).await? {
+                return Ok(());
+            }
             save(&client, &args.id, &before, after, args.dry_run, Retry::RunAgain, output).await
         }
         PromptCommand::Render(args) => render(&client, args, output).await,
     }
+}
+
+/// How a refusal of `remove-version` names the action, before the template id.
+fn remove_verb(version: u32) -> String {
+    format!("remove version {version} of")
 }
 
 /// The template `prompts create` sends: the --file document, or one built
@@ -1067,8 +1136,8 @@ mod tests {
 
     use super::{
         super::test_support::{
-            Route, TEST_ACCESS_TOKEN as ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-            scripted_agent_stream, sends_bearer, start_lines,
+            Route, ScriptedPrompter, TEST_ACCESS_TOKEN as ACCESS_TOKEN, UnusedKeyring, json_file, request_body,
+            run_stream, saved_login, scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
         },
         *,
     };
@@ -1682,7 +1751,7 @@ mod tests {
     #[tokio::test]
     async fn remove_version_drops_a_version_but_refuses_the_default_and_the_last() {
         let (result, requests) =
-            run_prompts(&["prompts", "remove-version", "greeter", "2"], vec![GET_STORED, PUT_OK]).await;
+            run_prompts(&["prompts", "remove-version", "greeter", "2", "--yes"], vec![GET_STORED, PUT_OK]).await;
         result.unwrap();
         let sent = body_of(&requests, 2);
         assert_eq!(
@@ -1694,7 +1763,8 @@ mod tests {
         );
         assert_eq!(sent["versions"][0]["version"], json!(1));
 
-        let (result, _) = run_prompts(&["prompts", "remove-version", "greeter", "1"], vec![GET_STORED, PUT_OK]).await;
+        let (result, _) =
+            run_prompts(&["prompts", "remove-version", "greeter", "1", "--yes"], vec![GET_STORED, PUT_OK]).await;
         assert!(error_text(result).contains("set-default"));
 
         let before: Value = serde_json::from_str(STORED_NO_DEFAULT).unwrap();
@@ -1753,14 +1823,14 @@ mod tests {
     #[tokio::test]
     async fn delete_sends_delete_and_a_bad_id_sends_nothing() {
         let (result, requests) = run_prompts(
-            &["prompts", "delete", "greeter"],
+            &["prompts", "delete", "greeter", "--yes"],
             vec![("DELETE /api/v1/prompts/greeter", "HTTP/1.1 204 No Content", "")],
         )
         .await;
         result.unwrap();
         assert_eq!(start_lines(&requests), ["DELETE /api/v1/prompts/greeter HTTP/1.1"]);
 
-        let (result, requests) = run_prompts(&["prompts", "delete", "../users"], vec![]).await;
+        let (result, requests) = run_prompts(&["prompts", "delete", "../users", "--yes"], vec![]).await;
         let text = error_text(result);
         assert!(text.contains("must be 1 to 128"), "{text}");
         assert!(text.contains("see `fabric agent-stream prompts list`"), "an existing id is looked up there: {text}");
@@ -1810,5 +1880,114 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    const DELETE_OK: Route = ("DELETE /api/v1/prompts/greeter", "HTTP/1.1 204 No Content", "");
+    const GET_LINE: &str = "GET /api/v1/prompts/greeter HTTP/1.1";
+    const PUT_LINE: &str = "PUT /api/v1/prompts/greeter HTTP/1.1";
+
+    /// Runs `fabric agent-stream <words>`, a `prompts` command, against
+    /// `routes`, with every confirmation answered by `prompter`. Returns the
+    /// result, the requests, and the host.
+    async fn run_prompts_answering(
+        words: &[&str],
+        routes: Vec<Route>,
+        prompter: &mut ScriptedPrompter,
+    ) -> (Result<()>, Arc<Mutex<Vec<String>>>, String) {
+        let (host, requests) = scripted_agent_stream(routes).await;
+        let super::super::AgentStreamCommand::Prompts { command } = stream_args(words).command else {
+            panic!("{words:?} is not a prompts command");
+        };
+        let result = run_with(command, Output::Table, async || test_client(&host), prompter).await;
+        (result, requests, host)
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_names_the_template_and_sends_no_delete() {
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) =
+            run_prompts_answering(&["prompts", "delete", "greeter"], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+
+        result.expect("a declined delete is not an error");
+        assert_eq!(prompter.questions, [format!("Delete prompt template 'Greeter' (greeter) on {host}?")]);
+        assert_eq!(prompter.aborted, ["Aborted. Prompt template 'greeter' was not deleted."]);
+        assert_eq!(start_lines(&requests), [GET_LINE]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading() {
+        let mut prompter = ScriptedPrompter::answering(true);
+        let (result, requests, _) =
+            run_prompts_answering(&["prompts", "delete", "greeter"], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+        result.expect("the delete is confirmed");
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(start_lines(&requests), [GET_LINE, "DELETE /api/v1/prompts/greeter HTTP/1.1"]);
+
+        let mut prompter = ScriptedPrompter::answering(false);
+        let (result, requests, _) = run_prompts_answering(
+            &["prompts", "delete", "greeter", "--yes"],
+            vec![GET_STORED, DELETE_OK],
+            &mut prompter,
+        )
+        .await;
+        result.expect("--yes deletes");
+        assert!(prompter.questions.is_empty());
+        assert_eq!(start_lines(&requests), ["DELETE /api/v1/prompts/greeter HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_declined_remove_version_names_the_version_and_template_and_saves_nothing() {
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) = run_prompts_answering(
+            &["prompts", "remove-version", "greeter", "2"],
+            vec![GET_STORED, PUT_OK],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect("a declined removal is not an error");
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Remove version 2 of prompt template 'Greeter' (greeter) on {host}? Agent Stream keeps no copy of it."
+            )]
+        );
+        assert_eq!(prompter.aborted, ["Aborted. Version 2 of prompt template 'greeter' was not removed."]);
+        assert!(!start_lines(&requests).contains(&PUT_LINE.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn remove_version_saves_when_confirmed_and_asks_nothing_with_yes_or_dry_run() {
+        for (words, asked, saved) in [
+            (&["prompts", "remove-version", "greeter", "2"][..], 1, true),
+            (&["prompts", "remove-version", "greeter", "2", "--yes"], 0, true),
+            (&["prompts", "remove-version", "greeter", "2", "--dry-run"], 0, false),
+        ] {
+            let mut prompter = ScriptedPrompter::answering(true);
+
+            let (result, requests, _) = run_prompts_answering(words, vec![GET_STORED, PUT_OK], &mut prompter).await;
+
+            result.unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+            assert_eq!(prompter.questions.len(), asked, "{words:?}");
+            assert_eq!(start_lines(&requests).contains(&PUT_LINE.to_owned()), saved, "{words:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_that_cant_be_removed_is_refused_before_anything_is_asked() {
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) = run_prompts_answering(
+            &["prompts", "remove-version", "greeter", "1"],
+            vec![GET_STORED, PUT_OK],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect_err("version 1 is the default");
+        assert!(prompter.questions.is_empty());
+        assert_eq!(start_lines(&requests), [GET_LINE]);
     }
 }

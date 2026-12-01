@@ -470,6 +470,19 @@ only a fresh read can go back to `--file`. A dry run of `create` or `update` pri
 same JSON shape (`dry_run`, `changes`, `after`), and `create --dry-run` runs before any
 connection is resolved, so it needs no saved connection.
 
+The Stream-only deletes (`surfaces delete`, `members delete`, `teams delete`,
+`prompts delete`, and `providers delete`) and `prompts remove-version` ask first. Each
+group's `run` refuses one without `--yes` (or, for `remove-version`, `--dry-run`) through
+`refuse_without_terminal` before `connect` is called, so with no terminal nothing is sent,
+then hands the command to its `run_with` with `AtTheTerminal` as the `Prompter`; tests
+call `run_with` with a `ScriptedPrompter`. `run_with` asks through `ask_first` just before
+the delete or save, after the checks that need no answer, so a bad id or a version that
+can't be removed is refused without a question. The question names the record through
+`describe_target`, which reads its name from the record's own route, and says what Agent
+Stream deletes with it: a surface's question counts the surface's API keys at
+`/v1/api-keys/<id>`, and a provider's says whether it is built-in or custom and what that
+means for the surfaces on it. With `--yes`, none of those reads are made.
+
 `fabric agent-stream providers` (in [`agent_stream/providers.rs`](src/agent_stream/providers.rs))
 manages the Model catalog, which Agent Stream keeps in two stores. `Catalog::read` reads
 both: the built-in providers from `/v1/llm-providers`, and the custom catalog from the

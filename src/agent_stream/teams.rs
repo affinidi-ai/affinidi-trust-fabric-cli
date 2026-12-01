@@ -15,8 +15,13 @@ use super::{
     },
 };
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, status_error},
-    commands::{Output, confirmation_line, entity_path, print_list, print_outcome, read_json},
+    client::{
+        GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole, status_error,
+    },
+    commands::{
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
+        print_outcome, read_json, refuse_without_terminal,
+    },
     surface_validate::Change,
     tables::{self, Scope, format_rows},
 };
@@ -179,14 +184,20 @@ pub enum TeamCommand {
     SetLimits(SetLimitsArgs),
     /// Delete a team.
     ///
-    /// Its members stay, and only lose this team; its usage history is
-    /// dropped. Agent Stream keeps the team, marked deleted. There is no
-    /// confirmation prompt. A built-in team, such as `anonymous`, can't be
-    /// deleted; disable it with `teams update --status disabled`.
+    /// Its members stay, and only lose this team; its usage metrics are
+    /// deleted. Agent Stream keeps the team, marked deleted. A built-in team,
+    /// such as `anonymous`, can't be deleted; disable it with `teams update
+    /// --status disabled`.
+    ///
+    /// The command asks for confirmation first unless you pass --yes. Without
+    /// a terminal it refuses before sending anything unless --yes is given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// Id of the team (see `fabric agent-stream teams list`).
         id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Add a member to a team.
     ///
@@ -266,8 +277,11 @@ const SET_LIMITS_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `teams delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
-  Delete a team:
-    fabric agent-stream teams delete 0b7e4a52-0000-4000-8000-000000000001"#;
+  Delete a team after confirming:
+    fabric agent-stream teams delete 0b7e4a52-0000-4000-8000-000000000001
+
+  Delete without the prompt, for scripts:
+    fabric agent-stream teams delete 0b7e4a52-0000-4000-8000-000000000001 --yes"#;
 
 /// Examples shown at the bottom of `teams add-member --help`.
 const ADD_MEMBER_EXAMPLES: &str = r#"Examples:
@@ -420,11 +434,25 @@ pub struct MemberChangeArgs {
 /// Runs one `teams` command. `connect` gives the client of the Agent Stream
 /// to talk to, and is only called for a command that sends something, so
 /// `create --dry-run` with no member named by identifier needs no saved
-/// login.
+/// login. A `delete` without --yes asks at the terminal first, and is refused
+/// before anything is sent when there is no terminal to ask at.
 pub async fn run(
     command: TeamCommand,
     output: Output,
     connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+) -> Result<()> {
+    if let TeamCommand::Delete { id, yes } = &command {
+        refuse_without_terminal("delete", id, *yes)?;
+    }
+    run_with(command, output, connect, &mut AtTheTerminal).await
+}
+
+/// [`run`], with the confirmation of a `delete` answered by `prompter`.
+async fn run_with(
+    command: TeamCommand,
+    output: Output,
+    connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
     let command = match command {
         TeamCommand::Create(args)
@@ -501,9 +529,16 @@ pub async fn run(
             }
             Ok(())
         }
-        TeamCommand::Delete { id } => {
+        TeamCommand::Delete { id, yes } => {
+            let path = TEAMS.record_path(&id)?;
+            let question =
+                async { format!("Delete team {} and its usage metrics?", describe_target(&client, &path, &id).await) };
+            let aborted = format!("Aborted. Team '{}' was not deleted.", sanitize_whole(&id));
+            if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {
+                return Ok(());
+            }
             let answer = client
-                .request(Method::DELETE, &TEAMS.record_path(&id)?, None)
+                .request(Method::DELETE, &path, None)
                 .await?;
             print_outcome(&answer, output, &confirmation_line("Deleted", "team", &id))
         }
@@ -1038,8 +1073,8 @@ mod tests {
 
     use super::{
         super::test_support::{
-            Route, TEST_ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-            scripted_agent_stream, sends_bearer, start_lines, stream_args,
+            Route, ScriptedPrompter, TEST_ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream,
+            saved_login, scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
         },
         *,
     };
@@ -1351,7 +1386,7 @@ mod tests {
     #[tokio::test]
     async fn delete_shows_the_built_in_team_refusal() {
         let (result, _) = run_teams(
-            &["teams", "delete", "anonymous"],
+            &["teams", "delete", "anonymous", "--yes"],
             vec![(
                 "DELETE /api/v1/teams/anonymous",
                 "HTTP/1.1 400 Bad Request",
@@ -1401,7 +1436,7 @@ mod tests {
         );
 
         let (result, requests) = run_teams(
-            &["teams", "delete", TEAM_ID],
+            &["teams", "delete", TEAM_ID, "--yes"],
             vec![("DELETE /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 204 No Content", "")],
         )
         .await;
@@ -2001,5 +2036,60 @@ mod tests {
                 .as_slice(),
             ["POST /api/v1/teams HTTP/1.1"]
         );
+    }
+
+    const DELETE_OK: Route =
+        ("DELETE /api/v1/teams/0b7e4a52-0000-4000-8000-000000000001", "HTTP/1.1 204 No Content", "");
+
+    /// Runs `fabric agent-stream <words>`, a `teams` command, against
+    /// `routes`, with every confirmation answered by `prompter`. Returns the
+    /// result, the requests, and the host.
+    async fn run_teams_answering(
+        words: &[&str],
+        routes: Vec<Route>,
+        prompter: &mut ScriptedPrompter,
+    ) -> (Result<()>, Arc<Mutex<Vec<String>>>, String) {
+        let (host, requests) = scripted_agent_stream(routes).await;
+        let super::super::AgentStreamCommand::Teams { command } = stream_args(words).command else {
+            panic!("{words:?} is not a teams command");
+        };
+        let result = run_with(command, Output::Table, async || test_client(&host), prompter).await;
+        (result, requests, host)
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_names_the_team_and_its_usage_metrics_and_sends_no_delete() {
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) =
+            run_teams_answering(&["teams", "delete", TEAM_ID], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+
+        result.expect("a declined delete is not an error");
+        assert_eq!(
+            prompter.questions,
+            [format!("Delete team 'Research' ({TEAM_ID}) on {host} and its usage metrics?")]
+        );
+        assert_eq!(prompter.aborted, [format!("Aborted. Team '{TEAM_ID}' was not deleted.")]);
+        assert_eq!(start_lines(&requests), [format!("GET /api/v1/teams/{TEAM_ID} HTTP/1.1")]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading() {
+        let mut prompter = ScriptedPrompter::answering(true);
+        let (result, requests, _) =
+            run_teams_answering(&["teams", "delete", TEAM_ID], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+        result.expect("the delete is confirmed");
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(
+            start_lines(&requests),
+            [format!("GET /api/v1/teams/{TEAM_ID} HTTP/1.1"), format!("DELETE /api/v1/teams/{TEAM_ID} HTTP/1.1")]
+        );
+
+        let mut prompter = ScriptedPrompter::answering(false);
+        let (result, requests, _) =
+            run_teams_answering(&["teams", "delete", TEAM_ID, "-y"], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+        result.expect("-y deletes");
+        assert!(prompter.questions.is_empty());
+        assert_eq!(start_lines(&requests), [format!("DELETE /api/v1/teams/{TEAM_ID} HTTP/1.1")]);
     }
 }

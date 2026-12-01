@@ -17,8 +17,11 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal},
-    commands::{Output, confirmation_line, entity_path, print_list, print_outcome, read_json, rfc3339_utc, unix_now},
+    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
+    commands::{
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
+        print_outcome, read_json, refuse_without_terminal, rfc3339_utc, unix_now,
+    },
     surface_patch,
     surface_validate::{self, Change},
     tables::{self, Scope},
@@ -28,6 +31,8 @@ mod features;
 
 /// Where Agent Stream serves its surfaces.
 const SURFACES_PATH: &str = "/v1/pipes";
+/// The route of a surface's API keys, by surface id.
+const API_KEYS_PATH: &str = "/v1/api-keys";
 
 /// Longest surface id Agent Stream accepts.
 const MAX_ID_LEN: usize = 128;
@@ -237,12 +242,25 @@ pub enum SurfaceCommand {
     Update(UpdateArgs),
     /// Delete a surface.
     ///
-    /// The surface stops serving at once, and there is no confirmation
-    /// prompt. Agent Stream keeps it, marked deleted, for its usage history,
-    /// so `get` still returns it and its id can't be used again.
+    /// The surface stops serving at once. Agent Stream keeps its record,
+    /// marked deleted, so usage already counted against it still resolves:
+    /// `get` still returns it, `list` leaves it out, and its id can't be used
+    /// again. The delete also removes the surface's API keys, its usage and
+    /// operational metrics, and its drift data (dimension series, baseline,
+    /// captured sessions, and run history), and moves its governance records
+    /// to an archive.
+    ///
+    /// The command asks for confirmation first unless you pass --yes. The
+    /// question names the surface and counts the API keys of it that your
+    /// login can list. Without a terminal the command refuses before sending
+    /// anything unless --yes is given.
+    #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// ID of the surface (see `fabric agent-stream surfaces list`).
         id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// List the features a surface can have, or the ones a given surface has.
     ///
@@ -424,6 +442,14 @@ const BUDGET_EXAMPLES: &str = r#"Examples:
     fabric agent-stream surfaces budget s-1a2b3c4d5e6f --output json \
       | jq -e '.budget_exceeded | not'"#;
 
+/// Examples shown at the bottom of `surfaces delete --help`.
+const DELETE_EXAMPLES: &str = r#"Examples:
+  Delete a surface after confirming:
+    fabric agent-stream surfaces delete <surface-id>
+
+  Delete without the prompt, for scripts:
+    fabric agent-stream surfaces delete <surface-id> --yes"#;
+
 /// Examples shown at the bottom of `surfaces update --help`.
 const UPDATE_EXAMPLES: &str = r#"Examples:
   Preview a change, then save it:
@@ -510,11 +536,26 @@ pub struct UpdateArgs {
 /// --dry-run` and `features` with no id need no saved connection. `features
 /// <id>`, `budget`, `add-feature`, and `remove-feature` refuse a bad id,
 /// feature name, or feature flag before one is made; `get`, `update`, and
-/// `delete` check the id after connecting.
+/// `delete` check the id after connecting. A `delete` without --yes asks at
+/// the terminal first, and is refused before anything is sent when there is
+/// no terminal to ask at.
 pub async fn run(
     command: SurfaceCommand,
     output: Output,
     connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+) -> Result<()> {
+    if let SurfaceCommand::Delete { id, yes } = &command {
+        refuse_without_terminal("delete", id, *yes)?;
+    }
+    run_with(command, output, connect, &mut AtTheTerminal).await
+}
+
+/// [`run`], with the confirmation of a `delete` answered by `prompter`.
+async fn run_with(
+    command: SurfaceCommand,
+    output: Output,
+    connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
     match command {
         SurfaceCommand::Create(args) if args.dry_run => {
@@ -537,10 +578,15 @@ pub async fn run(
         }
         SurfaceCommand::Create(args) => create(&connect().await?, args, output).await,
         SurfaceCommand::Update(args) => print_change(update(&connect().await?, args, output).await?),
-        SurfaceCommand::Delete { id } => {
-            let answer = connect()
-                .await?
-                .request(Method::DELETE, &surface_path(&id)?, None)
+        SurfaceCommand::Delete { id, yes } => {
+            let path = surface_path(&id)?;
+            let client = connect().await?;
+            let aborted = format!("Aborted. Surface '{}' was not deleted.", sanitize_whole(&id));
+            if !ask_first(prompter, yes, "delete", &id, delete_question(&client, &path, &id), &aborted).await? {
+                return Ok(());
+            }
+            let answer = client
+                .request(Method::DELETE, &path, None)
                 .await?;
             print_outcome(&answer, output, &confirmation_line("Deleted", "surface", &id))
         }
@@ -575,6 +621,28 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
         println!("{printed}");
     }
     Ok(())
+}
+
+/// The question `surfaces delete` asks: the surface, by name when it has one,
+/// and what Agent Stream deletes with it, with the number of its API keys the
+/// login can list. The number is left out when the key list can't be read.
+async fn delete_question(
+    client: &GatewayClient,
+    path: &str,
+    id: &str,
+) -> String {
+    let target = describe_target(client, path, id).await;
+    let keys = client
+        .request(Method::GET, &entity_path(API_KEYS_PATH, id), None)
+        .await
+        .ok()
+        .and_then(|keys| keys.as_array().map(Vec::len));
+    match keys {
+        Some(0) => format!("Delete surface {target} and its usage metrics and drift data?"),
+        Some(1) => format!("Delete surface {target} and its API key, usage metrics, and drift data?"),
+        Some(count) => format!("Delete surface {target} and its {count} API keys, usage metrics, and drift data?"),
+        None => format!("Delete surface {target} and its API keys, usage metrics, and drift data?"),
+    }
 }
 
 /// The API path of the surface `id`, once `id` follows Agent Stream's rules.
@@ -1419,8 +1487,8 @@ mod tests {
         super::{
             AgentStreamCommand,
             test_support::{
-                CUT_OFF, HANG_UP, Route, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-                scripted_agent_stream, sends_bearer, start_lines, stream_args,
+                CUT_OFF, HANG_UP, Route, ScriptedPrompter, UnusedKeyring, json_file, request_body, run_stream,
+                saved_login, scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
             },
         },
         *,
@@ -2551,7 +2619,7 @@ mod tests {
         let (host, requests) =
             scripted_agent_stream(vec![("DELETE /api/v1/pipes/s-1", "HTTP/1.1 204 No Content", "")]).await;
 
-        run_surfaces(&host, &["surfaces", "delete", "s-1"])
+        run_surfaces(&host, &["surfaces", "delete", "s-1", "--yes"])
             .await
             .expect("surfaces delete");
 
@@ -2565,7 +2633,7 @@ mod tests {
         for words in [
             vec!["surfaces", "get", "../access-tokens"],
             vec!["surfaces", "update", "s.1", "--set", "name=x"],
-            vec!["surfaces", "delete", "s 1"],
+            vec!["surfaces", "delete", "s 1", "--yes"],
         ] {
             run_surfaces(&host, &words)
                 .await
@@ -2627,5 +2695,93 @@ mod tests {
         assert_eq!(closest("judeg", SURFACE_FIELDS), Some("judge"));
         assert_eq!(closest("colour", SURFACE_FIELDS), None);
         assert_eq!(closest("x", ["id"]), None);
+    }
+
+    const DELETE_OK: Route = ("DELETE /api/v1/pipes/s-1", "HTTP/1.1 204 No Content", "");
+    const KEYS_LINE: &str = "GET /api/v1/api-keys/s-1 HTTP/1.1";
+    const DELETE_LINE: &str = "DELETE /api/v1/pipes/s-1 HTTP/1.1";
+
+    /// Runs `fabric agent-stream <words>`, a `surfaces` command, against
+    /// `routes`, with every confirmation answered by `prompter`. Returns the
+    /// result, the requests, and the host.
+    async fn run_surfaces_answering(
+        words: &[&str],
+        routes: Vec<Route>,
+        prompter: &mut ScriptedPrompter,
+    ) -> (Result<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>, String) {
+        let (host, requests) = scripted_agent_stream(routes).await;
+        let result = run_with(surface_command(words), Output::Table, async || test_client(&host), prompter).await;
+        (result, requests, host)
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_names_the_surface_its_api_keys_and_what_else_goes_and_sends_no_delete() {
+        for (keys, what) in [
+            (
+                ("HTTP/1.1 200 OK", r#"[{"key_id":"a"},{"key_id":"b"}]"#),
+                "its 2 API keys, usage metrics, and drift data",
+            ),
+            (("HTTP/1.1 200 OK", r#"[{"key_id":"a"}]"#), "its API key, usage metrics, and drift data"),
+            (("HTTP/1.1 200 OK", "[]"), "its usage metrics and drift data"),
+            (("HTTP/1.1 403 Forbidden", ""), "its API keys, usage metrics, and drift data"),
+        ] {
+            let mut prompter = ScriptedPrompter::answering(false);
+
+            let (result, requests, host) = run_surfaces_answering(
+                &["surfaces", "delete", "s-1"],
+                vec![GET_STORED, ("GET /api/v1/api-keys/s-1", keys.0, keys.1), DELETE_OK],
+                &mut prompter,
+            )
+            .await;
+
+            result.expect("a declined delete is not an error");
+            assert_eq!(prompter.questions, [format!("Delete surface 'Sales' (s-1) on {host} and {what}?")]);
+            assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not deleted."]);
+            assert_eq!(start_lines(&requests), [GET_LINE, KEYS_LINE]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading() {
+        let keys = ("GET /api/v1/api-keys/s-1", "HTTP/1.1 200 OK", "[]");
+        let mut prompter = ScriptedPrompter::answering(true);
+        let (result, requests, _) =
+            run_surfaces_answering(&["surfaces", "delete", "s-1"], vec![GET_STORED, keys, DELETE_OK], &mut prompter)
+                .await;
+        result.expect("the delete is confirmed");
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(start_lines(&requests), [GET_LINE, KEYS_LINE, DELETE_LINE]);
+
+        let mut prompter = ScriptedPrompter::answering(false);
+        let (result, requests, _) = run_surfaces_answering(
+            &["surfaces", "delete", "s-1", "--yes"],
+            vec![GET_STORED, keys, DELETE_OK],
+            &mut prompter,
+        )
+        .await;
+        result.expect("--yes deletes");
+        assert!(prompter.questions.is_empty());
+        assert_eq!(start_lines(&requests), [DELETE_LINE]);
+    }
+
+    #[tokio::test]
+    async fn a_surface_name_with_terminal_controls_is_shown_without_them() {
+        let named = r#"{"id":"s-1","name":"Sa\u001b[2Jles","status":"enabled"}"#;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, _, host) = run_surfaces_answering(
+            &["surfaces", "delete", "s-1"],
+            vec![
+                ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", named),
+                ("GET /api/v1/api-keys/s-1", "HTTP/1.1 200 OK", "[]"),
+            ],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect("a declined delete is not an error");
+        assert!(!prompter.questions[0].contains('\u{1b}'), "{:?}", prompter.questions);
+        assert!(prompter.questions[0].starts_with("Delete surface 'Sa"), "{:?}", prompter.questions);
+        assert!(prompter.questions[0].ends_with(&format!("(s-1) on {host} and its usage metrics and drift data?")));
     }
 }

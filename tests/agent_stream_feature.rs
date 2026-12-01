@@ -690,6 +690,62 @@ fn credential_deletes_and_revokes_without_yes_and_with_a_typed_host_and_no_termi
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn stream_only_deletes_without_yes_and_with_a_typed_host_and_no_terminal_send_nothing() {
+    for (words, refusal) in [
+        (&["surfaces", "delete", "s-1"][..], "refusing to delete 's-1'"),
+        (&["members", "delete", "m-1"], "refusing to delete 'm-1'"),
+        (&["teams", "delete", "t-1"], "refusing to delete 't-1'"),
+        (&["prompts", "delete", "greeter"], "refusing to delete 'greeter'"),
+        (&["prompts", "remove-version", "greeter", "2"], "refusing to remove version 2 of 'greeter'"),
+        (&["providers", "delete", "acme"], "refusing to delete 'acme'"),
+    ] {
+        let (host, requests) = agent_stream_host();
+        let args: Vec<&str> = ["agent-stream", "--host", &host]
+            .into_iter()
+            .chain(words.iter().copied())
+            .collect();
+
+        let output = fabric_in_fresh_home(&args, &[], &[("FABRIC_TOKEN", SESSION_TOKEN)], "");
+
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{words:?}: {text}");
+        assert!(
+            text.contains(&format!("{refusal} without confirmation in a non-interactive session; pass --yes")),
+            "{words:?}: {text}"
+        );
+        assert!(request_lines(&requests).is_empty(), "{words:?}: {:?}", request_lines(&requests));
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
+    for (words, route) in [
+        (&["surfaces", "delete", "s-1", "--yes"][..], "DELETE /api/v1/pipes/s-1"),
+        (&["members", "delete", "m-1", "-y"], "DELETE /api/v1/members/m-1"),
+        (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1"),
+        (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter"),
+    ] {
+        let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", "")]);
+
+        let output = fabric_on_stream(&host, words, "");
+
+        assert!(output.status.success(), "{words:?}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("[y/N]"), "{words:?}: {}", stderr(&output));
+        assert_eq!(
+            request_lines(&requests)
+                .iter()
+                .filter(|line| !line.contains("/api/v1/version") && !line.contains("/api/v1/permissions"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [format!("{route} HTTP/1.1")],
+            "{words:?}"
+        );
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn settings_reset_without_force_and_with_a_typed_host_sends_nothing() {
     let (host, requests) = agent_stream_host();
 
@@ -2067,7 +2123,7 @@ fn members_delete_shows_agent_stream_refusal_and_exits_non_zero() {
     )]);
 
     let output = fabric_in_fresh_home(
-        &["agent-stream", "members", "delete", "m-ada"],
+        &["agent-stream", "members", "delete", "m-ada", "--yes"],
         &[],
         &[("FABRIC_HOST", &host), ("FABRIC_TOKEN", ACCESS_TOKEN), UNREACHABLE_DBUS],
         "",
@@ -2207,7 +2263,7 @@ fn providers_delete_of_a_custom_provider_prints_deleted_and_its_id_as_json() {
     let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, CATALOG);
 
     let output = fabric_in_fresh_home(
-        &["agent-stream", "-o", "json", "providers", "delete", "acme"],
+        &["agent-stream", "-o", "json", "providers", "delete", "acme", "--yes"],
         &[],
         &[("FABRIC_HOST", &host), ("FABRIC_TOKEN", ACCESS_TOKEN), UNREACHABLE_DBUS],
         "",

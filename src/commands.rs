@@ -2333,7 +2333,7 @@ pub(crate) trait Prompter {
 /// from a terminal through [`confirm_action`], and prints the line saying the
 /// action was not taken on standard output.
 #[cfg(feature = "agent-stream")]
-struct AtTheTerminal;
+pub(crate) struct AtTheTerminal;
 
 #[cfg(feature = "agent-stream")]
 impl Prompter for AtTheTerminal {
@@ -2352,6 +2352,29 @@ impl Prompter for AtTheTerminal {
     ) {
         println!("{line}");
     }
+}
+
+/// Asks `prompter` the question `question` builds, unless `yes` is set, and
+/// reports the `aborted` line when the answer is not yes. Returns whether the
+/// action goes ahead. `verb` and `id` name the action in a refusal.
+#[cfg(feature = "agent-stream")]
+pub(crate) async fn ask_first(
+    prompter: &mut impl Prompter,
+    yes: bool,
+    verb: &str,
+    id: &str,
+    question: impl std::future::Future<Output = String>,
+    aborted: &str,
+) -> Result<bool> {
+    if yes
+        || prompter
+            .ask(verb, id, question)
+            .await?
+    {
+        return Ok(true);
+    }
+    prompter.aborted(aborted);
+    Ok(false)
 }
 
 /// What a shared command that asks first is about to do: the `verb` and `id`
@@ -15060,7 +15083,7 @@ fn grantable_scopes(permissions: &Value) -> Vec<String> {
 /// Names what a prompt is about as `'name' (id) on host`, reading the name
 /// from the entity's own route. The name is left out when the gateway has none
 /// or cannot be asked, so the prompt still shows the id and host.
-async fn describe_target(
+pub(crate) async fn describe_target(
     client: &GatewayClient,
     path: &str,
     id: &str,
