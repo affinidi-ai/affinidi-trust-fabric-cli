@@ -62,15 +62,17 @@ pub enum SecretCommand {
     },
     /// Delete a secret by its id, secret_id or name.
     ///
-    /// The secret is deleted immediately: there is no confirmation prompt and
-    /// no --yes flag, and Agent Stream does not check whether anything still
-    /// refers to it. Check which secret a secret_id or name matches with
-    /// `fabric agent-stream secrets get` first.
+    /// The command asks for confirmation first unless you pass --yes, naming
+    /// the secret the id, secret_id or name matches. Agent Stream does not
+    /// check whether anything still refers to the secret.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// The secret's id, secret_id or name. A secret_id or name matching more
         /// than one secret is refused; pass the id instead.
         secret: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -102,9 +104,11 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `secrets delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
-  Check which secret a name matches, then delete it:
-    fabric agent-stream secrets get "Stripe live"
-    fabric agent-stream secrets delete "Stripe live""#;
+  Delete a secret by name, after the prompt names the secret it matches:
+    fabric agent-stream secrets delete "Stripe live"
+
+  Delete it from a script, with no prompt:
+    fabric agent-stream secrets delete stripe-live --yes"#;
 
 #[derive(Debug, Args)]
 pub struct CreateArgs {
@@ -139,6 +143,29 @@ pub struct CreateArgs {
     file: Option<PathBuf>,
 }
 
+impl SecretCommand {
+    /// Whether this is a delete that asks for confirmation first, because
+    /// --yes was not given.
+    fn asks_before_deleting(&self) -> bool {
+        matches!(self, Self::Delete { yes: false, .. })
+    }
+}
+
+impl commands::SharedCommand {
+    /// The shared form of an Agent Stream secret command, which remembers
+    /// whether a delete asks for confirmation first.
+    pub(crate) fn secrets(
+        command: SecretCommand,
+        reveal: bool,
+    ) -> Self {
+        Self::Secrets {
+            ask_first: command.asks_before_deleting(),
+            command: command.into(),
+            reveal,
+        }
+    }
+}
+
 impl From<SecretCommand> for commands::SecretCommand {
     fn from(command: SecretCommand) -> Self {
         match command {
@@ -155,7 +182,7 @@ impl From<SecretCommand> for commands::SecretCommand {
                 file: args.file,
             }),
             SecretCommand::Update { secret, file } => Self::Update { secret, file },
-            SecretCommand::Delete { secret } => Self::Delete { secret },
+            SecretCommand::Delete { secret, .. } => Self::Delete { secret },
         }
     }
 }
@@ -164,9 +191,9 @@ impl From<SecretCommand> for commands::SecretCommand {
 mod tests {
     use super::*;
     use crate::{
-        agent_stream::test_support::{Route, scripted_agent_stream, start_lines},
+        agent_stream::test_support::{Route, ScriptedPrompter, scripted_agent_stream, start_lines},
         client::GatewayClient,
-        commands::{Output, SharedCommand, run_shared},
+        commands::{Output, SharedCommand, run_shared, run_shared_with},
     };
 
     const TOKEN: &str = "aspat_test";
@@ -219,18 +246,14 @@ mod tests {
                 secret: "Stripe live".to_owned(),
                 file: update.path().to_path_buf(),
             },
-            SecretCommand::Delete { secret: "s-1".to_owned() },
+            SecretCommand::Delete {
+                secret: "s-1".to_owned(),
+                yes: true,
+            },
         ] {
-            run_shared(
-                &client,
-                SharedCommand::Secrets {
-                    command: command.into(),
-                    reveal: false,
-                },
-                Output::Json,
-            )
-            .await
-            .expect("the command succeeds");
+            run_shared(&client, SharedCommand::secrets(command, false), Output::Json)
+                .await
+                .expect("the command succeeds");
         }
 
         assert_eq!(
@@ -254,10 +277,7 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Secrets {
-                command: SecretCommand::Get { secret: "missing".to_owned() }.into(),
-                reveal: false,
-            },
+            SharedCommand::secrets(SecretCommand::Get { secret: "missing".to_owned() }, false),
             Output::Table,
         )
         .await
@@ -276,10 +296,7 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Secrets {
-                command: SecretCommand::Get { secret: "stripe".to_owned() }.into(),
-                reveal: false,
-            },
+            SharedCommand::secrets(SecretCommand::Get { secret: "stripe".to_owned() }, false),
             Output::Table,
         )
         .await
@@ -295,14 +312,13 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Secrets {
-                command: SecretCommand::Update {
+            SharedCommand::secrets(
+                SecretCommand::Update {
                     secret: "s-1".to_owned(),
                     file: update.path().to_path_buf(),
-                }
-                .into(),
-                reveal: false,
-            },
+                },
+                false,
+            ),
             Output::Table,
         )
         .await
@@ -337,5 +353,80 @@ mod tests {
         assert_eq!(args.description.as_deref(), Some("Billing"));
         assert_eq!(args.secret_type.as_deref(), Some("ApiKey"));
         assert_eq!(args.tags, ["billing"]);
+    }
+
+    fn delete(
+        secret: &str,
+        yes: bool,
+    ) -> SharedCommand {
+        SharedCommand::secrets(SecretCommand::Delete { secret: secret.to_owned(), yes }, false)
+    }
+
+    /// The question names the secret the name matched, read from the list, so
+    /// the secret's own route, which answers with its value, is never asked.
+    #[tokio::test]
+    async fn a_declined_delete_names_the_secret_a_name_matches_and_sends_no_delete() {
+        let (host, requests) = scripted_agent_stream(vec![SECRET_LIST]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete("stripe-live", false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete secret 'Stripe live' (s-1) on {host}?")]);
+        assert_eq!(prompter.aborted, ["Aborted. Secret 's-1' was not deleted."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/secrets HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_answered_yes_deletes_the_secret_the_question_named() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("DELETE /api/v1/secrets/s-1", "HTTP/1.1 204 No Content", ""), SECRET_LIST])
+                .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), delete("Stripe live", false), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
+        // One read to resolve the name, one to name it in the question, then
+        // the delete of the id the question named, with no lookup in between.
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/secrets HTTP/1.1", "DELETE /api/v1/secrets/s-1 HTTP/1.1"]
+        );
+        assert!(
+            !start_lines(&requests).contains(&"GET /api/v1/secrets/s-1 HTTP/1.1".to_owned()),
+            "the secret's value is never read"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_secret_is_refused_before_anything_is_asked() {
+        let (host, requests) = scripted_agent_stream(vec![SECRET_LIST]).await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), delete("missing", false), Output::Table, &mut prompter)
+            .await
+            .expect_err("no secret has that reference");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_yes_sends_the_delete_without_asking() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("DELETE /api/v1/secrets/s-1", "HTTP/1.1 204 No Content", ""), SECRET_LIST])
+                .await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host), delete("stripe-live", true), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "DELETE /api/v1/secrets/s-1 HTTP/1.1"]);
     }
 }

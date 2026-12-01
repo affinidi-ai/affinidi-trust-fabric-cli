@@ -716,20 +716,17 @@ async fn run_command(
                 .map_err(without_reveal_hint)?;
             return print_value(&value, globals.output);
         }
-        AgentStreamCommand::Secrets { command, reveal } => SharedCommand::Secrets {
-            command: command.into(),
-            reveal,
-        },
-        AgentStreamCommand::Users { command } => SharedCommand::Users(command.into()),
-        AgentStreamCommand::Identities { command } => SharedCommand::Identities(command.into()),
+        AgentStreamCommand::Secrets { command, reveal } => SharedCommand::secrets(command, reveal),
+        AgentStreamCommand::Users { command } => SharedCommand::users(command),
+        AgentStreamCommand::Identities { command } => SharedCommand::identities(command),
         AgentStreamCommand::ApiKeys { command } => SharedCommand::ApiKeys(command.into()),
         AgentStreamCommand::Policies { command } => SharedCommand::policies(command),
         AgentStreamCommand::Connections { command } => SharedCommand::connections(command),
-        AgentStreamCommand::ConnectionPoints { command } => SharedCommand::ConnectionPoints(command.into()),
-        AgentStreamCommand::Mediators { command } => SharedCommand::Mediators(command.into()),
+        AgentStreamCommand::ConnectionPoints { command } => SharedCommand::connection_points(command),
+        AgentStreamCommand::Mediators { command } => SharedCommand::mediators(command),
         AgentStreamCommand::Settings { command } => SharedCommand::Settings(command.into()),
         AgentStreamCommand::UserSettings { command } => SharedCommand::UserSettings(command.into()),
-        AgentStreamCommand::Terms { command } => SharedCommand::Terms(command.into()),
+        AgentStreamCommand::Terms { command } => SharedCommand::terms(command),
         AgentStreamCommand::Notifications { command } => SharedCommand::Notifications(command.into()),
         AgentStreamCommand::TenantOwnership { command } => SharedCommand::TenantOwnership(command.try_into()?),
         AgentStreamCommand::Certificates { command } => SharedCommand::certificates(command),
@@ -753,8 +750,10 @@ async fn run_command(
 /// revoke, rotate, or delete that would ask for a confirmation nobody can
 /// give, a `settings reset` without --force, a `users update` or `users
 /// delete` naming the reserved `integrations` route, a `metrics truncate` or
-/// `logs truncate` without --yes, and a `policies delete`, `connections
-/// delete`, `certificates delete`, `credential-providers delete`,
+/// `logs truncate` without --yes, and a `secrets delete`, `users delete`,
+/// `identities deactivate`, `identities transfer`, `policies delete`,
+/// `connections delete`, `connection-points delete`, `mediators delete`,
+/// `terms deactivate`, `certificates delete`, `credential-providers delete`,
 /// `jwt-verification-strategies delete`, `delegation-vault revoke`,
 /// `delegation-vault revoke-user`, or `integrations delete` that would ask for
 /// a confirmation nobody can give, and an `integrations get`, `update`, or
@@ -765,7 +764,10 @@ fn refuse_before_connecting(command: &SharedCommand) -> Result<()> {
     match command {
         SharedCommand::ApiKeys(command) => command.refuse_without_terminal(),
         SharedCommand::Settings(command) => command.refuse_unforced_reset(Product::AgentStream),
-        SharedCommand::Users(command) => command.refuse_reserved_route(Product::AgentStream),
+        SharedCommand::Users { command: users, .. } => {
+            users.refuse_reserved_route(Product::AgentStream)?;
+            command.refuse_unconfirmed_removal()
+        }
         SharedCommand::Metrics(command) => command.refuse_unconfirmed_truncate(),
         SharedCommand::Logs(command) => command.refuse_unconfirmed_truncate(),
         SharedCommand::Integrations { command: integration, .. } => {
@@ -773,17 +775,17 @@ fn refuse_before_connecting(command: &SharedCommand) -> Result<()> {
             command.refuse_unconfirmed_removal()
         }
         SharedCommand::Policies { .. }
+        | SharedCommand::Secrets { .. }
+        | SharedCommand::Identities { .. }
+        | SharedCommand::ConnectionPoints { .. }
+        | SharedCommand::Mediators { .. }
+        | SharedCommand::Terms { .. }
         | SharedCommand::Connections { .. }
         | SharedCommand::Certificates { .. }
         | SharedCommand::CredentialProviders { .. }
         | SharedCommand::JwtVerificationStrategies { .. }
         | SharedCommand::DelegationVault { .. } => command.refuse_unconfirmed_removal(),
-        SharedCommand::Secrets { .. }
-        | SharedCommand::Identities(_)
-        | SharedCommand::ConnectionPoints(_)
-        | SharedCommand::Mediators(_)
-        | SharedCommand::UserSettings(_)
-        | SharedCommand::Terms(_)
+        SharedCommand::UserSettings(_)
         | SharedCommand::Notifications(_)
         | SharedCommand::TenantOwnership(_)
         | SharedCommand::Audit(_) => Ok(()),

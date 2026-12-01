@@ -38,19 +38,33 @@ pub enum UserCommand {
     },
     /// Delete a user by ID.
     ///
-    /// It runs at once, with no confirmation prompt. The user's access tokens
-    /// are revoked and their active sessions end. A user who signs in through
-    /// an OpenID or SAML provider is not removed: Agent Stream keeps the
-    /// record, disabled, and refuses their sign-ins through that provider.
-    /// Table output then says `Disabled user` instead of `Deleted user`. With
-    /// --output json the answer's `outcome` is `removed` or `disabled`. Agent
-    /// Stream refuses to delete an administrator or your own account. The ID
-    /// `integrations` is refused: it is a reserved route, not a user.
+    /// The command asks for confirmation first unless you pass --yes. The
+    /// user's access tokens are revoked and their active sessions end. A user
+    /// who signs in through an OpenID or SAML provider is not removed: Agent
+    /// Stream keeps the record, disabled, and refuses their sign-ins through
+    /// that provider. Table output then says `Disabled user` instead of
+    /// `Deleted user`. With --output json the answer's `outcome` is `removed`
+    /// or `kept`. Agent Stream refuses to delete an administrator or your own
+    /// account. The ID `integrations` is refused: it is a reserved route, not
+    /// a user.
+    #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// User's ID, as `list` prints it, not the username.
         user_id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
+
+/// Examples shown at the bottom of `users delete --help`.
+const DELETE_EXAMPLES: &str = r#"Examples:
+  Find the user's ID, then delete them after the prompt:
+    fabric agent-stream users list
+    fabric agent-stream users delete <user-id>
+
+  Delete them from a script, with no prompt:
+    fabric agent-stream users delete <user-id> --yes"#;
 
 /// Examples shown at the bottom of `users update --help`.
 const UPDATE_EXAMPLES: &str = r#"Examples:
@@ -67,13 +81,32 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
     echo '{"status": "disabled"}' | fabric agent-stream users update \
       <user-id> --file -"#;
 
+impl UserCommand {
+    /// Whether this is a delete that asks for confirmation first, because
+    /// --yes was not given.
+    fn asks_before_deleting(&self) -> bool {
+        matches!(self, Self::Delete { yes: false, .. })
+    }
+}
+
+impl commands::SharedCommand {
+    /// The shared form of an Agent Stream user command, which remembers
+    /// whether a delete asks for confirmation first.
+    pub(crate) fn users(command: UserCommand) -> Self {
+        Self::Users {
+            ask_first: command.asks_before_deleting(),
+            command: command.into(),
+        }
+    }
+}
+
 impl From<UserCommand> for commands::UserCommand {
     fn from(command: UserCommand) -> Self {
         match command {
             UserCommand::List => Self::List,
             UserCommand::Get { user_id } => Self::Get { user_id },
             UserCommand::Update { user_id, file } => Self::Update { user_id, file },
-            UserCommand::Delete { user_id } => Self::Delete { user_id },
+            UserCommand::Delete { user_id, .. } => Self::Delete { user_id },
         }
     }
 }
@@ -82,9 +115,9 @@ impl From<UserCommand> for commands::UserCommand {
 mod tests {
     use super::*;
     use crate::{
-        agent_stream::test_support::{scripted_agent_stream, start_lines},
+        agent_stream::test_support::{ScriptedPrompter, scripted_agent_stream, start_lines},
         client::GatewayClient,
-        commands::{Output, SharedCommand, run_shared},
+        commands::{Output, SharedCommand, run_shared, run_shared_with},
     };
 
     const TOKEN: &str = "aspat_test";
@@ -99,7 +132,7 @@ mod tests {
         let (host, requests) = scripted_agent_stream(vec![
             ("GET /api/v1/users/u-1", "HTTP/1.1 200 OK", user),
             ("PUT /api/v1/users/u-1", "HTTP/1.1 200 OK", user),
-            ("DELETE /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"outcome":"disabled"}"#),
+            ("DELETE /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"outcome":"kept"}"#),
             ("GET /api/v1/users", "HTTP/1.1 200 OK", "[]"),
         ])
         .await;
@@ -114,9 +147,12 @@ mod tests {
                 user_id: "u-1".to_owned(),
                 file: update.path().to_path_buf(),
             },
-            UserCommand::Delete { user_id: "u-1".to_owned() },
+            UserCommand::Delete {
+                user_id: "u-1".to_owned(),
+                yes: true,
+            },
         ] {
-            run_shared(&client, SharedCommand::Users(command.into()), Output::Json)
+            run_shared(&client, SharedCommand::users(command), Output::Json)
                 .await
                 .expect("the command succeeds");
         }
@@ -138,13 +174,10 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Users(
-                UserCommand::Update {
-                    user_id: "integrations".to_owned(),
-                    file: PathBuf::from("/nonexistent/user.json"),
-                }
-                .into(),
-            ),
+            SharedCommand::users(UserCommand::Update {
+                user_id: "integrations".to_owned(),
+                file: PathBuf::from("/nonexistent/user.json"),
+            }),
             Output::Table,
         )
         .await
@@ -164,12 +197,10 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Users(
-                UserCommand::Delete {
-                    user_id: "integrations".to_owned(),
-                }
-                .into(),
-            ),
+            SharedCommand::users(UserCommand::Delete {
+                user_id: "integrations".to_owned(),
+                yes: true,
+            }),
             Output::Table,
         )
         .await
@@ -180,5 +211,84 @@ mod tests {
             "'integrations' is a reserved route, not a user id, so there is no user to delete"
         );
         assert!(start_lines(&requests).is_empty());
+    }
+
+    fn delete(yes: bool) -> SharedCommand {
+        SharedCommand::users(UserCommand::Delete { user_id: "u-1".to_owned(), yes })
+    }
+
+    const USER_LIST: &str = r#"[{"user_id":"u-0","username":"grace"},{"user_id":"u-1","username":"ada"}]"#;
+
+    /// The name comes from the user list: Agent Stream sends a
+    /// `user.accessed` integration event for every read of one user's route.
+    #[tokio::test]
+    async fn a_declined_delete_names_the_user_from_the_list_and_sends_no_delete() {
+        let (host, requests) = scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", USER_LIST)]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete user 'ada' (u-1) on {host}?")]);
+        assert_eq!(prompter.aborted, ["Aborted. User 'u-1' was not deleted."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/users HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_answered_yes_sends_the_delete_after_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("DELETE /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"outcome":"removed"}"#),
+            ("GET /api/v1/users", "HTTP/1.1 200 OK", USER_LIST),
+        ])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/users HTTP/1.1", "DELETE /api/v1/users/u-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_user_listed_under_id_is_named_too() {
+        let (host, _) =
+            scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", r#"[{"id":"u-1","username":"ada"}]"#)])
+                .await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete user 'ada' (u-1) on {host}?")]);
+    }
+
+    #[tokio::test]
+    async fn a_user_the_list_lacks_is_named_by_id() {
+        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", "[]")]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete user u-1 on {host}?")]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_yes_sends_the_delete_without_asking() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("DELETE /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"outcome":"kept"}"#)]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host), delete(true), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["DELETE /api/v1/users/u-1 HTTP/1.1"]);
     }
 }

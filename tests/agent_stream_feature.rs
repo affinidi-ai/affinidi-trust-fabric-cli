@@ -389,7 +389,7 @@ fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
     ]);
 
     let update = fabric_on_stream(&host, &["secrets", "update", "stripe-live", "--file", "-"], r#"{"tags":["a"]}"#);
-    let delete = fabric_on_stream(&host, &["secrets", "delete", "stripe-live"], "");
+    let delete = fabric_on_stream(&host, &["secrets", "delete", "stripe-live", "--yes"], "");
 
     assert_eq!(stdout(&update), "Updated secret 's-1'\n", "{}", stderr(&update));
     assert_eq!(stdout(&delete), "Deleted secret 's-1'\n", "{}", stderr(&delete));
@@ -400,12 +400,12 @@ fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
 fn users_delete_says_whether_agent_stream_removed_or_kept_the_user() {
     let (host, _) = agent_stream_stand_in(vec![
         ("DELETE /api/v1/users/u-removed", "200 OK", r#"{"outcome":"removed"}"#),
-        ("DELETE /api/v1/users/u-kept", "200 OK", r#"{"outcome":"disabled"}"#),
+        ("DELETE /api/v1/users/u-kept", "200 OK", r#"{"outcome":"kept"}"#),
     ]);
 
-    let removed = fabric_on_stream(&host, &["users", "delete", "u-removed"], "");
-    let kept = fabric_on_stream(&host, &["users", "delete", "u-kept"], "");
-    let kept_json = fabric_on_stream(&host, &["--output", "json", "users", "delete", "u-kept"], "");
+    let removed = fabric_on_stream(&host, &["users", "delete", "u-removed", "--yes"], "");
+    let kept = fabric_on_stream(&host, &["users", "delete", "u-kept", "--yes"], "");
+    let kept_json = fabric_on_stream(&host, &["--output", "json", "users", "delete", "u-kept", "--yes"], "");
 
     assert_eq!(stdout(&removed), "Deleted user 'u-removed'\n", "{}", stderr(&removed));
     assert!(!stderr(&removed).contains("identity provider"), "{}", stderr(&removed));
@@ -419,7 +419,7 @@ fn users_delete_says_whether_agent_stream_removed_or_kept_the_user() {
         stderr(&kept)
     );
     let printed: serde_json::Value = serde_json::from_str(&stdout(&kept_json)).expect("JSON");
-    assert_eq!(printed, serde_json::json!({"outcome": "disabled"}));
+    assert_eq!(printed, serde_json::json!({"outcome": "kept"}));
     assert!(!stderr(&kept_json).contains("identity provider"), "{}", stderr(&kept_json));
 }
 
@@ -661,7 +661,7 @@ fn connections_delete_with_yes_sends_the_delete_without_asking() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn credential_deletes_and_revokes_without_yes_and_with_a_typed_host_and_no_terminal_send_nothing() {
+fn deletes_revokes_deactivates_and_transfers_without_yes_and_with_a_typed_host_and_no_terminal_send_nothing() {
     for (words, refusal) in [
         (&["certificates", "delete", "cert-1"][..], "refusing to delete 'cert-1'"),
         (&["credential-providers", "delete", "cp-1"], "refusing to delete 'cp-1'"),
@@ -669,6 +669,13 @@ fn credential_deletes_and_revokes_without_yes_and_with_a_typed_host_and_no_termi
         (&["delegation-vault", "revoke", "g-1"], "refusing to revoke 'g-1'"),
         (&["delegation-vault", "revoke-user", "3f9a0c"], "refusing to revoke '3f9a0c'"),
         (&["integrations", "delete", "in-1"], "refusing to delete 'in-1'"),
+        (&["secrets", "delete", "stripe-live"], "refusing to delete 'stripe-live'"),
+        (&["users", "delete", "u-1"], "refusing to delete 'u-1'"),
+        (&["connection-points", "delete", "cp-1"], "refusing to delete 'cp-1'"),
+        (&["mediators", "delete", "m-1"], "refusing to delete 'm-1'"),
+        (&["identities", "deactivate", "i-1"], "refusing to deactivate 'i-1'"),
+        (&["identities", "transfer", "i-1", "--file", "-"], "refusing to transfer 'i-1'"),
+        (&["terms", "deactivate"], "refusing to deactivate 'customer Terms of Use'"),
     ] {
         let (host, requests) = agent_stream_host();
         let args: Vec<&str> = ["agent-stream", "--host", &host]
@@ -851,8 +858,9 @@ fn identities_create_update_and_deactivate_print_the_agent_gateway_lines() {
         &["identities", "update", "i-1", "--file", "-"],
         r#"{"did_document":{"id":"did:webvh:x:agents/a"}}"#,
     );
-    let deactivate = fabric_on_stream(&host, &["identities", "deactivate", "i-1"], "");
-    let deactivate_json = fabric_on_stream(&host, &["--output", "json", "identities", "deactivate", "i-1"], "");
+    let deactivate = fabric_on_stream(&host, &["identities", "deactivate", "i-1", "--yes"], "");
+    let deactivate_json =
+        fabric_on_stream(&host, &["--output", "json", "identities", "deactivate", "i-1", "--yes"], "");
 
     assert_eq!(stdout(&create), "Created identity 'i-1'\n", "{}", stderr(&create));
     assert_eq!(stdout(&update), "Updated identity 'i-1'\n", "{}", stderr(&update));
@@ -883,7 +891,7 @@ fn identities_get_hides_a_key_pair_with_a_note_that_names_no_flag() {
 fn users_delete_with_output_json_prints_a_removed_outcome() {
     let (host, _) = agent_stream_stand_in(vec![("DELETE /api/v1/users/u-1", "200 OK", r#"{"outcome":"removed"}"#)]);
 
-    let output = fabric_on_stream(&host, &["--output", "json", "users", "delete", "u-1"], "");
+    let output = fabric_on_stream(&host, &["--output", "json", "users", "delete", "u-1", "--yes"], "");
 
     assert!(output.status.success(), "{}", stderr(&output));
     let printed: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
@@ -1237,10 +1245,10 @@ fn connections_connection_points_and_mediators_print_the_agent_gateway_lines() {
         (&["connections", "update", "g-1", "--file", "-"], "Updated connection 'g-1'\n"),
         (&["connections", "delete", "g-1", "--yes"], "Deleted connection 'g-1'\n"),
         (&["connection-points", "update", "cp-1", "--file", "-"], "Updated connection point 'cp-1'\n"),
-        (&["connection-points", "delete", "cp-1"], "Deleted connection point 'cp-1'\n"),
+        (&["connection-points", "delete", "cp-1", "--yes"], "Deleted connection point 'cp-1'\n"),
         (&["mediators", "create", "--file", "-"], "Created mediator 'm-1'\n"),
         (&["mediators", "update", "m-1", "--file", "-"], "Updated mediator 'm-1'\n"),
-        (&["mediators", "delete", "m-1"], "Deleted mediator 'm-1'\n"),
+        (&["mediators", "delete", "m-1", "--yes"], "Deleted mediator 'm-1'\n"),
     ] {
         let output = run(args);
 
@@ -1437,7 +1445,7 @@ fn user_settings_terms_notifications_and_tenant_ownership_print_the_agent_gatewa
         (&["user-settings", "set", "--file", "-"], "{\n  \"refresh_interval_seconds\": 60\n}\n"),
         (&["user-settings", "reset"], "{\n  \"refresh_interval_seconds\": 30\n}\n"),
         (&["terms", "status"], "{\n  \"accepted\": true,\n  \"required\": []\n}\n"),
-        (&["terms", "deactivate"], "Customer Terms of Use deactivated.\n"),
+        (&["terms", "deactivate", "--yes"], "Customer Terms of Use deactivated.\n"),
         (&["notifications", "welcome-template", "set", "--file", "-"], "Welcome notification template updated.\n"),
         (
             &["notifications", "send-welcome", "--user-id", "u-1", "--title", "Welcome", "--message", "Hello"],
