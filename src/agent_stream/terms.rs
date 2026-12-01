@@ -40,12 +40,26 @@ pub enum TermsCommand {
     Publish,
     /// Deactivate the published customer Terms of Use.
     ///
-    /// Runs without a prompt. The customer Terms of Use stop applying, and
-    /// the versions published so far are kept. To apply customer terms again,
-    /// save and publish a draft with a new `version`. Prints a confirmation
-    /// line, or `null` with --output json. Needs the terms.edit permission.
-    Deactivate,
+    /// The command asks for confirmation first unless you pass --yes. The
+    /// customer Terms of Use stop applying, and the versions published so far
+    /// are kept. To apply customer terms again, save and publish a draft with
+    /// a new `version`. Prints a confirmation line, or `null` with --output
+    /// json. Needs the terms.edit permission.
+    #[command(after_long_help = DEACTIVATE_EXAMPLES)]
+    Deactivate {
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
+
+/// Examples shown at the bottom of `terms deactivate --help`.
+const DEACTIVATE_EXAMPLES: &str = r#"Examples:
+  Deactivate the customer Terms of Use after the prompt:
+    fabric agent-stream terms deactivate
+
+  Deactivate them from a script, with no prompt:
+    fabric agent-stream terms deactivate --yes"#;
 
 /// Examples shown at the bottom of `terms draft --help`.
 const DRAFT_EXAMPLES: &str = r#"Examples:
@@ -60,6 +74,18 @@ const DRAFT_EXAMPLES: &str = r#"Examples:
       "requires_reconsent": true
     }"#;
 
+impl commands::SharedCommand {
+    /// The shared form of an Agent Stream terms command, which remembers
+    /// whether a deactivate asks for confirmation first, because --yes was
+    /// not given.
+    pub(crate) fn terms(command: TermsCommand) -> Self {
+        Self::Terms {
+            ask_first: matches!(command, TermsCommand::Deactivate { yes: false }),
+            command: command.into(),
+        }
+    }
+}
+
 impl From<TermsCommand> for commands::TermsCommand {
     fn from(command: TermsCommand) -> Self {
         match command {
@@ -69,7 +95,7 @@ impl From<TermsCommand> for commands::TermsCommand {
             TermsCommand::ProviderHealth => Self::ProviderHealth,
             TermsCommand::Draft(args) => Self::Draft(args),
             TermsCommand::Publish => Self::Publish,
-            TermsCommand::Deactivate => Self::Deactivate,
+            TermsCommand::Deactivate { .. } => Self::Deactivate,
         }
     }
 }
@@ -78,9 +104,11 @@ impl From<TermsCommand> for commands::TermsCommand {
 mod tests {
     use super::*;
     use crate::{
-        agent_stream::test_support::{json_file, run_stream, saved_login, scripted_agent_stream, start_lines},
+        agent_stream::test_support::{
+            ScriptedPrompter, json_file, run_stream, saved_login, scripted_agent_stream, start_lines,
+        },
         client::GatewayClient,
-        commands::{Output, SharedCommand, run_shared},
+        commands::{Output, SharedCommand, run_shared, run_shared_with},
     };
 
     const TOKEN: &str = "aspat_test";
@@ -113,9 +141,9 @@ mod tests {
                 file: draft.path().to_path_buf(),
             }),
             TermsCommand::Publish,
-            TermsCommand::Deactivate,
+            TermsCommand::Deactivate { yes: true },
         ] {
-            run_shared(&client, SharedCommand::Terms(command.into()), Output::Json)
+            run_shared(&client, SharedCommand::terms(command), Output::Json)
                 .await
                 .expect("the command succeeds");
         }
@@ -133,6 +161,46 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn a_declined_deactivate_names_the_host_and_sends_nothing() {
+        let (host, requests) = scripted_agent_stream(vec![]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(
+            &client(host.clone()),
+            SharedCommand::terms(TermsCommand::Deactivate { yes: false }),
+            Output::Table,
+            &mut prompter,
+        )
+        .await
+        .expect("a declined deactivate is not an error");
+
+        assert_eq!(prompter.questions, [format!("Deactivate the published customer Terms of Use on {host}?")]);
+        assert_eq!(prompter.aborted, ["Aborted. The customer Terms of Use were not deactivated."]);
+        assert!(start_lines(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deactivate_answered_yes_sends_the_deactivate() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("POST /api/v1/terms/customer/deactivate", "HTTP/1.1 204 No Content", "")])
+                .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(
+            &client(host),
+            SharedCommand::terms(TermsCommand::Deactivate { yes: false }),
+            Output::Table,
+            &mut prompter,
+        )
+        .await
+        .expect("deactivate");
+
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(start_lines(&requests), ["POST /api/v1/terms/customer/deactivate HTTP/1.1"]);
+    }
+
     #[tokio::test]
     async fn a_terms_code_agent_stream_sends_alone_comes_with_what_it_means() {
         for (status, body, hint) in [

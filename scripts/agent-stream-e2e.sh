@@ -276,7 +276,7 @@ cleanup() {
     case "${item}" in
       surface) what="surface ${surface}"; as surfaces delete "${surface}" >/dev/null ;;
       fake-surface) what="surface ${fake_surface}"; as surfaces delete "${fake_surface}" >/dev/null ;;
-      fake-secret) what="secret ${fake_secret}"; as secrets delete "${fake_secret}" >/dev/null ;;
+      fake-secret) what="secret ${fake_secret}"; as secrets delete "${fake_secret}" --yes >/dev/null ;;
       caller-key) what="the API keys of client ${surface} on surface ${surface}"; delete_api_keys "${surface}" "${surface}" ;;
       revoked-key)
         what="the API keys of client ${revoke_client} on surface ${surface}"
@@ -287,7 +287,7 @@ cleanup() {
         delete_api_keys "${fake_surface}" "${fake_surface}"
         ;;
       policy) what="policy ${policy}"; as policies delete "${policy}" --yes >/dev/null ;;
-      secret) what="secret ${secret}"; as secrets delete "${secret}" >/dev/null ;;
+      secret) what="secret ${secret}"; as secrets delete "${secret}" --yes >/dev/null ;;
       provider) what="provider ${provider}"; as providers delete "${provider}" </dev/null >/dev/null ;;
       settings) verb="put back" act="put back"; what="the audit settings"; restore_settings ;;
       login)

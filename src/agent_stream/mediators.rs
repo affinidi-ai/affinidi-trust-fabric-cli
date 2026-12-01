@@ -52,14 +52,28 @@ pub enum MediatorCommand {
     },
     /// Delete a mediator by ID.
     ///
-    /// It runs at once, with no confirmation prompt. Agent Stream stops the
-    /// listeners of the connection points that use the mediator, but keeps
-    /// those connection points. Needs the mediators.delete permission.
+    /// The command asks for confirmation first unless you pass --yes. Agent
+    /// Stream stops the listeners of the connection points that use the
+    /// mediator, but keeps those connection points. Needs the
+    /// mediators.delete permission.
+    #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// Mediator ID, as `list` prints it.
         id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
+
+/// Examples shown at the bottom of `mediators delete --help`.
+const DELETE_EXAMPLES: &str = r#"Examples:
+  Find the ID, then delete it after the prompt:
+    fabric agent-stream mediators list
+    fabric agent-stream mediators delete <id>
+
+  Delete it from a script, with no prompt:
+    fabric agent-stream mediators delete <id> --yes"#;
 
 /// Examples shown at the bottom of `mediators create --help`.
 const CREATE_EXAMPLES: &str = r#"Examples:
@@ -73,6 +87,25 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
     echo '{"status": "disabled"}' | fabric agent-stream mediators update \
       <id> --file -"#;
 
+impl MediatorCommand {
+    /// Whether this is a delete that asks for confirmation first, because
+    /// --yes was not given.
+    fn asks_before_deleting(&self) -> bool {
+        matches!(self, Self::Delete { yes: false, .. })
+    }
+}
+
+impl commands::SharedCommand {
+    /// The shared form of an Agent Stream mediator command, which
+    /// remembers whether a delete asks for confirmation first.
+    pub(crate) fn mediators(command: MediatorCommand) -> Self {
+        Self::Mediators {
+            ask_first: command.asks_before_deleting(),
+            command: command.into(),
+        }
+    }
+}
+
 impl From<MediatorCommand> for commands::CrudCommand {
     fn from(command: MediatorCommand) -> Self {
         match command {
@@ -80,7 +113,7 @@ impl From<MediatorCommand> for commands::CrudCommand {
             MediatorCommand::Get { id } => Self::Get { id },
             MediatorCommand::Create(args) => Self::Create(args),
             MediatorCommand::Update { id, file } => Self::Update { id, file },
-            MediatorCommand::Delete { id } => Self::Delete { id },
+            MediatorCommand::Delete { id, .. } => Self::Delete { id },
         }
     }
 }
@@ -89,9 +122,9 @@ impl From<MediatorCommand> for commands::CrudCommand {
 mod tests {
     use super::*;
     use crate::{
-        agent_stream::test_support::{json_file, scripted_agent_stream, start_lines},
+        agent_stream::test_support::{ScriptedPrompter, json_file, scripted_agent_stream, start_lines},
         client::GatewayClient,
-        commands::{Output, SharedCommand, run_shared},
+        commands::{Output, SharedCommand, run_shared, run_shared_with},
     };
 
     const TOKEN: &str = "aspat_test";
@@ -123,9 +156,12 @@ mod tests {
                 id: "m-1".to_owned(),
                 file: file(),
             },
-            MediatorCommand::Delete { id: "m-1".to_owned() },
+            MediatorCommand::Delete {
+                id: "m-1".to_owned(),
+                yes: true,
+            },
         ] {
-            run_shared(&client, SharedCommand::Mediators(command.into()), Output::Json)
+            run_shared(&client, SharedCommand::mediators(command), Output::Json)
                 .await
                 .expect("the command succeeds");
         }
@@ -140,5 +176,62 @@ mod tests {
                 "DELETE /api/v1/mediators/m-1 HTTP/1.1",
             ]
         );
+    }
+
+    fn delete(yes: bool) -> SharedCommand {
+        SharedCommand::mediators(MediatorCommand::Delete { id: "m-1".to_owned(), yes })
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_names_the_mediator_and_host_and_sends_no_delete() {
+        let (host, requests) = scripted_agent_stream(vec![(
+            "GET /api/v1/mediators/m-1",
+            "HTTP/1.1 200 OK",
+            r#"{"id":"m-1","name":"EU mediator"}"#,
+        )])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete mediator 'EU mediator' (m-1) on {host}?")]);
+        assert_eq!(prompter.aborted, ["Aborted. Mediator 'm-1' was not deleted."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/mediators/m-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_answered_yes_sends_the_delete_after_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/mediators/m-1", "HTTP/1.1 200 OK", r#"{"id":"m-1","name":"EU mediator"}"#),
+            ("DELETE /api/v1/mediators/m-1", "HTTP/1.1 204 No Content", ""),
+        ])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/mediators/m-1 HTTP/1.1", "DELETE /api/v1/mediators/m-1 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_yes_sends_the_delete_without_asking() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("DELETE /api/v1/mediators/m-1", "HTTP/1.1 204 No Content", "")]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host), delete(true), Output::Table, &mut prompter)
+            .await
+            .expect("delete");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["DELETE /api/v1/mediators/m-1 HTTP/1.1"]);
     }
 }
