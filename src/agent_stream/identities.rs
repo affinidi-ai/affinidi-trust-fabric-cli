@@ -67,8 +67,12 @@ pub enum IdentityCommand {
     /// Transfer an identity to a new controller.
     ///
     /// The command asks for confirmation first unless you pass --yes, and the
-    /// transfer cannot be undone. With `--file -` the document comes from
-    /// standard input, which then cannot answer the prompt, so pass --yes.
+    /// transfer cannot be undone. The question names the document's
+    /// `new_controller`, so the document is read first: a missing file, or a
+    /// document without `new_controller`, is refused before the question, and
+    /// the document the question named is the one sent. With `--file -` the
+    /// document comes from standard input, which then cannot answer the
+    /// prompt, so pass --yes.
     /// `new_controller` must be a DID. `current_owner_authorization` proves
     /// control of the identity's current signing key: a compact JWS (alg
     /// EdDSA, with a `kid` naming a verification method of this DID) whose
@@ -265,7 +269,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent_stream::test_support::{ScriptedPrompter, scripted_agent_stream, start_lines},
+        agent_stream::test_support::{ScriptedPrompter, request_body, scripted_agent_stream, start_lines},
         client::GatewayClient,
         commands::{Cli, Output, SharedCommand, run_shared, run_shared_with},
     };
@@ -485,34 +489,95 @@ mod tests {
         assert_eq!(start_lines(&requests), ["DELETE /api/v1/identities/i-1 HTTP/1.1"]);
     }
 
+    const TRANSFER: &str = r#"{"new_controller":"did:web:partner.example.com","current_owner_authorization":"jws"}"#;
+
+    fn transfer(
+        file: &std::path::Path,
+        yes: bool,
+    ) -> SharedCommand {
+        SharedCommand::identities(IdentityCommand::Transfer {
+            id: "i-1".to_owned(),
+            file: file.to_path_buf(),
+            yes,
+        })
+    }
+
     #[tokio::test]
-    async fn a_declined_transfer_warns_and_sends_no_transfer() {
+    async fn a_declined_transfer_names_where_the_identity_goes_warns_and_sends_no_transfer() {
         let (host, requests) =
             scripted_agent_stream(vec![("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY)]).await;
-        let document = json_file(r#"{"new_controller":"did:web:partner.example.com"}"#);
+        let document = json_file(TRANSFER);
         let mut prompter = ScriptedPrompter::answering(false);
 
-        run_shared_with(
-            &client(host.clone()),
-            SharedCommand::identities(IdentityCommand::Transfer {
-                id: "i-1".to_owned(),
-                file: document.path().to_path_buf(),
-                yes: false,
-            }),
-            Output::Table,
-            &mut prompter,
-        )
-        .await
-        .expect("a declined transfer is not an error");
+        run_shared_with(&client(host.clone()), transfer(document.path(), false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined transfer is not an error");
 
         assert_eq!(
             prompter.questions,
             [format!(
-                "Transfer identity 'did:webvh:abc:example.com:agents:billing' (i-1) on {host}? This cannot be undone."
+                "Transfer identity 'did:webvh:abc:example.com:agents:billing' (i-1) on {host} to \
+                 did:web:partner.example.com? This cannot be undone."
             )]
         );
         assert_eq!(prompter.aborted, ["Aborted. Identity 'i-1' was not transferred."]);
         assert_eq!(start_lines(&requests), ["GET /api/v1/identities/i-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_answered_yes_sends_the_document_the_question_named() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("POST /api/v1/identities/i-1/transfer", "HTTP/1.1 200 OK", r#"{"id":"i-1"}"#),
+            ("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY),
+        ])
+        .await;
+        let document = json_file(TRANSFER);
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), transfer(document.path(), false), Output::Json, &mut prompter)
+            .await
+            .expect("transfer");
+
+        assert_eq!(prompter.questions.len(), 1);
+        assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/identities/i-1 HTTP/1.1", "POST /api/v1/identities/i-1/transfer HTTP/1.1"]
+        );
+        let sent: serde_json::Value =
+            serde_json::from_str(request_body(&requests.lock().unwrap()[1])).expect("JSON body");
+        assert_eq!(sent, serde_json::from_str::<serde_json::Value>(TRANSFER).expect("JSON"));
+    }
+
+    #[tokio::test]
+    async fn a_transfer_with_no_document_or_no_new_controller_is_refused_before_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![]).await;
+        let no_controller = json_file(r#"{"current_owner_authorization":"jws"}"#);
+        let not_json = json_file("not json");
+        let missing = no_controller
+            .path()
+            .with_extension("missing");
+
+        for (file, refusal) in [
+            (no_controller.path(), "the --file document has no `new_controller`"),
+            (not_json.path(), ""),
+            (missing.as_path(), ""),
+        ] {
+            let mut prompter = ScriptedPrompter::answering(true);
+
+            let error = run_shared_with(&client(host.clone()), transfer(file, false), Output::Table, &mut prompter)
+                .await
+                .expect_err("refused before the question");
+
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(refusal),
+                "{error:#}"
+            );
+            assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        }
+        assert!(start_lines(&requests).is_empty(), "{:?}", start_lines(&requests));
     }
 
     #[test]
@@ -531,11 +596,45 @@ mod tests {
             }
             .asks_first()
         );
+        let transfer = |yes| IdentityCommand::Transfer {
+            id: "i-1".to_owned(),
+            file: PathBuf::from("transfer.json"),
+            yes,
+        };
+        assert!(transfer(false).asks_first());
+        assert!(!transfer(true).asks_first());
         assert!(!IdentityCommand::History { id: "i-1".to_owned() }.asks_first());
         assert!(Cli::try_parse_from(["fabric", "agent-stream", "identities", "deactivate", "i-1", "--yes"]).is_ok());
         assert!(
+            Cli::try_parse_from([
+                "fabric",
+                "agent-stream",
+                "identities",
+                "transfer",
+                "i-1",
+                "--file",
+                "t.json",
+                "--yes"
+            ])
+            .is_ok()
+        );
+        assert!(
             Cli::try_parse_from(["fabric", "agent-gateway", "identities", "deactivate", "i-1", "--yes"]).is_err(),
             "Agent Gateway's identities deactivate keeps its flags"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "fabric",
+                "agent-gateway",
+                "identities",
+                "transfer",
+                "i-1",
+                "--file",
+                "t.json",
+                "--yes"
+            ])
+            .is_err(),
+            "Agent Gateway's identities transfer keeps its flags"
         );
     }
 }

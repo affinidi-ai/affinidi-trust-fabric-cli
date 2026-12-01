@@ -2376,14 +2376,16 @@ impl Prompter for AtTheTerminal {
 
 /// What a shared command that asks first is about to do: the `verb` and `id`
 /// a refusal names, the `action` its question starts with, the `target` the
-/// question describes, the `warning` that follows the question, if any, and
-/// the `aborted` line reported when the answer is no.
+/// question describes, where an identity transfer sends the identity, the
+/// `warning` that follows the question, if any, and the `aborted` line
+/// reported when the answer is no.
 #[cfg(feature = "agent-stream")]
 struct Confirmation<'a> {
     verb: &'static str,
     id: &'a str,
     action: &'static str,
     target: Target,
+    new_controller: Option<String>,
     warning: Option<&'static str>,
     aborted: String,
 }
@@ -2394,9 +2396,11 @@ enum Target {
     /// One entity, whose name the question reads from this path.
     Entity(String),
     /// One entity, whose name the question reads from its entry in the list
-    /// at this path, for an entity whose own route answers with content the
-    /// question must not fetch, such as a secret's value.
-    Listed(String),
+    /// at `path`, the one whose `id_field` is the id, for an entity whose own
+    /// route answers with content the question must not fetch, such as a
+    /// secret's value, or reports the read, as Agent Stream's user route sends
+    /// a `user.accessed` integration event.
+    Listed { path: String, id_field: &'static str },
     /// The appliance itself: the question names the host only.
     Appliance,
     /// Every grant of a user hash, with how many there are once
@@ -2420,6 +2424,7 @@ impl<'a> Confirmation<'a> {
             id,
             action,
             target: Target::Entity(path),
+            new_controller: None,
             warning: None,
             aborted: format!("Aborted. {what} '{}' was not deleted.", sanitize_whole(id)),
         }
@@ -2439,6 +2444,7 @@ impl<'a> Confirmation<'a> {
             id,
             action,
             target: Target::Entity(entity_path(IDENTITIES_PATH, id)),
+            new_controller: None,
             warning: Some("This cannot be undone."),
             aborted: format!("Aborted. Identity '{}' was not {done}.", sanitize_whole(id)),
         }
@@ -2457,6 +2463,16 @@ impl<'a> Confirmation<'a> {
         if let Target::UserGrants { count } = &mut self.target {
             *count = count_user_grants(client, self.id).await;
         }
+        self
+    }
+
+    /// This confirmation, naming `transfer` as the document of the identity
+    /// transfer it asks about, whose `new_controller` the question then names.
+    fn with_transfer(
+        mut self,
+        transfer: Option<&IdentityTransfer>,
+    ) -> Self {
+        self.new_controller = transfer.map(|transfer| sanitize_whole(&transfer.new_controller));
         self
     }
 
@@ -2484,8 +2500,17 @@ impl<'a> Confirmation<'a> {
         let host = sanitize_for_terminal(client.host());
         let id = sanitize_whole(self.id);
         match &self.target {
-            Target::Entity(path) => format!("{} {}?", self.action, describe_target(client, path, self.id).await),
-            Target::Listed(path) => format!("{} {}?", self.action, describe_listed(client, path, self.id).await),
+            Target::Entity(path) => {
+                let to = self
+                    .new_controller
+                    .as_deref()
+                    .map(|controller| format!(" to {controller}"))
+                    .unwrap_or_default();
+                format!("{} {}{to}?", self.action, describe_target(client, path, self.id).await)
+            }
+            Target::Listed { path, id_field } => {
+                format!("{} {}?", self.action, describe_listed(client, path, id_field, self.id).await)
+            }
             Target::Appliance => format!("{} on {host}?", self.action),
             Target::UserGrants { count: Some(0) } => {
                 format!("The grant list shows no grants of user hash {id} on {host}. Revoke anyway?")
@@ -2582,6 +2607,7 @@ impl SharedCommand {
                 id,
                 action: "Revoke grant",
                 target: Target::Entity(encoded_path(DELEGATION_VAULT_PATH, id)),
+                new_controller: None,
                 warning: None,
                 aborted: format!("Aborted. Grant '{}' was not revoked.", sanitize_whole(id)),
             }),
@@ -2593,6 +2619,7 @@ impl SharedCommand {
                 id: user_hash,
                 action: "Revoke every grant of user hash",
                 target: Target::UserGrants { count: None },
+                new_controller: None,
                 warning: None,
                 aborted: format!("Aborted. The grants of user hash '{}' were not revoked.", sanitize_whole(user_hash)),
             }),
@@ -2601,13 +2628,22 @@ impl SharedCommand {
                 ask_first: true,
                 ..
             } => Some(Confirmation {
-                target: Target::Listed(SECRETS_PATH.to_owned()),
+                target: Target::Listed {
+                    path: SECRETS_PATH.to_owned(),
+                    id_field: "id",
+                },
                 ..Confirmation::delete(secret, "Delete secret", "Secret", String::new())
             }),
             Self::Users {
                 command: UserCommand::Delete { user_id },
                 ask_first: true,
-            } => Some(Confirmation::delete(user_id, "Delete user", "User", entity_path(USERS_PATH, user_id))),
+            } => Some(Confirmation {
+                target: Target::Listed {
+                    path: USERS_PATH.to_owned(),
+                    id_field: "user_id",
+                },
+                ..Confirmation::delete(user_id, "Delete user", "User", String::new())
+            }),
             Self::ConnectionPoints {
                 command: CrudCommand::Delete { id },
                 ask_first: true,
@@ -2637,11 +2673,42 @@ impl SharedCommand {
                 id: "customer Terms of Use",
                 action: "Deactivate the published customer Terms of Use",
                 target: Target::Appliance,
+                new_controller: None,
                 warning: None,
                 aborted: "Aborted. The customer Terms of Use were not deactivated.".to_owned(),
             }),
             _ => None,
         }
+    }
+
+    /// The document of an `identities transfer` that asks first, read and
+    /// checked before the question so the question can name where the
+    /// identity goes, and a missing file or a document without a
+    /// `new_controller` is refused before anyone answers it. The document is
+    /// what is then sent, so `--file -` is read once. `None` for every other
+    /// command.
+    fn transfer_to_confirm(&self) -> Result<Option<IdentityTransfer>> {
+        let Self::Identities {
+            command: IdentityCommand::Transfer { id, file },
+            ask_first: true,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let document = read_json(file)?;
+        let Some(new_controller) = document
+            .get("new_controller")
+            .and_then(Value::as_str)
+            .filter(|controller| !controller.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            bail!("the --file document has no `new_controller`, the DID the identity is transferred to");
+        };
+        Ok(Some(IdentityTransfer {
+            id: id.clone(),
+            new_controller,
+            document,
+        }))
     }
 
     /// This command, with the secret of a `secrets delete` that asks first
@@ -2704,6 +2771,15 @@ impl SharedCommand {
     }
 }
 
+/// An identity transfer whose document was read before its question: the
+/// identity, the `new_controller` the question names, and the document sent.
+#[cfg(feature = "agent-stream")]
+struct IdentityTransfer {
+    id: String,
+    new_controller: String,
+    document: Value,
+}
+
 #[cfg(feature = "agent-stream")]
 async fn run_shared_command(
     client: &GatewayClient,
@@ -2716,10 +2792,12 @@ async fn run_shared_command(
         .await?
         .with_resolved_secret(client)
         .await?;
+    let transfer = command.transfer_to_confirm()?;
     if let Some(confirmation) = command.confirmation() {
         let confirmation = confirmation
             .with_grant_count(client)
-            .await;
+            .await
+            .with_transfer(transfer.as_ref());
         if !prompter
             .ask(confirmation.verb, confirmation.id, confirmation.question(client))
             .await?
@@ -2727,6 +2805,14 @@ async fn run_shared_command(
             prompter.aborted(&confirmation.aborted);
             return Ok(());
         }
+    }
+    // The document was read before the question, so the transfer sends the
+    // document the question named.
+    if let Some(transfer) = transfer {
+        let value = client
+            .request(Method::POST, &identity_action(&transfer.id, "transfer"), Some(transfer.document))
+            .await?;
+        return print_value(&value, output);
     }
     let command = match command {
         SharedCommand::TenantOwnership(change) => {
@@ -15214,12 +15300,13 @@ async fn describe_target(
     named_on_host(client, name, id)
 }
 
-/// [`describe_target`], reading the name from the entity whose `id` is `id`
-/// in the list at `path` rather than from the entity's own route.
+/// [`describe_target`], reading the name from the entity whose `id_field` is
+/// `id` in the list at `path` rather than from the entity's own route.
 #[cfg(feature = "agent-stream")]
 async fn describe_listed(
     client: &GatewayClient,
     path: &str,
+    id_field: &str,
     id: &str,
 ) -> String {
     let name = client
@@ -15230,7 +15317,7 @@ async fn describe_listed(
             listed
                 .as_array()?
                 .iter()
-                .find(|entity| string_field(entity, "id") == Some(id))
+                .find(|entity| string_field(entity, id_field) == Some(id))
                 .and_then(entity_name)
         });
     named_on_host(client, name, id)

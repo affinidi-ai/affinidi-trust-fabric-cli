@@ -217,14 +217,13 @@ mod tests {
         SharedCommand::users(UserCommand::Delete { user_id: "u-1".to_owned(), yes })
     }
 
+    const USER_LIST: &str = r#"[{"user_id":"u-0","username":"grace"},{"user_id":"u-1","username":"ada"}]"#;
+
+    /// The name comes from the user list: Agent Stream sends a
+    /// `user.accessed` integration event for every read of one user's route.
     #[tokio::test]
-    async fn a_declined_delete_names_the_user_and_host_and_sends_no_delete() {
-        let (host, requests) = scripted_agent_stream(vec![(
-            "GET /api/v1/users/u-1",
-            "HTTP/1.1 200 OK",
-            r#"{"user_id":"u-1","username":"ada"}"#,
-        )])
-        .await;
+    async fn a_declined_delete_names_the_user_from_the_list_and_sends_no_delete() {
+        let (host, requests) = scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", USER_LIST)]).await;
         let mut prompter = ScriptedPrompter::answering(false);
 
         run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
@@ -233,14 +232,14 @@ mod tests {
 
         assert_eq!(prompter.questions, [format!("Delete user 'ada' (u-1) on {host}?")]);
         assert_eq!(prompter.aborted, ["Aborted. User 'u-1' was not deleted."]);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/users/u-1 HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/users HTTP/1.1"]);
     }
 
     #[tokio::test]
     async fn a_delete_answered_yes_sends_the_delete_after_the_question() {
         let (host, requests) = scripted_agent_stream(vec![
-            ("GET /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"user_id":"u-1","username":"ada"}"#),
             ("DELETE /api/v1/users/u-1", "HTTP/1.1 200 OK", r#"{"outcome":"removed"}"#),
+            ("GET /api/v1/users", "HTTP/1.1 200 OK", USER_LIST),
         ])
         .await;
         let mut prompter = ScriptedPrompter::answering(true);
@@ -250,7 +249,19 @@ mod tests {
             .expect("delete");
 
         assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/users/u-1 HTTP/1.1", "DELETE /api/v1/users/u-1 HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/users HTTP/1.1", "DELETE /api/v1/users/u-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_user_the_list_lacks_is_named_by_id() {
+        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", "[]")]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete user u-1 on {host}?")]);
     }
 
     #[tokio::test]

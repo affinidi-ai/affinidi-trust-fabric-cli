@@ -291,13 +291,20 @@ entry of the top-level `headers` object) and masks any other, at any depth, whic
 again or store it in Secrets behind `headers_secret_id`, so Agent Gateway's
 names no other product. `tenant-ownership` takes Agent Stream's
 own resource kinds, so `run_shared` sends it straight to `run_ownership_change`, which
-the Agent Gateway command also ends in. An Agent Stream delete or revoke without `--yes`
-(`policies delete`, `connections delete`, `certificates delete`,
-`credential-providers delete`, `jwt-verification-strategies delete`,
-`delegation-vault revoke`, `revoke-user`, and `integrations delete`)
+the Agent Gateway command also ends in. An Agent Stream delete, revoke, deactivate, or
+transfer without `--yes` (`secrets delete`, `users delete`, `policies delete`,
+`connections delete`, `connection-points delete`, `mediators delete`,
+`certificates delete`, `credential-providers delete`,
+`jwt-verification-strategies delete`, `delegation-vault revoke`, `revoke-user`,
+`integrations delete`, `identities deactivate`, `identities transfer`, and
+`terms deactivate`)
 carries `ask_first`, so `run_shared` asks first through a `Prompter`, the terminal in a
 real run and `ScriptedPrompter` in tests, and `refuse_before_connecting` refuses it with
-no terminal before anything is sent. Before asking, `revoke-user` counts the hash's grants
+no terminal before anything is sent. The `secrets delete` and `users delete` questions
+read the name from the list rather than the entity's own route, which answers with the
+secret's value, or, for a user, sends a `user.accessed` integration event. `identities
+transfer` reads its document before asking, names its `new_controller` in the question,
+and sends that same document. Before asking, `revoke-user` counts the hash's grants
 in the grant list, so the question says how many the list shows; with none, it asks whether
 to revoke anyway. When the grant list can't be read, for example without
 `delegation_vault.view`, the question names every grant of the hash instead. The revoke
@@ -346,7 +353,7 @@ In `run_and_print`, a value is printed by one of three paths:
 - A delete or update with a confirmation prints one line from `confirmation_line`, such
   as `Deleted issuer 'i-1'`, through `print_outcome`. `users delete` takes its line from
   `user_delete_line`: `Disabled user '<id>'` when Agent Stream answers `{"outcome":
-  "disabled"}`, because it kept the record of a user who signs in through an identity
+  "kept"}`, because it kept the record of a user who signs in through an identity
   provider, with a `note:` on standard error saying so, and `Deleted user '<id>'`
   otherwise.
 - A list with a layout prints through `print_list`, which renders a `tables::Layout`
