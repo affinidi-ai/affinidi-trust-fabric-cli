@@ -2440,11 +2440,11 @@ impl<'a> Confirmation<'a> {
         what: &str,
         path: String,
     ) -> Self {
-        Self::listed_delete(id, action, what, Target::Entity(path))
+        Self::delete_of(id, action, what, Target::Entity(path))
     }
 
     /// [`Self::delete`] for an entity the question names through `target`.
-    fn listed_delete(
+    fn delete_of(
         id: &'a str,
         action: &'static str,
         what: &str,
@@ -2522,26 +2522,39 @@ impl<'a> Confirmation<'a> {
     ) -> String {
         let host = sanitize_for_terminal(client.host());
         let id = sanitize_whole(self.id);
-        match &self.target {
-            Target::Entity(path) => format!("{} {}?", self.action, describe_target(client, path, self.id).await),
+        let target = match &self.target {
+            Target::Entity(path) => describe_target(client, path, self.id).await,
             Target::Listed { path, id_fields, wrapper } => {
-                let to = self
-                    .new_controller
-                    .as_deref()
-                    .map(|controller| format!(" to {controller}"))
-                    .unwrap_or_default();
-                let target = describe_listed(client, path, id_fields, *wrapper, self.id).await;
-                format!("{} {target}{to}?", self.action)
+                describe_listed(client, path, id_fields, *wrapper, self.id).await
             }
-            Target::Appliance => format!("{} on {host}?", self.action),
-            Target::UserGrants { count: Some(0) } => {
+            Target::Appliance => format!("on {host}"),
+            Target::UserGrants { count } => return self.grants_question(*count, &id, &host),
+        };
+        // Every target names where a transfer goes, so a question can't leave
+        // the destination out because of the target it reads the name from.
+        let to = self
+            .new_controller
+            .as_deref()
+            .map(|controller| format!(" to {controller}"))
+            .unwrap_or_default();
+        format!("{} {target}{to}?", self.action)
+    }
+
+    /// The question of a revoke-user: the user hash, and how many of its
+    /// grants the grant list shows when it could be read.
+    fn grants_question(
+        &self,
+        count: Option<usize>,
+        id: &str,
+        host: &str,
+    ) -> String {
+        match count {
+            Some(0) => {
                 format!("The grant list shows no grants of user hash {id} on {host}. Revoke anyway?")
             }
-            Target::UserGrants { count: Some(1) } => format!("Revoke 1 grant of user hash {id} on {host}?"),
-            Target::UserGrants { count: Some(count) } => {
-                format!("Revoke {count} grants of user hash {id} on {host}?")
-            }
-            Target::UserGrants { count: None } => format!("{} {id} on {host}?", self.action),
+            Some(1) => format!("Revoke 1 grant of user hash {id} on {host}?"),
+            Some(count) => format!("Revoke {count} grants of user hash {id} on {host}?"),
+            None => format!("{} {id} on {host}?", self.action),
         }
     }
 }
@@ -2645,7 +2658,7 @@ impl SharedCommand {
                 command: SecretCommand::Delete { secret },
                 ask_first: true,
                 ..
-            } => Some(Confirmation::listed_delete(
+            } => Some(Confirmation::delete_of(
                 secret,
                 "Delete secret",
                 "Secret",
@@ -2658,7 +2671,7 @@ impl SharedCommand {
             Self::Users {
                 command: UserCommand::Delete { user_id },
                 ask_first: true,
-            } => Some(Confirmation::listed_delete(
+            } => Some(Confirmation::delete_of(
                 user_id,
                 "Delete user",
                 "User",
@@ -13292,8 +13305,6 @@ async fn run_identities(
     }
 }
 
-/// Builds the path of an identity sub-resource such as `history`, or of a POST
-/// verb such as `rotate-keys`.
 /// Transfers the identity `id` with `document`, the request body
 /// `identities transfer` reads from its file.
 async fn transfer_identity(
@@ -13306,6 +13317,8 @@ async fn transfer_identity(
         .await
 }
 
+/// Builds the path of an identity sub-resource such as `history`, or of a POST
+/// verb such as `rotate-keys`.
 fn identity_action(
     id: &str,
     action: &str,
@@ -14560,6 +14573,26 @@ mod identity_access_tests {
             api_key_prompt(Product::AgentStream, ApiKeyAction::Rotate, target, "pipe-1"),
             "Rotate API key 'billing' (ak_1) on http://localhost:8080 of Surface pipe-1? Its current secret will \
              stop working immediately."
+        );
+    }
+
+    /// The destination of a transfer is part of the question whatever target
+    /// names the entity, so a target that reads the name another way can't
+    /// drop it.
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn a_question_names_the_transfer_destination_for_any_target() {
+        let client = GatewayClient::for_agent_stream("http://localhost:9".to_owned(), "aspat_test").expect("client");
+        let confirmation = Confirmation {
+            new_controller: Some("did:web:partner.example.com".to_owned()),
+            ..Confirmation::new("transfer", "i-1", "Transfer everything", Target::Appliance, String::new())
+        };
+
+        assert_eq!(
+            confirmation
+                .question(&client)
+                .await,
+            "Transfer everything on http://localhost:9 to did:web:partner.example.com?"
         );
     }
 
