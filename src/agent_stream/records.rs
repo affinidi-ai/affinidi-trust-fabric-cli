@@ -15,11 +15,31 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal},
+    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
     commands::{Output, confirmation_line, entity_path},
     surface_validate::{self, Change},
     tables,
 };
+
+/// Names a record already read in a confirmation question, as
+/// `describe_target` does from the record's route: `'name' (id) on host`, or
+/// `id on host` when `record` has no `name`.
+pub fn named_target(
+    client: &GatewayClient,
+    record: &Value,
+    id: &str,
+) -> String {
+    let id = sanitize_whole(id);
+    let host = sanitize_for_terminal(client.host());
+    match record
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("'{}' ({id}) on {host}", sanitize_for_terminal(name)),
+        None => format!("{id} on {host}"),
+    }
+}
 
 /// Longest id the CLI puts in a record's path. For prompt templates this is
 /// Agent Stream's own rule; for members and teams, whose ids Agent Stream

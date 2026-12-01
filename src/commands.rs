@@ -2309,7 +2309,9 @@ pub(crate) async fn run_shared_with(
     })
 }
 
-/// Where the confirmation of a shared command that asks first is answered.
+/// Where the confirmation of a command that asks first is answered: a shared
+/// command run through `run_shared_with`, or a Stream-only delete run through
+/// its group's `run_with`.
 #[cfg(feature = "agent-stream")]
 pub(crate) trait Prompter {
     /// Asks the question `question` builds and returns whether the answer is

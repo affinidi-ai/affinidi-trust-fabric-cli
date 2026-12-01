@@ -478,10 +478,14 @@ then hands the command to its `run_with` with `AtTheTerminal` as the `Prompter`;
 call `run_with` with a `ScriptedPrompter`. `run_with` asks through `ask_first` just before
 the delete or save, after the checks that need no answer, so a bad id or a version that
 can't be removed is refused without a question. The question names the record through
-`describe_target`, which reads its name from the record's own route, and says what Agent
-Stream deletes with it: a surface's question counts the surface's API keys at
-`/v1/api-keys/<id>`, and a provider's says whether it is built-in or custom and what that
-means for the surfaces on it. With `--yes`, none of those reads are made.
+`describe_target`, which reads its name from the record's own route, except where the
+command has already read the record: `prompts remove-version` and `providers delete` name it
+from that read through `records::named_target`. The question also says what Agent Stream
+deletes with the record: a surface's question names the surface's API keys and how many
+`/v1/api-keys/<id>` lists, which Agent Stream filters by the login's scope although the
+delete removes every key, and a provider's says whether it is built-in or custom and what
+that means for the surfaces on it, including that Agent Stream ignores a custom provider
+whose id a built-in one has in another case. With `--yes`, none of those reads are made.
 
 `fabric agent-stream providers` (in [`agent_stream/providers.rs`](src/agent_stream/providers.rs))
 manages the Model catalog, which Agent Stream keeps in two stores. `Catalog::read` reads

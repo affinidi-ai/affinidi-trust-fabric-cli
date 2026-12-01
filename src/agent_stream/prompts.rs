@@ -515,12 +515,11 @@ async fn run_with(
                 .read(&client, &args.id)
                 .await?;
             let after = without_version(&before, args.version)?;
-            let path = PROMPTS.record_path(&args.id)?;
             let question = async {
                 format!(
                     "Remove version {} of prompt template {}? Agent Stream keeps no copy of it.",
                     args.version,
-                    describe_target(&client, &path, &args.id).await
+                    records::named_target(&client, &before, &args.id)
                 )
             };
             let aborted = format!(

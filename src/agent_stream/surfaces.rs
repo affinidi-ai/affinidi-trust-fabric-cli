@@ -251,8 +251,9 @@ pub enum SurfaceCommand {
     /// to an archive.
     ///
     /// The command asks for confirmation first unless you pass --yes. The
-    /// question names the surface and counts the API keys of it that your
-    /// login can list. Without a terminal the command refuses before sending
+    /// question names the surface and how many of its API keys your login can
+    /// list; every key of the surface is deleted, including ones your login
+    /// can't see. Without a terminal the command refuses before sending
     /// anything unless --yes is given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
@@ -625,7 +626,9 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
 
 /// The question `surfaces delete` asks: the surface, by name when it has one,
 /// and what Agent Stream deletes with it, with the number of its API keys the
-/// login can list. The number is left out when the key list can't be read.
+/// login can list. Agent Stream filters that list by the login's scope but
+/// deletes every key of the surface, so the keys are named even when the
+/// login lists none, and the number is left out when the list can't be read.
 async fn delete_question(
     client: &GatewayClient,
     path: &str,
@@ -637,12 +640,11 @@ async fn delete_question(
         .await
         .ok()
         .and_then(|keys| keys.as_array().map(Vec::len));
-    match keys {
-        Some(0) => format!("Delete surface {target} and its usage metrics and drift data?"),
-        Some(1) => format!("Delete surface {target} and its API key, usage metrics, and drift data?"),
-        Some(count) => format!("Delete surface {target} and its {count} API keys, usage metrics, and drift data?"),
-        None => format!("Delete surface {target} and its API keys, usage metrics, and drift data?"),
-    }
+    let listed = match keys {
+        Some(count) => format!(" (your login lists {count})"),
+        None => String::new(),
+    };
+    format!("Delete surface {target} and its API keys{listed}, usage metrics, and drift data?")
 }
 
 /// The API path of the surface `id`, once `id` follows Agent Stream's rules.
@@ -2717,13 +2719,9 @@ mod tests {
     #[tokio::test]
     async fn a_declined_delete_names_the_surface_its_api_keys_and_what_else_goes_and_sends_no_delete() {
         for (keys, what) in [
-            (
-                ("HTTP/1.1 200 OK", r#"[{"key_id":"a"},{"key_id":"b"}]"#),
-                "its 2 API keys, usage metrics, and drift data",
-            ),
-            (("HTTP/1.1 200 OK", r#"[{"key_id":"a"}]"#), "its API key, usage metrics, and drift data"),
-            (("HTTP/1.1 200 OK", "[]"), "its usage metrics and drift data"),
-            (("HTTP/1.1 403 Forbidden", ""), "its API keys, usage metrics, and drift data"),
+            (("HTTP/1.1 200 OK", r#"[{"key_id":"a"},{"key_id":"b"}]"#), "its API keys (your login lists 2)"),
+            (("HTTP/1.1 200 OK", "[]"), "its API keys (your login lists 0)"),
+            (("HTTP/1.1 403 Forbidden", ""), "its API keys"),
         ] {
             let mut prompter = ScriptedPrompter::answering(false);
 
@@ -2735,7 +2733,10 @@ mod tests {
             .await;
 
             result.expect("a declined delete is not an error");
-            assert_eq!(prompter.questions, [format!("Delete surface 'Sales' (s-1) on {host} and {what}?")]);
+            assert_eq!(
+                prompter.questions,
+                [format!("Delete surface 'Sales' (s-1) on {host} and {what}, usage metrics, and drift data?")]
+            );
             assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not deleted."]);
             assert_eq!(start_lines(&requests), [GET_LINE, KEYS_LINE]);
         }
@@ -2782,6 +2783,8 @@ mod tests {
         result.expect("a declined delete is not an error");
         assert!(!prompter.questions[0].contains('\u{1b}'), "{:?}", prompter.questions);
         assert!(prompter.questions[0].starts_with("Delete surface 'Sa"), "{:?}", prompter.questions);
-        assert!(prompter.questions[0].ends_with(&format!("(s-1) on {host} and its usage metrics and drift data?")));
+        assert!(prompter.questions[0].ends_with(&format!(
+            "(s-1) on {host} and its API keys (your login lists 0), usage metrics, and drift data?"
+        )));
     }
 }

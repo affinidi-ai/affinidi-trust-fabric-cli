@@ -21,7 +21,7 @@ use clap::{ArgGroup, Args, Subcommand};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
-use super::surfaces::print_change;
+use super::{records, surfaces::print_change};
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
     commands::{
@@ -1295,10 +1295,15 @@ async fn delete(
     output: Output,
     prompter: &mut impl Prompter,
 ) -> Result<()> {
-    let found = Catalog::read(client)
-        .await?
-        .find(id)?;
-    let question = async { delete_question(client, &found, id) };
+    let catalog = Catalog::read(client).await?;
+    let same_built_in = catalog
+        .built_in
+        .iter()
+        .map(enum_value)
+        .find(|built_in| built_in.eq_ignore_ascii_case(id))
+        .map(str::to_owned);
+    let found = catalog.find(id)?;
+    let question = async { delete_question(client, &found, same_built_in.as_deref(), id) };
     let aborted = format!("Aborted. Provider '{}' was not deleted.", sanitize_whole(id));
     if !ask_first(prompter, yes, "delete", id, question, &aborted).await? {
         return Ok(());
@@ -1327,24 +1332,27 @@ async fn delete(
 
 /// The question `providers delete` asks: the provider, by name when it has
 /// one, whether it is built-in or custom, and what deleting it does to the
-/// surfaces that use it.
+/// surfaces that use it. `same_built_in` is the id of the built-in provider
+/// whose id is `id` in any case, if there is one: Agent Stream ignores a
+/// custom provider with that id, so deleting it stops no surface.
 fn delete_question(
     client: &GatewayClient,
     found: &Found,
+    same_built_in: Option<&str>,
     id: &str,
 ) -> String {
-    let id = sanitize_whole(id);
-    let host = sanitize_for_terminal(client.host());
-    let target = match text_field(&found.provider, "name") {
-        "" => format!("{id} on {host}"),
-        name => format!("'{}' ({id}) on {host}", sanitize_for_terminal(name)),
-    };
-    match found.source {
-        Source::BuiltIn => format!(
+    let target = records::named_target(client, &found.provider, id);
+    match (found.source, same_built_in) {
+        (Source::BuiltIn, _) => format!(
             "Delete built-in provider {target}? Its surfaces keep working, without the catalog's prices and model \
              switches, until the next catalog refresh."
         ),
-        Source::Custom => format!("Delete custom provider {target}? The surfaces that use it stop working."),
+        (Source::Custom, Some(built_in)) => format!(
+            "Delete custom provider {target}? Agent Stream ignores it, because built-in provider '{}' has the same \
+             id in another case, so no surface stops working, and deleting it clears its block on custom saves.",
+            sanitize_whole(built_in)
+        ),
+        (Source::Custom, None) => format!("Delete custom provider {target}? The surfaces that use it stop working."),
     }
 }
 
@@ -2439,6 +2447,30 @@ mod tests {
                 start_lines(&requests)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_of_a_custom_entry_agent_stream_ignores_says_no_surface_stops() {
+        let clashing = r#"{"raw":"{\"providers\":[{\"enum_value\":\"OPENAI\",\"name\":\"Copy\"}]}","providers":[]}"#;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) = run_providers_answering(
+            &["providers", "delete", "OPENAI"],
+            vec![GET_BUILT_IN, ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", clashing), PUT_CUSTOM],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect("a declined delete is not an error");
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Delete custom provider 'Copy' (OPENAI) on {host}? Agent Stream ignores it, because built-in \
+                 provider 'openai' has the same id in another case, so no surface stops working, and deleting it \
+                 clears its block on custom saves."
+            )]
+        );
+        assert_eq!(sent_writes(&requests), 0);
     }
 
     #[tokio::test]

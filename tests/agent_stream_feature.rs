@@ -731,7 +731,7 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
         let output = fabric_on_stream(&host, words, "");
 
         assert!(output.status.success(), "{words:?}: {}", stderr(&output));
-        assert!(!stderr(&output).contains("[y/N]"), "{words:?}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("refusing to"), "{words:?}: {}", stderr(&output));
         assert_eq!(
             request_lines(&requests)
                 .iter()
@@ -740,6 +740,33 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
                 .collect::<Vec<_>>(),
             [format!("{route} HTTP/1.1")],
             "{words:?}"
+        );
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_remove_version_with_dry_run_or_yes_runs_without_a_terminal() {
+    const TWO_VERSIONS: &str = r#"{"id":"greeter","name":"Greeter","status":"enabled","default_version":1,
+      "versions":[{"version":1,"messages":[{"role":"user","content":"Hi"}]},
+                  {"version":2,"messages":[{"role":"user","content":"Hello"}]}],
+      "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#;
+    for (flag, saved) in [("--dry-run", false), ("--yes", true)] {
+        let (host, requests) = agent_stream_stand_in(vec![
+            ("GET /api/v1/prompts/greeter", "200 OK", TWO_VERSIONS),
+            ("PUT /api/v1/prompts/greeter", "200 OK", TWO_VERSIONS),
+        ]);
+
+        let output = fabric_on_stream(&host, &["prompts", "remove-version", "greeter", "2", flag], "");
+
+        let text = stderr(&output);
+        assert!(output.status.success(), "{flag}: {text}");
+        assert!(!text.contains("refusing to") && !text.contains("[y/N]"), "{flag}: {text}");
+        assert_eq!(
+            request_lines(&requests).contains(&"PUT /api/v1/prompts/greeter HTTP/1.1".to_owned()),
+            saved,
+            "{flag}: {:?}",
+            request_lines(&requests)
         );
     }
 }
