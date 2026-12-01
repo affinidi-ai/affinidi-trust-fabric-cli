@@ -110,7 +110,9 @@ pub enum DriftCommand {
     /// for an experiment, the target) is pending or running, unless --force is
     /// given. That check reads the runs of the surface and the target, and
     /// the 200 most recent runs this login can see for runs from other
-    /// surfaces that target them. When the command asked you to confirm, it
+    /// surfaces that target them, asking each time for runs in progress only,
+    /// so it does not download a surface's run history. When the command
+    /// asked you to confirm, it
     /// checks again after you answer. Unless --force is given, the command
     /// needs `drift.view` for that check as well as the `drift.manage` the
     /// run needs. Agent Stream itself doesn't stop two
@@ -556,7 +558,7 @@ async fn fetch_runs(
     surface: Option<&str>,
     limit: u32,
 ) -> Result<Value> {
-    let mut runs = read_runs(client, surface, limit, None).await?;
+    let mut runs = read_runs(client, surface, limit, false).await?;
     let Value::Array(items) = &mut runs else {
         bail!("Agent Stream answered the drift runs list with something other than a list");
     };
@@ -567,15 +569,15 @@ async fn fetch_runs(
 }
 
 /// The runs Agent Stream lists for `surface`, or the most recent `limit`
-/// across every surface without one. `statuses`, when given, asks for runs
-/// with those statuses only.
+/// across every surface without one. `in_progress_only` asks for runs
+/// pending or running only.
 async fn read_runs(
     client: &GatewayClient,
     surface: Option<&str>,
     limit: u32,
-    statuses: Option<&[&str]>,
+    in_progress_only: bool,
 ) -> Result<Value> {
-    let status = statuses.map(|statuses| statuses.join(","));
+    let status = in_progress_only.then(|| IN_PROGRESS.join(","));
     let path = match surface {
         Some(surface) => {
             path_id("surface id", surface, MAX_ID)?;
@@ -603,7 +605,7 @@ async fn read_run(
 /// Each list asks for runs pending or running only, so Agent Stream answers
 /// from its runs in progress and sends none of the stored history, with its
 /// replayed prompts and answers. An Agent Stream without that filter ignores
-/// it and sends the whole list, which is narrowed here all the same.
+/// it and sends its runs unfiltered, which are narrowed here all the same.
 ///
 /// A surface's own list holds every run in progress that replays it, with no
 /// cap, but leaves out runs from other surfaces that only target it. Those
@@ -617,12 +619,12 @@ async fn run_in_progress(
     surfaces: &[&str],
 ) -> Result<Option<(String, String)>> {
     for surface in surfaces {
-        let runs = read_runs(client, Some(surface), MAX_RUNS_LIMIT, Some(IN_PROGRESS)).await?;
+        let runs = read_runs(client, Some(surface), MAX_RUNS_LIMIT, true).await?;
         if let Some(found) = first_in_progress(&runs, "surface_id", surfaces)? {
             return Ok(Some(found));
         }
     }
-    let runs = read_runs(client, None, MAX_RUNS_LIMIT, Some(IN_PROGRESS)).await?;
+    let runs = read_runs(client, None, MAX_RUNS_LIMIT, true).await?;
     first_in_progress(&runs, "target_surface_id", surfaces)
 }
 
