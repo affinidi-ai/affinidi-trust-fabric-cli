@@ -76,7 +76,7 @@ pub enum IdentityCommand {
     /// `new_controller` must be a DID. `current_owner_authorization` proves
     /// control of the identity's current signing key: a compact JWS (alg
     /// EdDSA, with a `kid` naming a verification method of this DID) whose
-    /// payload carries a fresh `iat` and the challenge
+    /// payload carries an `iat` at most 5 minutes old and the challenge
     /// `transfer-ownership:<did>:<version-id>:<new-controller>`, where
     /// <version-id> is the identity's latest `version_id` (see `history`). A
     /// deactivated identity, or a connection point's identity, cannot be
@@ -418,6 +418,38 @@ mod tests {
             r#"--file document must wrap the policy: {"config": {...}}. Take the document to edit from `fabric agent-stream identities trust-policy get <id> --output json`, which carries the policy under the same key."#
         );
         assert!(start_lines(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_whose_proof_agent_stream_rejects_blames_the_proof_and_not_the_access_token() {
+        let (host, requests) = scripted_agent_stream(vec![(
+            "POST /api/v1/identities/i-1/transfer",
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":"Current owner authorization rejected"}"#,
+        )])
+        .await;
+        let document =
+            json_file(r#"{"new_controller":"did:web:partner.example.com","current_owner_authorization":"x"}"#);
+
+        let error = run_shared(
+            &client(host),
+            SharedCommand::Identities(
+                IdentityCommand::Transfer {
+                    id: "i-1".to_owned(),
+                    file: document.path().to_path_buf(),
+                }
+                .into(),
+            ),
+            Output::Table,
+        )
+        .await
+        .expect_err("Agent Stream rejects the proof");
+
+        let text = error.to_string();
+        assert!(text.starts_with("Agent Stream rejected the transfer's `current_owner_authorization`"), "{text}");
+        assert!(text.contains("`fabric agent-stream identities transfer --help`"), "{text}");
+        assert!(!text.contains("log in"), "{text}");
+        assert_eq!(start_lines(&requests), ["POST /api/v1/identities/i-1/transfer HTTP/1.1"]);
     }
 
     #[test]

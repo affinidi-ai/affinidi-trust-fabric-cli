@@ -189,6 +189,7 @@ The gateway builds these messages from the underlying apply or connection error,
 | A refusal, in the gateway's own words, that names the permission it needed | The gateway's wording, unchanged, for example `access token scope does not include 'access_tokens.view'` |
 | A refusal that names only the permission | `missing required scope '<permission>'` |
 | `401` | `gateway rejected the bearer token:` followed by the gateway's reason |
+| `401` to `identities transfer` with the error `Current owner authorization rejected` | That the transfer's `current_owner_authorization` was rejected, not the token, with how to check whether an earlier transfer went through and the gateway's reason; see [Transfer an identity](IDENTITY_AND_ACCESS.md#transfer-an-identity) |
 
 The gateway's own wording tells a role that lacks the permission apart from a personal access token whose scopes leave it out.
 
