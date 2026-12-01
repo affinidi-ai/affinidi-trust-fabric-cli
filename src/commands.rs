@@ -1845,7 +1845,8 @@ pub(crate) enum PolicyCommand {
     /// --policy-type gateway); any other package is refused. The new policy is
     /// enabled as soon as it is created. To enforce it on an Agent Surface,
     /// use `fabric agent-gateway surfaces add-feature <surface> policy
-    /// --policy-id <id>`.
+    /// --policy-id <id>`. With --output json it prints the policy as stored,
+    /// read back after the create, so `created_at` is filled in.
     #[command(after_long_help = POLICY_CREATE_EXAMPLES)]
     Create {
         /// ID for the new policy definition, used to refer to it from surfaces
@@ -2997,7 +2998,7 @@ async fn run_and_print(
         },
         Command::Connections { command } => run_crud(client, "/v1/gateways", command).await?,
         Command::ConnectionPoints { command } => run_crud(client, CONNECTION_POINTS_PATH, command).await?,
-        Command::Policies { command } => run_policies(client, command).await?,
+        Command::Policies { command } => run_policies(client, command, output).await?,
         Command::Issuers { command } => run_crud(client, "/v1/issuers", command).await?,
         Command::Authorities { command } => run_crud(client, "/v1/authorities", command).await?,
         Command::TrustRegistries { command } => run_crud(client, "/v1/trust-registries", command).await?,
@@ -16533,9 +16534,12 @@ fn surface_features_table(surface: &Value) -> String {
     table
 }
 
+/// Runs one `policies` command. `output` decides whether a create is read
+/// back, as [`read_back_created_policy`] describes.
 async fn run_policies(
     client: &GatewayClient,
     command: PolicyCommand,
+    output: Output,
 ) -> Result<Value> {
     match command {
         PolicyCommand::List => {
@@ -16557,10 +16561,20 @@ async fn run_policies(
         } => {
             let policy =
                 std::fs::read_to_string(&policy_file).with_context(|| format!("read {}", policy_file.display()))?;
+            // Both products require `created_at` on the wire and fill an empty
+            // one in when they store the policy.
             let body = json!({"id": id, "name": name, "description": description, "policy_type": policy_type.wire_name(), "policy": policy, "enabled": true, "created_at": ""});
-            client
+            let created = client
                 .request(Method::POST, "/v1/policy-definitions", Some(body))
-                .await
+                .await?;
+            let echoed = created
+                .get("created_at")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            match output {
+                Output::Json if echoed => Ok(read_back_created_policy(client, &id, created).await),
+                _ => Ok(created),
+            }
         }
         PolicyCommand::Update { policy_id, file } => {
             client
@@ -16581,6 +16595,37 @@ async fn run_policies(
             client
                 .request(Method::GET, &format!("{}/impact", entity_path("/v1/policy-definitions", &policy_id)), None)
                 .await
+        }
+    }
+}
+
+/// The policy `id` as stored, for `policies create --output json` when the
+/// create answer `created` has an empty `created_at`: Agent Gateway, and Agent
+/// Stream up to 1.0.2, answer a create with the request as sent, before the
+/// store fills it in. An answer that already carries one is printed as it is.
+/// A read that fails keeps `created`, with a warning on stderr, since the
+/// policy exists either way. Table output prints only the `Created` line, so
+/// it never reads back.
+pub(crate) async fn read_back_created_policy(
+    client: &GatewayClient,
+    id: &str,
+    created: Value,
+) -> Value {
+    match client
+        .request(Method::GET, &entity_path("/v1/policy-definitions", id), None)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(error) => {
+            eprintln!(
+                "warning: policy '{}' was created, but reading it back failed ({}), so this shows the create answer, \
+                 whose created_at is empty; `{} policies get {}` shows the stored policy",
+                sanitize_whole(id),
+                clean_for_terminal(&format!("{error:#}"), &[]),
+                client.product().command(),
+                sanitize_whole(id)
+            );
+            created
         }
     }
 }
