@@ -2695,3 +2695,76 @@ fn providers_connect_output_json_prints_the_surface_read_back_and_a_dry_run_prev
         request_lines(&requests)
     );
 }
+
+/// A stored prompt template, as `prompts update --file` reads it.
+#[cfg(feature = "agent-stream")]
+const STORED_TEMPLATE: &str = r#"{"id":"greeter","name":"Greeter","status":"enabled","default_version":1,
+  "versions":[{"version":1,"messages":[{"role":"user","content":"Hi"}]}],
+  "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_update_file_notes_each_field_agent_stream_sets_that_it_put_back() {
+    let (host, requests) = agent_stream_stand_in(vec![
+        ("GET /api/v1/prompts/greeter", "200 OK", STORED_TEMPLATE),
+        ("PUT /api/v1/prompts/greeter", "200 OK", STORED_TEMPLATE),
+    ]);
+    let home = tempfile::TempDir::new().expect("temp dir");
+    let file = home
+        .path()
+        .join("template.json");
+    std::fs::write(
+        &file,
+        r#"{"id":"greeter","name":"Greeter 2","status":"enabled","default_version":1,
+            "versions":[{"version":1,"messages":[{"role":"user","content":"Hi"}]}],
+            "created_at":"2020-01-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z","tenant_id":"other"}"#,
+    )
+    .expect("template file");
+
+    let output = fabric_on_stream(&host, &["prompts", "update", "greeter", "--file", file.to_str().expect("path")], "");
+
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("note: the `created_at` in --file was replaced with the stored one"), "{text}");
+    assert!(text.contains("note: the `tenant_id` in --file was replaced with the stored one"), "{text}");
+    assert!(!text.contains("`updated_at` in --file"), "the file's updated_at matched: {text}");
+    let sent = sent_body(&requests, "PUT /api/v1/prompts/greeter");
+    assert_eq!(sent["created_at"], "2026-11-01T00:00:00Z");
+    assert!(
+        sent.get("tenant_id")
+            .is_none(),
+        "the stored template has no tenant_id: {sent}"
+    );
+    assert_eq!(sent["name"], "Greeter 2");
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_update_file_refuses_a_member_field_a_template_does_not_have() {
+    let (host, requests) = agent_stream_stand_in(vec![("GET /api/v1/prompts/greeter", "200 OK", STORED_TEMPLATE)]);
+    let home = tempfile::TempDir::new().expect("temp dir");
+    let file = home
+        .path()
+        .join("template.json");
+    std::fs::write(
+        &file,
+        r#"{"id":"greeter","name":"Greeter","status":"enabled","default_version":1,"system":true,
+            "versions":[{"version":1,"messages":[{"role":"user","content":"Hi"}]}],
+            "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#,
+    )
+    .expect("template file");
+
+    let output = fabric_on_stream(&host, &["prompts", "update", "greeter", "--file", file.to_str().expect("path")], "");
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("field Agent Stream does not know, 'system'"), "{text}");
+    assert!(!text.contains("replaced with the stored one"), "{text}");
+    assert!(
+        !request_lines(&requests)
+            .iter()
+            .any(|line| line.starts_with("PUT ")),
+        "{:?}",
+        request_lines(&requests)
+    );
+}

@@ -105,7 +105,7 @@ When step 3 stops, run a flag change or a version command again to apply it to t
 
 If Agent Stream's answer to a save or a `create` is lost, after a timeout, a dropped connection, or a 502 or 504 from a proxy in front of it, the change may have been saved, and the error says so. Pressing Ctrl-C while a save is running prints nothing, and the change may have been saved too. Check with `prompts get <id>` before running the command again.
 
-`--file` replaces the whole template, versions included, so a version left out of the file is removed. The CLI refuses a file with no versions, since Agent Stream would save it but could not render it; to remove every version, delete the template. The file must carry the template's current `updated_at`, so start from a fresh `prompts get`. A copy read before another save is refused. Its `created_at`, `updated_at`, and `tenant_id` are replaced with the stored ones.
+`--file` replaces the whole template, versions included, so a version left out of the file is removed. The CLI refuses a file with no versions, since Agent Stream would save it but could not render it; to remove every version, delete the template. The file must carry the template's current `updated_at`, so start from a fresh `prompts get`. A copy read before another save is refused. The other fields Agent Stream sets, `created_at` and `tenant_id`, are replaced with the stored ones, with a note for each that differed, as `members` and `teams` do.
 
 After a save, table output lists each change. A version shows as added, removed, or changed by its number, never by its messages. `--output json` prints the template Agent Stream answered the save with, which can go straight back to `--file`.
 

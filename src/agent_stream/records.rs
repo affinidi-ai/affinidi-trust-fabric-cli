@@ -1,15 +1,16 @@
-//! What the Agent Stream member and team commands share: checking an id
-//! before it goes into a path, checking field names, reading and writing
-//! limits, and the save every change goes through.
+//! What the Agent Stream member, team, and prompt template commands share:
+//! checking an id before it goes into a path, checking field names, the
+//! `update --file` replacement, reading and writing limits, and the save every
+//! change goes through.
 //!
-//! Agent Stream replaces a whole member or team on each save and has no
-//! version check, so a change reads the record, makes the change on this
-//! machine, reads the record again to stop if it was saved meanwhile, and
+//! Agent Stream replaces a whole member, team, or prompt template on each save
+//! and has no version check, so a change reads the record, makes the change on
+//! this machine, reads the record again to stop if it was saved meanwhile, and
 //! sends the whole record back.
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
@@ -20,17 +21,17 @@ use crate::{
     tables,
 };
 
-/// Longest id the CLI puts in a member or team path. Agent Stream sets no
-/// limit of its own on these ids; this one only keeps a mistyped argument out
-/// of the path.
+/// Longest id the CLI puts in a record's path. For prompt templates this is
+/// Agent Stream's own rule; for members and teams, whose ids Agent Stream
+/// assigns, it only keeps a mistyped argument out of the path.
 const MAX_ID_LEN: usize = 128;
 
-/// The fields of an `update --file` document that are replaced with the
-/// stored ones, because Agent Stream sets them and a copy should not change
-/// them: `auto_provisioned` marks a member Agent Stream created itself, and
-/// `test_fixture` marks a record for the test-mode purge.
-const KEPT_FROM_STORED: [&str; 6] =
-    ["created_at", "updated_at", "tenant_id", "system", "auto_provisioned", "test_fixture"];
+/// The fields of a member or team `update --file` document that are replaced
+/// with the stored ones, because Agent Stream sets them and a copy should not
+/// change them: `auto_provisioned` marks a member Agent Stream created itself,
+/// and `test_fixture` marks a record for the test-mode purge.
+pub const MEMBER_AND_TEAM_SET_BY_AGENT_STREAM: &[&str] =
+    &["created_at", "updated_at", "tenant_id", "system", "auto_provisioned", "test_fixture"];
 
 /// One kind of record: where Agent Stream serves it, and how messages name
 /// it.
@@ -38,8 +39,11 @@ const KEPT_FROM_STORED: [&str; 6] =
 pub struct Kind {
     /// The API path of the collection, such as `/v1/members`.
     pub path: &'static str,
-    /// The record's name in messages, such as `member`.
+    /// The record's name in messages, such as `member` or `prompt template`.
     pub noun: &'static str,
+    /// A shorter name for the same record, for a message that has named it
+    /// already, such as `template`.
+    pub short: &'static str,
     /// The command group, such as `members`.
     pub group: &'static str,
     /// The fields `create` and `update` never change, such as a member's
@@ -48,6 +52,13 @@ pub struct Kind {
     pub kept: &'static [&'static str],
     /// The fields of `kept` that `set-limits` changes.
     pub limits: &'static [&'static str],
+    /// The fields Agent Stream sets, which `update --file` replaces with the
+    /// stored ones, with a note for each the file had changed.
+    pub set_by_agent_stream: &'static [&'static str],
+    /// Whether `get` prints only the record's JSON in table output, so its
+    /// output can go straight to `update --file`. `teams get` adds a members
+    /// table, so a copy to edit needs `--output json`.
+    pub get_prints_only_json: bool,
 }
 
 impl Kind {
@@ -57,7 +68,7 @@ impl Kind {
         self,
         id: &str,
     ) -> Result<String> {
-        check_id(self, id)?;
+        check_id(self, id).map_err(|error| anyhow!("{error}; see `fabric agent-stream {} list`", self.group))?;
         Ok(entity_path(self.path, id))
     }
 
@@ -69,6 +80,20 @@ impl Kind {
         self.limits
             .contains(&field)
             .then(|| format!("fabric agent-stream {} set-limits", self.group))
+    }
+
+    /// The command that prints a copy of the record `id` to edit and give to
+    /// `update --file`.
+    pub fn fresh_copy_command(
+        self,
+        id: &str,
+    ) -> String {
+        let json = if self.get_prints_only_json {
+            ""
+        } else {
+            " --output json"
+        };
+        format!("fabric agent-stream {} get {id}{json}", self.group)
     }
 
     /// Reads the record `id` as Agent Stream has it now.
@@ -88,20 +113,21 @@ impl Kind {
 }
 
 /// Refuses an id that is empty, longer than [`MAX_ID_LEN`], or holds anything
-/// but ASCII letters, digits, `-` and `_`, before it is put in a path. These
-/// are the CLI's own rules; Agent Stream's ids (UUIDs, and names such as
-/// `anonymous`) all pass them.
-fn check_id(
+/// but ASCII letters, digits, `-` and `_`, before it is put in a path. For
+/// prompt templates these are Agent Stream's rules; for members and teams
+/// they are the CLI's own, which Agent Stream's ids (UUIDs, and names such as
+/// `anonymous`) all pass. The error gives only the rule, since the id may be
+/// a new one; [`Kind::record_path`] adds where to find existing ids.
+pub fn check_id(
     kind: Kind,
     id: &str,
 ) -> Result<()> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     if id.is_empty() || id.len() > MAX_ID_LEN || !id.chars().all(allowed) {
         bail!(
-            "{} id '{}' must be 1 to {MAX_ID_LEN} letters, digits, '-', or '_'; see `fabric agent-stream {} list`",
+            "{} id '{}' must be 1 to {MAX_ID_LEN} letters, digits, '-', or '_'",
             kind.noun,
-            sanitize_for_terminal(id),
-            kind.group
+            sanitize_for_terminal(id)
         );
     }
     Ok(())
@@ -142,9 +168,11 @@ pub fn check_fields(
         .keys()
         .find(|name| !known.contains(name.as_str()))
     {
-        let names: Vec<&str> = known
+        // Known names include ones the stored record has, which come from
+        // Agent Stream, so each is made safe for the terminal.
+        let names: Vec<String> = known
             .iter()
-            .map(String::as_str)
+            .map(|name| sanitize_for_terminal(name))
             .collect();
         bail!(
             "{place} has a field Agent Stream does not know, '{}', which it would drop without an error; known \
@@ -180,12 +208,13 @@ pub fn replacement(
     if present(fields.get("updated_at")) != present(before.get("updated_at")) {
         bail!(
             "the --file document's updated_at does not match {noun} '{id}' as stored, so it was read before \
-             another save or is not from `{group} get`; start again from `fabric agent-stream {group} get {id}`",
+             another save or is not from `{group} get`; start again from `{copy}`",
             noun = kind.noun,
-            group = kind.group
+            group = kind.group,
+            copy = kind.fresh_copy_command(id)
         );
     }
-    for field in KEPT_FROM_STORED {
+    for &field in kind.set_by_agent_stream {
         if present(fields.get(field)).is_some() && !same_value(fields.get(field), before.get(field)) {
             eprintln!("note: the `{field}` in --file was replaced with the stored one");
         }
@@ -319,7 +348,7 @@ pub fn print_create_preview(
 ) -> Result<()> {
     let printed = match output {
         Output::Table => pretty_json_for_terminal(record)?,
-        Output::Json => preview(&surface_validate::changes(&json!({}), record), record, output)?,
+        Output::Json => preview(&Changes::of_fields(&surface_validate::changes(&json!({}), record)), record, output)?,
     };
     println!("{printed}");
     if let Output::Table = output {
@@ -328,12 +357,110 @@ pub fn print_create_preview(
     Ok(())
 }
 
-/// Saves `after` in place of the record `before`, read as `id`. On a dry run
-/// it prints the changes and sends nothing. With no change it sends nothing.
-/// Otherwise it reads the record again and stops if it was saved by someone
-/// else since `before` was read, then sends the whole record. Agent Stream
-/// answers the save with the record as stored, `updated_at` included, so
-/// --output json prints that answer.
+/// How to try a change again after someone else saved the record first.
+#[derive(Clone, Copy, Debug)]
+pub enum Retry {
+    /// The change came from flags, so running the command again applies it
+    /// to the record as it is now.
+    RunAgain,
+    /// The change is a whole --file document, which would undo the other
+    /// save, so it has to be made again on a fresh copy.
+    FreshFile,
+}
+
+impl Retry {
+    /// [`Retry::FreshFile`] for a change from --file, else
+    /// [`Retry::RunAgain`].
+    pub fn for_file(file_given: bool) -> Self {
+        if file_given {
+            Self::FreshFile
+        } else {
+            Self::RunAgain
+        }
+    }
+
+    fn advice(
+        self,
+        kind: Kind,
+        id: &str,
+    ) -> String {
+        match self {
+            Self::RunAgain => format!("run the command again to apply the change to the {} as it is now", kind.short),
+            Self::FreshFile => format!(
+                "get a fresh copy with `{}`, apply the change to it, and update again",
+                kind.fresh_copy_command(id)
+            ),
+        }
+    }
+}
+
+/// The changes a save makes, as table output and a dry run's --output json
+/// list them.
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// One line per change, such as `  name: "a" -> "b"`.
+    lines: Vec<String>,
+    /// The same changes as JSON objects.
+    listed: Vec<Value>,
+}
+
+impl Changes {
+    /// Changes listed one field at a time, `path`, `before` and `after`.
+    pub fn of_fields(changes: &[Change]) -> Self {
+        Self {
+            lines: changes
+                .iter()
+                .map(|change| {
+                    format!(
+                        "  {}: {} -> {}",
+                        tables::flatten_capped(&change.path),
+                        describe(change.before.as_ref()),
+                        describe(change.after.as_ref())
+                    )
+                })
+                .collect(),
+            listed: changes
+                .iter()
+                .map(|change| json!({ "path": change.path, "before": change.before, "after": change.after }))
+                .collect(),
+        }
+    }
+
+    /// Adds one change, as its table line and its JSON object.
+    pub fn push(
+        &mut self,
+        line: String,
+        listed: Value,
+    ) {
+        self.lines.push(line);
+        self.listed.push(listed);
+    }
+
+    /// Adds every change of `other`, after the ones already here.
+    pub fn extend(
+        &mut self,
+        other: Changes,
+    ) {
+        self.lines.extend(other.lines);
+        self.listed
+            .extend(other.listed);
+    }
+
+    /// Whether the save changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The table lines, one per change.
+    #[cfg(test)]
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+}
+
+/// Saves `after` in place of the record `before`, read as `id`, listing its
+/// changes field by field: [`save_listed`], printed.
+#[allow(clippy::too_many_arguments)]
 pub async fn save(
     client: &GatewayClient,
     kind: Kind,
@@ -341,9 +468,10 @@ pub async fn save(
     before: &Value,
     after: Value,
     dry_run: bool,
+    retry: Retry,
     output: Output,
 ) -> Result<()> {
-    if let Some(text) = save_text(client, kind, id, before, after, dry_run, output).await? {
+    if let Some(text) = save_text(client, kind, id, before, after, dry_run, retry, output).await? {
         println!("{text}");
     }
     Ok(())
@@ -351,6 +479,7 @@ pub async fn save(
 
 /// [`save`] without the printing: the text it puts on standard output, or
 /// `None` when it prints nothing there. Notes still go to standard error.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_text(
     client: &GatewayClient,
     kind: Kind,
@@ -358,11 +487,35 @@ pub async fn save_text(
     before: &Value,
     after: Value,
     dry_run: bool,
+    retry: Retry,
     output: Output,
 ) -> Result<Option<String>> {
-    let changes = surface_validate::changes(before, &after);
+    let changes = Changes::of_fields(&surface_validate::changes(before, &after));
+    save_listed(client, kind, id, before, after, &changes, dry_run, retry, output).await
+}
+
+/// Saves `after` in place of the record `before`, read as `id`, and returns
+/// the text to print on standard output, if any. `changes` is what differs,
+/// as the caller lists it. On a dry run it returns the changes and sends
+/// nothing. With no change it sends nothing. Otherwise it reads the record
+/// again and stops if it was saved by someone else since `before` was read,
+/// saying what to do as `retry` says, then sends the whole record. Agent
+/// Stream answers the save with the record as stored, `updated_at` included,
+/// so --output json prints that answer, which can go straight back to --file.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_listed(
+    client: &GatewayClient,
+    kind: Kind,
+    id: &str,
+    before: &Value,
+    after: Value,
+    changes: &Changes,
+    dry_run: bool,
+    retry: Retry,
+    output: Output,
+) -> Result<Option<String>> {
     if dry_run {
-        return preview(&changes, &after, output).map(Some);
+        return preview(changes, &after, output).map(Some);
     }
     if changes.is_empty() {
         eprintln!("{} '{id}' already matches, so nothing was sent.", capitalised(kind.noun));
@@ -374,31 +527,36 @@ pub async fn save_text(
     let current = kind.read(client, id).await?;
     if present(current.get("updated_at")) != present(before.get("updated_at")) {
         bail!(
-            "{} '{id}' was saved by someone else after it was read, so nothing was saved; run the command again to \
-             change the new version",
-            kind.noun
+            "{} '{id}' was saved by someone else after it was read, so nothing was saved; {}",
+            kind.noun,
+            retry.advice(kind, id)
         );
     }
     let path = kind.record_path(id)?;
     let saved = client
         .request(Method::PUT, &path, Some(after))
         .await
-        .map_err(|error| {
-            unanswered_write(error, || {
-                format!(
-                    "Agent Stream gave no answer, so {noun} '{id}' may have been saved anyway; check it with \
-                     `fabric agent-stream {group} get {id}` before running this again",
-                    noun = kind.noun,
-                    group = kind.group
-                )
-            })
-        })?;
+        .map_err(|error| unanswered_write(error, || lost_save_advice(kind, id)))?;
     match output {
         Output::Table => {
-            Ok(Some(format!("{}\n{}", change_summary(&changes), confirmation_line("Updated", kind.noun, id))))
+            Ok(Some(format!("{}\n{}", change_summary(changes), confirmation_line("Updated", kind.noun, id))))
         }
         Output::Json => pretty_json_for_terminal(&saved).map(Some),
     }
+}
+
+/// What a lost answer to the save of record `id` adds to the error: the save
+/// may have landed, so check before running the command again.
+pub fn lost_save_advice(
+    kind: Kind,
+    id: &str,
+) -> String {
+    format!(
+        "no answer came back from Agent Stream, so {noun} '{id}' may have been saved; check with `fabric agent-stream \
+         {group} get {id}` before running the command again",
+        noun = kind.noun,
+        group = kind.group
+    )
 }
 
 /// A failed write, with `advice` added when Agent Stream's answer was lost,
@@ -426,46 +584,27 @@ fn answer_lost(error: &anyhow::Error) -> bool {
 /// What a dry run prints: the changes, or with --output json the changes and
 /// the whole record that would be sent.
 pub fn preview(
-    changes: &[Change],
+    changes: &Changes,
     after: &Value,
     output: Output,
 ) -> Result<String> {
     match output {
         Output::Json => {
-            let changes: Vec<Value> = changes
-                .iter()
-                .map(|change| json!({ "path": change.path, "before": change.before, "after": change.after }))
-                .collect();
-            pretty_json_for_terminal(&json!({ "dry_run": true, "changes": changes, "after": after }))
+            pretty_json_for_terminal(&json!({ "dry_run": true, "changes": changes.listed, "after": after }))
         }
         Output::Table => Ok(format!("{}\n\nDry run: nothing was saved.", change_summary(changes))),
     }
 }
 
-/// `Changes:` and one line per changed field, as table output prints them
-/// after a save.
-pub fn change_summary(changes: &[Change]) -> String {
+/// `Changes:` and one line per change, or `  none`, as table output prints
+/// them after a save.
+pub fn change_summary(changes: &Changes) -> String {
     let mut lines = vec!["Changes:".to_owned()];
-    lines.extend(change_lines(changes));
-    lines.join("\n")
-}
-
-/// One line per changed field, `  path: old -> new`, or `  none`.
-fn change_lines(changes: &[Change]) -> Vec<String> {
     if changes.is_empty() {
-        return vec!["  none".to_owned()];
+        lines.push("  none".to_owned());
     }
-    changes
-        .iter()
-        .map(|change| {
-            format!(
-                "  {}: {} -> {}",
-                tables::flatten_capped(&change.path),
-                describe(change.before.as_ref()),
-                describe(change.after.as_ref())
-            )
-        })
-        .collect()
+    lines.extend(changes.lines.iter().cloned());
+    lines.join("\n")
 }
 
 /// A field's value on one line, safe for the terminal, or `(absent)`.
@@ -613,7 +752,7 @@ pub async fn save_limits(
     let before = kind.read(client, id).await?;
     refuse_deleted(kind, &before, id)?;
     let after = changes.applied_to(&before);
-    save_text(client, kind, id, &before, after, dry_run, output)
+    save_text(client, kind, id, &before, after, dry_run, Retry::RunAgain, output)
         .await
         .map_err(|error| explain(error, &before))
 }
@@ -651,7 +790,7 @@ pub fn listed(
     answer
         .as_array()
         .map(Vec::as_slice)
-        .with_context(|| format!("Agent Stream did not answer with a list of {}", kind.group))
+        .with_context(|| format!("Agent Stream did not answer with a list of {}s", kind.noun))
 }
 
 #[cfg(test)]
@@ -708,6 +847,29 @@ pub(super) mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    #[test]
+    fn a_save_overtaken_by_another_says_to_run_again_or_after_a_file_to_start_from_a_fresh_copy() {
+        let team = super::Kind {
+            path: "/v1/teams",
+            noun: "team",
+            short: "team",
+            group: "teams",
+            kept: &[],
+            limits: &[],
+            set_by_agent_stream: &[],
+            get_prints_only_json: false,
+        };
+        assert_eq!(
+            super::Retry::for_file(false).advice(team, "t-1"),
+            "run the command again to apply the change to the team as it is now"
+        );
+        assert_eq!(
+            super::Retry::for_file(true).advice(team, "t-1"),
+            "get a fresh copy with `fabric agent-stream teams get t-1 --output json`, apply the change to it, and \
+             update again"
+        );
     }
 
     #[test]
