@@ -556,7 +556,7 @@ async fn fetch_runs(
     surface: Option<&str>,
     limit: u32,
 ) -> Result<Value> {
-    let mut runs = read_runs(client, surface, limit).await?;
+    let mut runs = read_runs(client, surface, limit, None).await?;
     let Value::Array(items) = &mut runs else {
         bail!("Agent Stream answered the drift runs list with something other than a list");
     };
@@ -566,17 +566,22 @@ async fn fetch_runs(
     Ok(runs)
 }
 
+/// The runs Agent Stream lists for `surface`, or the most recent `limit`
+/// across every surface without one. `statuses`, when given, asks for runs
+/// with those statuses only.
 async fn read_runs(
     client: &GatewayClient,
     surface: Option<&str>,
     limit: u32,
+    statuses: Option<&[&str]>,
 ) -> Result<Value> {
+    let status = statuses.map(|statuses| statuses.join(","));
     let path = match surface {
         Some(surface) => {
             path_id("surface id", surface, MAX_ID)?;
-            with_query(RUNS_PATH, &[("surface_id", Some(surface.to_owned()))])
+            with_query(RUNS_PATH, &[("surface_id", Some(surface.to_owned())), ("status", status)])
         }
-        None => with_query(RUNS_PATH, &[("limit", Some(limit.to_string()))]),
+        None => with_query(RUNS_PATH, &[("limit", Some(limit.to_string())), ("status", status)]),
     };
     match surface {
         Some(surface) => name_missing_surface(read(client, &path).await, surface),
@@ -595,23 +600,29 @@ async fn read_run(
 /// The first run that is pending or running and replays or targets one of
 /// `surfaces`, as the surface it touches and the run's id.
 ///
+/// Each list asks for runs pending or running only, so Agent Stream answers
+/// from its runs in progress and sends none of the stored history, with its
+/// replayed prompts and answers. An Agent Stream without that filter ignores
+/// it and sends the whole list, which is narrowed here all the same.
+///
 /// A surface's own list holds every run in progress that replays it, with no
 /// cap, but leaves out runs from other surfaces that only target it. Those
 /// are looked for in the list without a surface, which keeps only the 200
-/// most recent runs by `ran_at`: a run in progress counts from its start, so
-/// a long one can fall out of it, which is why it is not used for the
+/// most recent runs by `ran_at`. With the filter, finished runs do not count
+/// towards the 200; without it, a long run in progress, which counts from its
+/// start, can fall out of the list, which is why the list is not used for the
 /// surfaces' own runs.
 async fn run_in_progress(
     client: &GatewayClient,
     surfaces: &[&str],
 ) -> Result<Option<(String, String)>> {
     for surface in surfaces {
-        let runs = read_runs(client, Some(surface), MAX_RUNS_LIMIT).await?;
+        let runs = read_runs(client, Some(surface), MAX_RUNS_LIMIT, Some(IN_PROGRESS)).await?;
         if let Some(found) = first_in_progress(&runs, "surface_id", surfaces)? {
             return Ok(Some(found));
         }
     }
-    let runs = read_runs(client, None, MAX_RUNS_LIMIT).await?;
+    let runs = read_runs(client, None, MAX_RUNS_LIMIT, Some(IN_PROGRESS)).await?;
     first_in_progress(&runs, "target_surface_id", surfaces)
 }
 
@@ -1001,11 +1012,11 @@ mod tests {
         let (result, requests) = run_with(
             vec![
                 (
-                    "GET /api/v1/drift/runs?surface_id=s1",
+                    "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
                     "HTTP/1.1 200 OK",
                     r#"[{"id":"old","surface_id":"s1","status":"completed"}]"#,
                 ),
-                ("GET /api/v1/drift/runs?limit=200", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
                 (
                     "POST /api/v1/drift/eval/run?surface_id=s1",
                     "HTTP/1.1 200 OK",
@@ -1019,8 +1030,8 @@ mod tests {
         assert_eq!(
             requests,
             [
-                "GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1",
-                "GET /api/v1/drift/runs?limit=200 HTTP/1.1",
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
                 "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"
             ]
         );
@@ -1033,11 +1044,11 @@ mod tests {
         let (result, requests) = run_with(
             vec![
                 (
-                    "GET /api/v1/drift/runs?surface_id=s1",
+                    "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
                     "HTTP/1.1 200 OK",
                     r#"[{"id":"busy-1","surface_id":"s1","status":"running"}]"#,
                 ),
-                ("GET /api/v1/drift/runs?limit=200", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
             ],
             &["run", "--surface", "s1", "--yes"],
         )
@@ -1046,7 +1057,7 @@ mod tests {
             .expect_err("busy")
             .to_string();
         assert!(error.contains("drift run 'busy-1' on surface 's1' is in progress"), "{error}");
-        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1"]);
+        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
     }
 
     #[tokio::test]
@@ -1054,13 +1065,13 @@ mod tests {
         let (result, requests) = run_with(
             vec![
                 (
-                    "GET /api/v1/drift/runs?surface_id=s1",
+                    "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
                     "HTTP/1.1 200 OK",
                     r#"[{"id":"done","surface_id":"s1","status":"completed"}]"#,
                 ),
-                ("GET /api/v1/drift/runs?surface_id=s2", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
                 (
-                    "GET /api/v1/drift/runs?limit=200",
+                    "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning",
                     "HTTP/1.1 200 OK",
                     r#"[{"id":"own","surface_id":"s2","status":"completed"},
                         {"id":"other","surface_id":"s9","target_surface_id":"s2","status":"pending"}]"#,
@@ -1076,9 +1087,9 @@ mod tests {
         assert_eq!(
             requests,
             [
-                "GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1",
-                "GET /api/v1/drift/runs?surface_id=s2 HTTP/1.1",
-                "GET /api/v1/drift/runs?limit=200 HTTP/1.1"
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1"
             ]
         );
     }
@@ -1087,8 +1098,8 @@ mod tests {
     async fn test_run_with_the_surface_as_target_is_a_plain_run() {
         let (result, requests) = run_with(
             vec![
-                ("GET /api/v1/drift/runs?surface_id=s1", "HTTP/1.1 200 OK", "[]"),
-                ("GET /api/v1/drift/runs?limit=200", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
                 (
                     "POST /api/v1/drift/eval/run?surface_id=s1",
                     "HTTP/1.1 200 OK",
@@ -1102,8 +1113,8 @@ mod tests {
         assert_eq!(
             requests,
             [
-                "GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1",
-                "GET /api/v1/drift/runs?limit=200 HTTP/1.1",
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
                 "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"
             ]
         );
@@ -1128,9 +1139,9 @@ mod tests {
     async fn test_experiment_checks_the_target_and_sends_it() {
         let (result, requests) = run_with(
             vec![
-                ("GET /api/v1/drift/runs?surface_id=s1", "HTTP/1.1 200 OK", "[]"),
-                ("GET /api/v1/drift/runs?surface_id=s2", "HTTP/1.1 200 OK", "[]"),
-                ("GET /api/v1/drift/runs?limit=200", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
+                ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
                 (
                     "POST /api/v1/drift/eval/run?surface_id=s1&target_surface_id=s2&variant=cheap",
                     "HTTP/1.1 200 OK",
@@ -1144,9 +1155,9 @@ mod tests {
         assert_eq!(
             requests,
             [
-                "GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1",
-                "GET /api/v1/drift/runs?surface_id=s2 HTTP/1.1",
-                "GET /api/v1/drift/runs?limit=200 HTTP/1.1",
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning HTTP/1.1",
+                "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
                 "POST /api/v1/drift/eval/run?surface_id=s1&target_surface_id=s2&variant=cheap HTTP/1.1",
             ]
         );
@@ -1240,7 +1251,11 @@ mod tests {
                 .contains("something other than a list")
         );
         let (result, requests) = run_with(
-            vec![("GET /api/v1/drift/runs?surface_id=s1", "HTTP/1.1 200 OK", r#"{"runs":[]}"#)],
+            vec![(
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
+                "HTTP/1.1 200 OK",
+                r#"{"runs":[]}"#,
+            )],
             &["run", "--surface", "s1", "--yes"],
         )
         .await;
@@ -1250,7 +1265,7 @@ mod tests {
                 .to_string()
                 .contains("something other than a list")
         );
-        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1 HTTP/1.1"]);
+        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
     }
 
     #[tokio::test]
@@ -1496,11 +1511,11 @@ mod tests {
     #[tokio::test]
     async fn test_run_checks_again_after_confirming_and_sends_nothing_when_busy() {
         let (host, requests) = scripted_agent_stream_in_order(vec![
-            ("GET /api/v1/drift/runs?surface_id=s1", "HTTP/1.1 200 OK", "[]"),
-            ("GET /api/v1/drift/runs?limit=200", "HTTP/1.1 200 OK", "[]"),
+            ("GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
+            ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
             ("GET /api/v1/pipes/s1", "HTTP/1.1 200 OK", "{}"),
             (
-                "GET /api/v1/drift/runs?surface_id=s1",
+                "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
                 "HTTP/1.1 200 OK",
                 r#"[{"id":"late","surface_id":"s1","status":"running"}]"#,
             ),
