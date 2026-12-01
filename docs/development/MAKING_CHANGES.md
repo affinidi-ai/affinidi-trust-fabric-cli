@@ -46,7 +46,7 @@ every place on this list that applies to a command that changes a surface: all b
 - The interactive shell parses each line with the same `Cli`, so a new command needs no
   shell wiring.
 - `secrets`, `users`, `identities`, `api-keys`, `policies`, `connections`,
-  `connection-points`, `mediators`, `settings`, `user-settings`, `terms`, `notifications`, `tenant-ownership`, `certificates`,
+  `connection-points`, `mediators`, `runtime`, `settings`, `user-settings`, `terms`, `notifications`, `tenant-ownership`, `certificates`,
   `credential-providers`, `jwt-verification-strategies`, `delegation-vault`,
   `integrations`, `audit`, `metrics`, and `logs` also run on Agent Stream, through their
   own enums in [`src/agent_stream/`](../../src/agent_stream/), which a `From` maps onto

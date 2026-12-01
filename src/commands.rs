@@ -839,7 +839,7 @@ const CONFIG_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway config remove staging"#;
 
 #[derive(Debug, Subcommand)]
-enum RuntimeCommand {
+pub(crate) enum RuntimeCommand {
     /// Show one of the gateway's read-only runtime configuration views.
     Show {
         #[arg(value_enum)]
@@ -878,7 +878,7 @@ Reading the result:
   adds a warning when the gateway sends one."#;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum RuntimeView {
+pub(crate) enum RuntimeView {
     /// Surface routes, listen addresses and the OAuth callback route.
     #[value(name = "surface-routing")]
     SurfaceRouting,
@@ -2246,6 +2246,7 @@ pub(crate) enum SharedCommand {
         command: CrudCommand,
         ask_first: bool,
     },
+    Runtime(RuntimeCommand),
     Settings(SettingsCommand),
     UserSettings(UserSettingsCommand),
     /// `ask_first` is set for a deactivate that must be confirmed at a prompt
@@ -2898,6 +2899,7 @@ async fn run_shared_command(
         SharedCommand::Connections { command, .. } => Command::Connections { command },
         SharedCommand::ConnectionPoints { command, .. } => Command::ConnectionPoints { command },
         SharedCommand::Mediators { command, .. } => Command::Mediators { command },
+        SharedCommand::Runtime(command) => Command::Runtime { command },
         SharedCommand::Settings(command) => Command::Settings { command },
         SharedCommand::UserSettings(command) => Command::UserSettings { command },
         SharedCommand::Terms { command, .. } => Command::Terms { command },
@@ -4147,6 +4149,10 @@ async fn run_runtime(
                 .await
             {
                 Ok(value) => Ok(value),
+                // Agent Stream's single reload takes an internal surface
+                // record id, which no read route answers for, and its 500
+                // already says when the id is not found.
+                Err(error) if client.product() == Product::AgentStream => Err(error),
                 Err(error) => Err(explain_failed_reload(client, &surface, error).await),
             }
         }

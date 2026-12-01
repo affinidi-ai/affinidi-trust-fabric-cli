@@ -279,11 +279,14 @@ the uncapped and multi-line variants.
 After the client is built, `dispatch_with` calls `run_and_print`, which does some
 per-command preparation, then calls the group's handler. `fabric agent-stream secrets`,
 `users`, `identities`, `api-keys`, `policies`, `connections`, `connection-points`,
-`mediators`, `settings`, `user-settings`, `terms`, `notifications`, `certificates`,
+`mediators`, `runtime`, `settings`, `user-settings`, `terms`, `notifications`, `certificates`,
 `credential-providers`, `jwt-verification-strategies`, `delegation-vault`, `integrations`,
 `audit`, `metrics`, and `logs` reach the same function through `run_shared`, with a
 `SharedCommand` mapped from their own clap enums, so both products print the same tables
-and confirmation lines. `integrations config` and
+and confirmation lines. Agent Stream's `runtime show` offers no `x402` view, since Agent
+Stream has none, and its `runtime reload --surface` takes an internal surface record id: a
+failed reload keeps Agent Stream's error, without the surface read `explain_failed_reload`
+makes on Agent Gateway. `integrations config` and
 `integrations runtime-variables`, which only Agent Stream has, are read and printed in
 `run_shared_command`, which `run_shared` calls, and `run_integrations` hides, through
 `hide_integration_credentials` in `integration_masking.rs`, any secret-looking

@@ -32,6 +32,7 @@ mod prompts;
 mod providers;
 mod records;
 mod request;
+mod runtime;
 mod secrets;
 mod settings;
 mod surfaces;
@@ -305,6 +306,14 @@ enum AgentStreamCommand {
     Mediators {
         #[command(subcommand)]
         command: mediators::MediatorCommand,
+    },
+    /// Inspect and reload the Agent Stream's own runtime configuration.
+    ///
+    /// Separate from `fabric agent-stream config`, which manages local
+    /// connection profiles and never contacts an Agent Stream.
+    Runtime {
+        #[command(subcommand)]
+        command: runtime::RuntimeCommand,
     },
     /// Manage appliance-wide settings.
     Settings {
@@ -724,6 +733,7 @@ async fn run_command(
         AgentStreamCommand::Connections { command } => SharedCommand::connections(command),
         AgentStreamCommand::ConnectionPoints { command } => SharedCommand::connection_points(command),
         AgentStreamCommand::Mediators { command } => SharedCommand::mediators(command),
+        AgentStreamCommand::Runtime { command } => SharedCommand::Runtime(command.into()),
         AgentStreamCommand::Settings { command } => SharedCommand::Settings(command.into()),
         AgentStreamCommand::UserSettings { command } => SharedCommand::UserSettings(command.into()),
         AgentStreamCommand::Terms { command } => SharedCommand::terms(command),
@@ -785,7 +795,8 @@ fn refuse_before_connecting(command: &SharedCommand) -> Result<()> {
         | SharedCommand::CredentialProviders { .. }
         | SharedCommand::JwtVerificationStrategies { .. }
         | SharedCommand::DelegationVault { .. } => command.refuse_unconfirmed_removal(),
-        SharedCommand::UserSettings(_)
+        SharedCommand::Runtime(_)
+        | SharedCommand::UserSettings(_)
         | SharedCommand::Notifications(_)
         | SharedCommand::TenantOwnership(_)
         | SharedCommand::Audit(_) => Ok(()),
