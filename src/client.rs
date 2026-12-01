@@ -875,24 +875,17 @@ const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
 /// body was refused, while the token the request carried was accepted, since
 /// the handler only runs after it. `detail` is what the server said, with the
 /// request's secrets already replaced; it is made safe for a terminal here
-/// too, so the message never depends on the caller having done it. Only Agent
-/// Stream's window for `iat` is stated, because Agent Gateway checks the proof
-/// with other code and says why in `detail`.
+/// too, so the message never depends on the caller having done it. What the
+/// proof must contain is left to the `identities transfer` help of `product`,
+/// so it is described in one place per product.
 fn transfer_proof_rejected_message(
     product: Product,
     detail: &str,
 ) -> String {
     let detail = sanitize_for_terminal(detail);
-    let fresh = match product {
-        Product::AgentStream => "an `iat` at most 5 minutes old",
-        Product::AgentGateway => "a fresh `iat`",
-    };
     format!(
-        "{name} rejected the transfer's `current_owner_authorization`, not the token this command signed in with, \
-         which is still valid: it must be a compact JWS with alg EdDSA, signed by the identity's current key, with a \
-         `kid` naming one of its verification methods and a payload carrying {fresh} and the challenge \
-         `transfer-ownership:<did>:<version-id>:<new-controller>`, where <version-id> is the latest `version_id` that \
-         `{command} identities history <id>` shows ({name} said: {detail})",
+        "{name} rejected the transfer's `current_owner_authorization`, not the token this command sent, which is \
+         still valid; `{command} identities transfer --help` says what the proof must contain ({name} said: {detail})",
         name = product.name(),
         command = product.command(),
     )
@@ -2486,11 +2479,8 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "Agent Stream rejected the transfer's `current_owner_authorization`, not the token this command \
-                 signed in with, which is still valid: it must be a compact JWS with alg EdDSA, signed by the \
-                 identity's current key, with a `kid` naming one of its verification methods and a payload carrying \
-                 an `iat` at most 5 minutes old and the challenge `transfer-ownership:<did>:<version-id>:<new-controller>`, \
-                 where <version-id> is the latest `version_id` that `fabric agent-stream identities history <id>` \
-                 shows (Agent Stream said: Current owner authorization rejected)"
+                 sent, which is still valid; `fabric agent-stream identities transfer --help` says what the proof \
+                 must contain (Agent Stream said: Current owner authorization rejected)"
             );
             assert!(
                 !error
@@ -2515,8 +2505,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.starts_with("Agent Gateway rejected the transfer's `current_owner_authorization`"), "{text}");
-        assert!(text.contains("a fresh `iat`"), "{text}");
-        assert!(text.contains("`fabric agent-gateway identities history <id>`"), "{text}");
+        assert!(text.contains("`fabric agent-gateway identities transfer --help`"), "{text}");
         assert!(
             text.ends_with("(Agent Gateway said: Current owner authorization rejected: challenge mismatch)"),
             "{text}"

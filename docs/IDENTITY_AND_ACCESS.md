@@ -132,7 +132,7 @@ fabric agent-gateway identities transfer <id> --file transfer.json
 
 The transfer takes effect at once, with no confirmation prompt. The document requires `new_controller`, which must be a DID, and `current_owner_authorization`. See [Request documents](#request-documents).
 
-When the gateway refuses `current_owner_authorization` (HTTP 401 `Current owner authorization rejected`), the error says that the proof was rejected and what it must contain, with the gateway's reason. Your token still works, so there is no need to log in again.
+When the gateway refuses `current_owner_authorization` (HTTP 401 `Current owner authorization rejected`), the error says that the proof was rejected, with the gateway's reason, and points to `identities transfer --help` for what the proof must contain. Your token still works, so there is no need to log in again.
 
 ### Read or set an identity's trust policy
 

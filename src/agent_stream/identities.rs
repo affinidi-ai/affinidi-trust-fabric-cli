@@ -70,7 +70,7 @@ pub enum IdentityCommand {
     /// `new_controller` must be a DID. `current_owner_authorization` proves
     /// control of the identity's current signing key: a compact JWS (alg
     /// EdDSA, with a `kid` naming a verification method of this DID) whose
-    /// payload carries a fresh `iat` and the challenge
+    /// payload carries an `iat` at most 5 minutes old and the challenge
     /// `transfer-ownership:<did>:<version-id>:<new-controller>`, where
     /// <version-id> is the identity's latest `version_id` (see `history`). A
     /// deactivated identity, or a connection point's identity, cannot be
@@ -408,7 +408,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.starts_with("Agent Stream rejected the transfer's `current_owner_authorization`"), "{text}");
-        assert!(text.contains("`fabric agent-stream identities history <id>`"), "{text}");
+        assert!(text.contains("`fabric agent-stream identities transfer --help`"), "{text}");
         assert!(!text.contains("log in"), "{text}");
         assert_eq!(start_lines(&requests), ["POST /api/v1/identities/i-1/transfer HTTP/1.1"]);
     }
