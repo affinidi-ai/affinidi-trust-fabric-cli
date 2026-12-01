@@ -390,11 +390,11 @@ mod tests {
             .expect("delete");
 
         assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
+        // One read to resolve the name, one to name it in the question, then
+        // the delete of the id the question named, with no lookup in between.
         assert_eq!(
-            start_lines(&requests)
-                .last()
-                .map(String::as_str),
-            Some("DELETE /api/v1/secrets/s-1 HTTP/1.1")
+            start_lines(&requests),
+            ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/secrets HTTP/1.1", "DELETE /api/v1/secrets/s-1 HTTP/1.1"]
         );
         assert!(
             !start_lines(&requests).contains(&"GET /api/v1/secrets/s-1 HTTP/1.1".to_owned()),

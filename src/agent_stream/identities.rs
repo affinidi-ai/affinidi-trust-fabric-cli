@@ -429,7 +429,9 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{error}");
     }
 
-    const IDENTITY: &str = r#"{"id":"i-1","did":"did:webvh:abc:example.com:agents:billing"}"#;
+    /// The identity list, which the questions read the DID from: it carries no
+    /// key pair, while the identity's own route can.
+    const IDENTITY_LIST: &str = r#"{"identities":[{"id":"i-0","did":"did:webvh:abc:example.com:agents:other"},{"id":"i-1","did":"did:webvh:abc:example.com:agents:billing"}],"count":2}"#;
 
     fn deactivate(yes: bool) -> SharedCommand {
         SharedCommand::identities(IdentityCommand::Deactivate { id: "i-1".to_owned(), yes })
@@ -438,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn a_declined_deactivate_names_the_identity_warns_and_sends_nothing_else() {
         let (host, requests) =
-            scripted_agent_stream(vec![("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY)]).await;
+            scripted_agent_stream(vec![("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST)]).await;
         let mut prompter = ScriptedPrompter::answering(false);
 
         run_shared_with(&client(host.clone()), deactivate(false), Output::Table, &mut prompter)
@@ -453,13 +455,13 @@ mod tests {
             )]
         );
         assert_eq!(prompter.aborted, ["Aborted. Identity 'i-1' was not deactivated."]);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/identities/i-1 HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/identities HTTP/1.1"]);
     }
 
     #[tokio::test]
     async fn a_deactivate_answered_yes_sends_the_delete_after_the_question() {
         let (host, requests) = scripted_agent_stream(vec![
-            ("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY),
+            ("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST),
             ("DELETE /api/v1/identities/i-1", "HTTP/1.1 200 OK", "{}"),
         ])
         .await;
@@ -471,7 +473,7 @@ mod tests {
 
         assert_eq!(
             start_lines(&requests),
-            ["GET /api/v1/identities/i-1 HTTP/1.1", "DELETE /api/v1/identities/i-1 HTTP/1.1"]
+            ["GET /api/v1/identities HTTP/1.1", "DELETE /api/v1/identities/i-1 HTTP/1.1"]
         );
     }
 
@@ -505,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn a_declined_transfer_names_where_the_identity_goes_warns_and_sends_no_transfer() {
         let (host, requests) =
-            scripted_agent_stream(vec![("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY)]).await;
+            scripted_agent_stream(vec![("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST)]).await;
         let document = json_file(TRANSFER);
         let mut prompter = ScriptedPrompter::answering(false);
 
@@ -521,14 +523,14 @@ mod tests {
             )]
         );
         assert_eq!(prompter.aborted, ["Aborted. Identity 'i-1' was not transferred."]);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/identities/i-1 HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/identities HTTP/1.1"]);
     }
 
     #[tokio::test]
     async fn a_transfer_answered_yes_sends_the_document_the_question_named() {
         let (host, requests) = scripted_agent_stream(vec![
             ("POST /api/v1/identities/i-1/transfer", "HTTP/1.1 200 OK", r#"{"id":"i-1"}"#),
-            ("GET /api/v1/identities/i-1", "HTTP/1.1 200 OK", IDENTITY),
+            ("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST),
         ])
         .await;
         let document = json_file(TRANSFER);
@@ -542,7 +544,7 @@ mod tests {
         assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
         assert_eq!(
             start_lines(&requests),
-            ["GET /api/v1/identities/i-1 HTTP/1.1", "POST /api/v1/identities/i-1/transfer HTTP/1.1"]
+            ["GET /api/v1/identities HTTP/1.1", "POST /api/v1/identities/i-1/transfer HTTP/1.1"]
         );
         let sent: serde_json::Value =
             serde_json::from_str(request_body(&requests.lock().unwrap()[1])).expect("JSON body");
@@ -559,9 +561,9 @@ mod tests {
             .with_extension("missing");
 
         for (file, refusal) in [
-            (no_controller.path(), "the --file document has no `new_controller`"),
-            (not_json.path(), ""),
-            (missing.as_path(), ""),
+            (no_controller.path(), "the --file document has no `new_controller`".to_owned()),
+            (not_json.path(), format!("parse {} as JSON", not_json.path().display())),
+            (missing.as_path(), format!("read {}", missing.display())),
         ] {
             let mut prompter = ScriptedPrompter::answering(true);
 
@@ -572,7 +574,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .starts_with(refusal),
+                    .starts_with(&refusal),
                 "{error:#}"
             );
             assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);

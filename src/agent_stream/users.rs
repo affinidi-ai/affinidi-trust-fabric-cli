@@ -253,6 +253,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_listed_under_id_is_named_too() {
+        let (host, _) =
+            scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", r#"[{"id":"u-1","username":"ada"}]"#)])
+                .await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined delete is not an error");
+
+        assert_eq!(prompter.questions, [format!("Delete user 'ada' (u-1) on {host}?")]);
+    }
+
+    #[tokio::test]
     async fn a_user_the_list_lacks_is_named_by_id() {
         let (host, _) = scripted_agent_stream(vec![("GET /api/v1/users", "HTTP/1.1 200 OK", "[]")]).await;
         let mut prompter = ScriptedPrompter::answering(false);

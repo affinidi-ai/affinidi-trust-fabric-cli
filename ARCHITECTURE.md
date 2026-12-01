@@ -300,9 +300,11 @@ transfer without `--yes` (`secrets delete`, `users delete`, `policies delete`,
 `terms deactivate`)
 carries `ask_first`, so `run_shared` asks first through a `Prompter`, the terminal in a
 real run and `ScriptedPrompter` in tests, and `refuse_before_connecting` refuses it with
-no terminal before anything is sent. The `secrets delete` and `users delete` questions
-read the name from the list rather than the entity's own route, which answers with the
-secret's value, or, for a user, sends a `user.accessed` integration event. `identities
+no terminal before anything is sent. The `secrets delete`, `users delete`, `identities
+deactivate`, and `identities transfer` questions read the name from the list rather than
+the entity's own route, which answers with the secret's value or the identity's key pair,
+or, for a user, sends a `user.accessed` integration event. A `secrets delete` that asked
+deletes the id the question named, without looking it up again. `identities
 transfer` reads its document before asking, names its `new_controller` in the question,
 and sends that same document. Before asking, `revoke-user` counts the hash's grants
 in the grant list, so the question says how many the list shows; with none, it asks whether
