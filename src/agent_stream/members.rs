@@ -12,8 +12,11 @@ use super::records::{
     self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
 };
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal},
-    commands::{Output, confirmation_line, print_list, print_outcome, read_json},
+    client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_whole},
+    commands::{
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, print_list, print_outcome,
+        read_json, refuse_without_terminal,
+    },
     tables::{self, Scope},
 };
 
@@ -191,15 +194,22 @@ pub enum MemberCommand {
     SetLimits(SetLimitsArgs),
     /// Delete a member.
     ///
-    /// Agent Stream keeps it, marked deleted, for its usage history, and no
-    /// longer recognises callers by its identifiers. There is no confirmation
-    /// prompt. A member still in a team can't be deleted: remove it with
-    /// `teams remove-member` first. A built-in member, such as `anonymous`,
-    /// can't be deleted; disable it with `members update --status disabled`.
+    /// Agent Stream keeps its record, marked deleted, so usage already counted
+    /// against it still resolves, and no longer recognises callers by its
+    /// identifiers. The member's usage metrics are deleted with it. A member
+    /// still in a team can't be deleted: remove it with `teams remove-member`
+    /// first. A built-in member, such as `anonymous`, can't be deleted;
+    /// disable it with `members update --status disabled`.
+    ///
+    /// The command asks for confirmation first unless you pass --yes. Without
+    /// a terminal it refuses before sending anything unless --yes is given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// Id of the member (see `fabric agent-stream members list`).
         id: String,
+        /// Skip the confirmation prompt. Required when running non-interactively.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -259,8 +269,11 @@ const SET_LIMITS_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `members delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
-  Delete a member that is in no team:
-    fabric agent-stream members delete 6f1c2d3e-0000-4000-8000-000000000001"#;
+  Delete a member that is in no team, after confirming:
+    fabric agent-stream members delete 6f1c2d3e-0000-4000-8000-000000000001
+
+  Delete without the prompt, for scripts:
+    fabric agent-stream members delete 6f1c2d3e-0000-4000-8000-000000000001 --yes"#;
 
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("source").required(true).args(["file", "identifier"])))]
@@ -435,11 +448,26 @@ fn parse_tokens_per_minute(text: &str) -> std::result::Result<u64, String> {
 
 /// Runs one `members` command. `connect` gives the client of the Agent Stream
 /// to talk to, and is only called for a command that sends something, so
-/// `create --dry-run` needs no saved login.
+/// `create --dry-run` needs no saved login. A `delete` without --yes asks at
+/// the terminal first, and is refused before anything is sent when there is
+/// no terminal to ask at.
 pub async fn run(
     command: MemberCommand,
     output: Output,
     connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+) -> Result<()> {
+    if let MemberCommand::Delete { id, yes } = &command {
+        refuse_without_terminal("delete", id, *yes)?;
+    }
+    run_with(command, output, connect, &mut AtTheTerminal).await
+}
+
+/// [`run`], with the confirmation of a `delete` answered by `prompter`.
+async fn run_with(
+    command: MemberCommand,
+    output: Output,
+    connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
     let command = match command {
         MemberCommand::Create(args) if args.dry_run => {
@@ -514,9 +542,17 @@ pub async fn run(
             }
             Ok(())
         }
-        MemberCommand::Delete { id } => {
+        MemberCommand::Delete { id, yes } => {
+            let path = MEMBERS.record_path(&id)?;
+            let question = async {
+                format!("Delete member {} and its usage metrics?", describe_target(&client, &path, &id).await)
+            };
+            let aborted = format!("Aborted. Member '{}' was not deleted.", sanitize_whole(&id));
+            if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {
+                return Ok(());
+            }
             let answer = client
-                .request(Method::DELETE, &MEMBERS.record_path(&id)?, None)
+                .request(Method::DELETE, &path, None)
                 .await?;
             print_outcome(&answer, output, &confirmation_line("Deleted", "member", &id))
         }
@@ -874,8 +910,8 @@ mod tests {
 
     use super::{
         super::test_support::{
-            Route, TEST_ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-            scripted_agent_stream, sends_bearer, start_lines, stream_args,
+            Route, ScriptedPrompter, TEST_ACCESS_TOKEN, UnusedKeyring, json_file, request_body, run_stream,
+            saved_login, scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
         },
         *,
     };
@@ -1324,7 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn delete_shows_agent_stream_plain_text_refusal() {
         let (result, requests) = run_members(
-            &["members", "delete", MEMBER_ID],
+            &["members", "delete", MEMBER_ID, "--yes"],
             vec![(
                 "DELETE /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001",
                 "HTTP/1.1 409 Conflict",
@@ -1337,7 +1373,7 @@ mod tests {
         assert!(!text.contains(TEST_ACCESS_TOKEN), "{text}");
         assert_eq!(start_lines(&requests).len(), 1);
 
-        let (result, requests) = run_members(&["members", "delete", "../teams"], vec![]).await;
+        let (result, requests) = run_members(&["members", "delete", "../teams", "--yes"], vec![]).await;
         assert!(error_text(result).contains("must be 1 to 128"));
         assert!(start_lines(&requests).is_empty());
     }
@@ -1456,7 +1492,7 @@ mod tests {
         assert_eq!(start_lines(&requests), ["GET /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001 HTTP/1.1"]);
 
         let (result, requests) = run_members(
-            &["members", "delete", MEMBER_ID],
+            &["members", "delete", MEMBER_ID, "--yes"],
             vec![("DELETE /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 204 No Content", "")],
         )
         .await;
@@ -1945,5 +1981,74 @@ mod tests {
                 .map(String::as_str),
             Some("PUT /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001 HTTP/1.1")
         );
+    }
+
+    const DELETE_OK: Route =
+        ("DELETE /api/v1/members/6f1c2d3e-0000-4000-8000-000000000001", "HTTP/1.1 204 No Content", "");
+
+    /// Runs `fabric agent-stream <words>`, a `members` command, against
+    /// `routes`, with every confirmation answered by `prompter`. Returns the
+    /// result, the requests, and the host.
+    async fn run_members_answering(
+        words: &[&str],
+        routes: Vec<Route>,
+        prompter: &mut ScriptedPrompter,
+    ) -> (Result<()>, Arc<Mutex<Vec<String>>>, String) {
+        let (host, requests) = scripted_agent_stream(routes).await;
+        let super::super::AgentStreamCommand::Members { command } = stream_args(words).command else {
+            panic!("{words:?} is not a members command");
+        };
+        let result = run_with(command, Output::Table, async || test_client(&host), prompter).await;
+        (result, requests, host)
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_names_the_member_and_its_usage_metrics_and_sends_no_delete() {
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) =
+            run_members_answering(&["members", "delete", MEMBER_ID], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+
+        result.expect("a declined delete is not an error");
+        assert_eq!(prompter.questions, [format!("Delete member 'Ada' ({MEMBER_ID}) on {host} and its usage metrics?")]);
+        assert_eq!(prompter.aborted, [format!("Aborted. Member '{MEMBER_ID}' was not deleted.")]);
+        assert_eq!(start_lines(&requests), [format!("GET /api/v1/members/{MEMBER_ID} HTTP/1.1")]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading() {
+        let mut prompter = ScriptedPrompter::answering(true);
+        let (result, requests, _) =
+            run_members_answering(&["members", "delete", MEMBER_ID], vec![GET_STORED, DELETE_OK], &mut prompter).await;
+        result.expect("the delete is confirmed");
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(
+            start_lines(&requests),
+            [
+                format!("GET /api/v1/members/{MEMBER_ID} HTTP/1.1"),
+                format!("DELETE /api/v1/members/{MEMBER_ID} HTTP/1.1")
+            ]
+        );
+
+        let mut prompter = ScriptedPrompter::answering(false);
+        let (result, requests, _) = run_members_answering(
+            &["members", "delete", MEMBER_ID, "--yes"],
+            vec![GET_STORED, DELETE_OK],
+            &mut prompter,
+        )
+        .await;
+        result.expect("--yes deletes");
+        assert!(prompter.questions.is_empty());
+        assert_eq!(start_lines(&requests), [format!("DELETE /api/v1/members/{MEMBER_ID} HTTP/1.1")]);
+    }
+
+    #[tokio::test]
+    async fn a_bad_id_is_refused_before_anything_is_asked() {
+        let mut prompter = ScriptedPrompter::answering(true);
+        let (result, requests, _) =
+            run_members_answering(&["members", "delete", "../teams"], vec![], &mut prompter).await;
+        result.expect_err("the id would leave the members route");
+        assert!(prompter.questions.is_empty());
+        assert!(start_lines(&requests).is_empty());
     }
 }

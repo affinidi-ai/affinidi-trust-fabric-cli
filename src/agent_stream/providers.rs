@@ -21,10 +21,13 @@ use clap::{ArgGroup, Args, Subcommand};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
-use super::surfaces::print_change;
+use super::{records, surfaces::print_change};
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal},
-    commands::{Output, confirmation_line, entity_path, print_list, read_json},
+    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
+    commands::{
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_path, print_list, read_json,
+        refuse_without_terminal,
+    },
     surface_patch,
     surface_validate::{self, Change},
     tables::{self, Scope},
@@ -131,9 +134,11 @@ pub enum ProviderCommand {
     ///
     /// A built-in provider is deleted on its own. A custom provider is removed
     /// by sending the custom catalog without it, as `providers update` does.
-    /// There is no confirmation prompt. Deleting a custom provider stops the
-    /// surfaces that use it. Deleting a built-in one leaves its surfaces
-    /// working, since Agent Stream supports those providers itself, but
+    /// Deleting a custom provider stops the surfaces that use it, except a
+    /// custom entry Agent Stream ignores because a built-in provider has its id
+    /// in another case: deleting that one stops nothing. Deleting a built-in
+    /// one leaves its surfaces working, since Agent Stream supports those
+    /// providers itself, but
     /// without the catalog's prices and model switches, until the next
     /// catalog refresh brings the provider back. A custom entry Agent Stream
     /// refuses blocks every custom save, deletes of other custom providers
@@ -142,6 +147,11 @@ pub enum ProviderCommand {
     /// that isn't valid, or with exactly a built-in provider's id, has to be
     /// fixed in the dashboard's custom catalog. Table output prints one line;
     /// --output json prints `{"deleted": "<id>"}` for either store.
+    ///
+    /// The command asks for confirmation first unless you pass --yes. The
+    /// question says whether the provider is built-in or custom, and what
+    /// deleting it does to its surfaces. Without a terminal the command
+    /// refuses before sending anything unless --yes is given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete(DeleteArgs),
     /// List the models of a provider, with their prices.
@@ -288,9 +298,12 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `providers delete --help`.
 const DELETE_EXAMPLES: &str = r#"Examples:
-  Keep a copy, then delete a custom provider:
+  Keep a copy, then delete a custom provider after confirming:
     fabric agent-stream providers get acme-llm > provider.json
-    fabric agent-stream providers delete acme-llm"#;
+    fabric agent-stream providers delete acme-llm
+
+  Delete without the prompt, for scripts:
+    fabric agent-stream providers delete acme-llm --yes"#;
 
 /// Examples shown at the bottom of `providers models --help`.
 const MODELS_EXAMPLES: &str = r#"Examples:
@@ -388,6 +401,9 @@ pub struct UpdateArgs {
 pub struct DeleteArgs {
     /// Id of the provider (see `fabric agent-stream providers list`).
     id: String,
+    /// Skip the confirmation prompt. Required when running non-interactively.
+    #[arg(short, long)]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -419,11 +435,26 @@ pub struct SetPriceArgs {
     dry_run: bool,
 }
 
-/// Runs one `providers` command against the Agent Stream `client` gives.
+/// Runs one `providers` command against the Agent Stream `client` gives. A
+/// `delete` without --yes asks at the terminal first, and is refused before
+/// anything is sent when there is no terminal to ask at.
 pub async fn run(
     command: ProviderCommand,
     output: Output,
     connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+) -> Result<()> {
+    if let ProviderCommand::Delete(args) = &command {
+        refuse_without_terminal("delete", &args.id, args.yes)?;
+    }
+    run_with(command, output, connect, &mut AtTheTerminal).await
+}
+
+/// [`run`], with the confirmation of a `delete` answered by `prompter`.
+async fn run_with(
+    command: ProviderCommand,
+    output: Output,
+    connect: impl AsyncFnOnce() -> Result<GatewayClient>,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
     let client = connect().await?;
     match command {
@@ -481,7 +512,7 @@ pub async fn run(
             let after = updated(&found.provider, &args)?;
             save(&client, found, after, args.dry_run, output).await
         }
-        ProviderCommand::Delete(args) => delete(&client, &args.id, output).await,
+        ProviderCommand::Delete(args) => delete(&client, &args.id, args.yes, output, prompter).await,
         ProviderCommand::EnableModel(args) => set_enabled(&client, args, true, output).await,
         ProviderCommand::DisableModel(args) => set_enabled(&client, args, false, output).await,
         ProviderCommand::SetPrice(args) => set_price(&client, args, output).await,
@@ -1148,6 +1179,14 @@ async fn edit_custom(
     before: &Value,
     edit: impl FnOnce(&mut Vec<Value>),
 ) -> Result<Value> {
+    save_custom(client, id, before, edited_custom(before, edit)).await
+}
+
+/// The custom catalog `before` with `edit` applied to its providers.
+fn edited_custom(
+    before: &Value,
+    edit: impl FnOnce(&mut Vec<Value>),
+) -> Value {
     let mut after = before.clone();
     if let Some(providers) = after
         .get_mut("providers")
@@ -1155,7 +1194,7 @@ async fn edit_custom(
     {
         edit(providers);
     }
-    save_custom(client, id, before, after).await
+    after
 }
 
 /// Sends `after` as the whole custom catalog, once a fresh read shows the
@@ -1171,17 +1210,7 @@ async fn save_custom(
     after: Value,
 ) -> Result<Value> {
     let built_in = read_built_in(client).await?;
-    let blocking = blocking_entries(&built_in, &after);
-    if !blocking.is_empty() {
-        bail!(
-            "the custom catalog would still hold entries Agent Stream refuses, which block every custom save: {} \
-             (an id that is not 1 to {MAX_ID_LEN} letters, digits, '-', or '_', an id a built-in provider also has \
-             in any case, or two custom ids that differ only in case); delete one whose id differs only in case \
-             with `fabric agent-stream providers delete <id>`, and fix an id that isn't valid, or that exactly \
-             matches a built-in id, in the dashboard's custom catalog",
-            blocking.join(", ")
-        );
-    }
+    refuse_blocking_entries(&built_in, &after)?;
     if &read_custom(client).await? != before {
         bail!(
             "the custom catalog was saved by someone else after it was read, so nothing was saved; run the command \
@@ -1211,6 +1240,26 @@ fn may_have_saved(
         "no answer came back from Agent Stream after the change was sent, so it may have saved it; check with \
          `fabric agent-stream providers get {id}` before running this command again"
     ))
+}
+
+/// Fails when the custom catalog `after` would hold entries Agent Stream
+/// refuses in any save, given the `built_in` providers, naming them.
+fn refuse_blocking_entries(
+    built_in: &[Value],
+    after: &Value,
+) -> Result<()> {
+    let blocking = blocking_entries(built_in, after);
+    if !blocking.is_empty() {
+        bail!(
+            "the custom catalog would still hold entries Agent Stream refuses, which block every custom save: {} \
+             (an id that is not 1 to {MAX_ID_LEN} letters, digits, '-', or '_', an id a built-in provider also has \
+             in any case, or two custom ids that differ only in case); delete one whose id differs only in case \
+             with `fabric agent-stream providers delete <id>`, and fix an id that isn't valid, or that exactly \
+             matches a built-in id, in the dashboard's custom catalog",
+            blocking.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// The entries of the custom catalog `custom` that Agent Stream refuses in
@@ -1263,21 +1312,37 @@ fn stale_message(id: &str) -> String {
 async fn delete(
     client: &GatewayClient,
     id: &str,
+    yes: bool,
     output: Output,
+    prompter: &mut impl Prompter,
 ) -> Result<()> {
-    let found = Catalog::read(client)
-        .await?
-        .find(id)?;
+    let catalog = Catalog::read(client).await?;
+    let built_in = catalog.built_in.clone();
+    let same_built_in = built_in
+        .iter()
+        .map(enum_value)
+        .find(|built_in| built_in.eq_ignore_ascii_case(id))
+        .map(str::to_owned);
+    let found = catalog.find(id)?;
+    let remove = |providers: &mut Vec<Value>| providers.retain(|provider| enum_value(provider) != id);
+    // A custom delete that the entries left behind would block is refused
+    // before the question, not after a yes. `save_custom` checks again on a
+    // fresh read, for a catalog changed meanwhile.
+    if found.source == Source::Custom {
+        refuse_blocking_entries(&built_in, &edited_custom(&found.custom, remove))?;
+    }
+    let question = async { delete_question(client, &found, same_built_in.as_deref(), id) };
+    let aborted = format!("Aborted. Provider '{}' was not deleted.", sanitize_whole(id));
+    if !ask_first(prompter, yes, "delete", id, question, &aborted).await? {
+        return Ok(());
+    }
     let answer = match found.source {
         Source::BuiltIn => client
             .request(Method::DELETE, &entity_path(BUILT_IN_PATH, id), None)
             .await
             .map_err(|error| may_have_saved(error, id))?,
         Source::Custom => {
-            edit_custom(client, id, &found.custom, |providers| {
-                providers.retain(|provider| enum_value(provider) != id);
-            })
-            .await?;
+            edit_custom(client, id, &found.custom, remove).await?;
             json!({ "deleted": id })
         }
     };
@@ -1288,6 +1353,32 @@ async fn delete(
         Output::Json => println!("{}", pretty_json_for_terminal(&answer)?),
     }
     Ok(())
+}
+
+/// The question `providers delete` asks: the provider, by name when it has
+/// one, whether it is built-in or custom, and what deleting it does to the
+/// surfaces that use it. `same_built_in` is the id of the built-in provider
+/// whose id is `id` in any case, if there is one: Agent Stream ignores a
+/// custom provider with that id, so deleting it stops no surface.
+fn delete_question(
+    client: &GatewayClient,
+    found: &Found,
+    same_built_in: Option<&str>,
+    id: &str,
+) -> String {
+    let target = records::named_target(client, &found.provider, id);
+    match (found.source, same_built_in) {
+        (Source::BuiltIn, _) => format!(
+            "Delete built-in provider {target}? Its surfaces keep working, without the catalog's prices and model \
+             switches, until the next catalog refresh."
+        ),
+        (Source::Custom, Some(built_in)) => format!(
+            "Delete custom provider {target}? Agent Stream ignores it, because built-in provider '{}' has the same \
+             id in another case, so no surface stops working, and deleting it clears its block on custom saves.",
+            sanitize_whole(built_in)
+        ),
+        (Source::Custom, None) => format!("Delete custom provider {target}? The surfaces that use it stop working."),
+    }
 }
 
 /// What differs between the providers `before` and `after`. Models are
@@ -1471,8 +1562,8 @@ mod tests {
 
     use super::{
         super::test_support::{
-            Route, TEST_ACCESS_TOKEN, json_file, request_body, run_stream, saved_login, scripted_agent_stream,
-            sends_bearer, start_lines,
+            Route, ScriptedPrompter, TEST_ACCESS_TOKEN, json_file, request_body, run_stream, saved_login,
+            scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
         },
         *,
     };
@@ -1650,7 +1741,7 @@ mod tests {
     async fn a_proxy_502_or_504_after_a_change_is_said_to_have_maybe_saved() {
         for status in ["HTTP/1.1 502 Bad Gateway", "HTTP/1.1 504 Gateway Timeout"] {
             let (result, _) = run_providers(
-                &["providers", "delete", "openai"],
+                &["providers", "delete", "openai", "--yes"],
                 vec![GET_BUILT_IN, GET_CUSTOM, ("DELETE /api/v1/llm-providers/openai", status, "<html>timeout</html>")],
             )
             .await;
@@ -1797,7 +1888,7 @@ mod tests {
     #[tokio::test]
     async fn delete_uses_the_route_of_the_store_the_provider_is_in() {
         let (result, requests) = run_providers(
-            &["providers", "delete", "openai"],
+            &["providers", "delete", "openai", "--yes"],
             vec![
                 GET_BUILT_IN,
                 GET_CUSTOM,
@@ -1809,7 +1900,7 @@ mod tests {
         assert_eq!(start_lines(&requests)[2], "DELETE /api/v1/llm-providers/openai HTTP/1.1");
 
         let (result, requests) =
-            run_providers(&["providers", "delete", "acme"], vec![GET_BUILT_IN, GET_CUSTOM, PUT_CUSTOM]).await;
+            run_providers(&["providers", "delete", "acme", "--yes"], vec![GET_BUILT_IN, GET_CUSTOM, PUT_CUSTOM]).await;
         result.unwrap();
         assert_eq!(body_of(&requests, 4), json!({"providers":[{"enum_value":"other","name":"Other","extra":1}]}));
     }
@@ -1882,7 +1973,7 @@ mod tests {
         assert_eq!(sent_writes(&requests), 0);
 
         // Deleting the clashing entry is allowed, and sends the catalog without it.
-        let (result, requests) = run_providers(&["providers", "delete", "OPENAI"], routes()).await;
+        let (result, requests) = run_providers(&["providers", "delete", "OPENAI", "--yes"], routes()).await;
         result.unwrap();
         let lines = start_lines(&requests);
         assert_eq!(lines.last().unwrap(), "PUT /api/v1/llm-providers/custom HTTP/1.1");
@@ -2262,7 +2353,7 @@ mod tests {
             ),
             (&["providers", "update", "acme", "--set", "name=Acme 2"], "acme", "PUT /api/v1/llm-providers/custom "),
             (&["providers", "disable-model", "openai", "gpt-4o-mini"], "openai", "PUT /api/v1/llm-providers/openai "),
-            (&["providers", "delete", "openai"], "openai", "DELETE /api/v1/llm-providers/openai "),
+            (&["providers", "delete", "openai", "--yes"], "openai", "DELETE /api/v1/llm-providers/openai "),
         ];
         for (words, id, write) in cases {
             let (host, requests) = drops_writes().await;
@@ -2285,14 +2376,14 @@ mod tests {
 
         let (host, _) = drops_writes().await;
         let (saved, credentials) = saved_login(&host, TEST_ACCESS_TOKEN);
-        let text = error_text(run_stream(&["providers", "delete", "acme"], saved, &credentials).await);
+        let text = error_text(run_stream(&["providers", "delete", "acme", "--yes"], saved, &credentials).await);
         assert!(text.contains("check with `fabric agent-stream providers get acme`"), "{text}");
     }
 
     #[tokio::test]
     async fn a_refusal_with_a_status_is_not_said_to_have_maybe_saved() {
         let (result, _) = run_providers(
-            &["providers", "delete", "openai"],
+            &["providers", "delete", "openai", "--yes"],
             vec![
                 GET_BUILT_IN,
                 GET_CUSTOM,
@@ -2330,6 +2421,121 @@ mod tests {
                 }
                 assert!(!name.contains("key") && !name.contains("secret"), "{} --{name}", command.get_name());
             }
+        }
+    }
+
+    const DELETE_BUILT_IN: Route = ("DELETE /api/v1/llm-providers/openai", "HTTP/1.1 204 No Content", "");
+
+    /// Runs `fabric agent-stream <words>`, a `providers` command, against
+    /// `routes`, with every confirmation answered by `prompter`. Returns the
+    /// result, the requests, and the host.
+    async fn run_providers_answering(
+        words: &[&str],
+        routes: Vec<Route>,
+        prompter: &mut ScriptedPrompter,
+    ) -> (Result<()>, Arc<Mutex<Vec<String>>>, String) {
+        let (host, requests) = scripted_agent_stream(routes).await;
+        let super::super::AgentStreamCommand::Providers { command } = stream_args(words).command else {
+            panic!("{words:?} is not a providers command");
+        };
+        let result = run_with(command, Output::Table, async || test_client(&host), prompter).await;
+        (result, requests, host)
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_says_what_it_does_to_the_surfaces_and_sends_nothing() {
+        for (id, question) in [
+            (
+                "openai",
+                "Delete built-in provider 'OpenAI' (openai) on {host}? Its surfaces keep working, without the \
+                 catalog's prices and model switches, until the next catalog refresh.",
+            ),
+            ("acme", "Delete custom provider 'Acme' (acme) on {host}? The surfaces that use it stop working."),
+        ] {
+            let mut prompter = ScriptedPrompter::answering(false);
+
+            let (result, requests, host) = run_providers_answering(
+                &["providers", "delete", id],
+                vec![GET_BUILT_IN, GET_CUSTOM, PUT_CUSTOM, DELETE_BUILT_IN],
+                &mut prompter,
+            )
+            .await;
+
+            result.expect("a declined delete is not an error");
+            assert_eq!(prompter.questions, [question.replace("{host}", &host)]);
+            assert_eq!(prompter.aborted, [format!("Aborted. Provider '{id}' was not deleted.")]);
+            assert!(
+                start_lines(&requests)
+                    .iter()
+                    .all(|line| line.starts_with("GET ")),
+                "{id}: {:?}",
+                start_lines(&requests)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_of_a_custom_entry_agent_stream_ignores_says_no_surface_stops() {
+        let clashing = r#"{"raw":"{\"providers\":[{\"enum_value\":\"OPENAI\",\"name\":\"Copy\"}]}","providers":[]}"#;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, host) = run_providers_answering(
+            &["providers", "delete", "OPENAI"],
+            vec![GET_BUILT_IN, ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", clashing), PUT_CUSTOM],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect("a declined delete is not an error");
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Delete custom provider 'Copy' (OPENAI) on {host}? Agent Stream ignores it, because built-in \
+                 provider 'openai' has the same id in another case, so no surface stops working, and deleting it \
+                 clears its block on custom saves."
+            )]
+        );
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn a_custom_delete_the_entries_left_behind_would_block_is_refused_before_the_question() {
+        let clashing = r#"{"raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\"},{\"enum_value\":\"OPENAI\",\"name\":\"Copy\"}]}","providers":[]}"#;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) = run_providers_answering(
+            &["providers", "delete", "acme"],
+            vec![GET_BUILT_IN, ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", clashing), PUT_CUSTOM],
+            &mut prompter,
+        )
+        .await;
+
+        let text = error_text(result);
+        assert!(text.contains("block every custom save: 'OPENAI'"), "{text}");
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_delete_or_yes_sends_the_change_and_only_the_prompt_asks() {
+        for (words, answer, asked, write) in [
+            (&["providers", "delete", "acme"][..], true, 1, "PUT /api/v1/llm-providers/custom HTTP/1.1"),
+            (&["providers", "delete", "acme", "--yes"], false, 0, "PUT /api/v1/llm-providers/custom HTTP/1.1"),
+            (&["providers", "delete", "openai"], true, 1, "DELETE /api/v1/llm-providers/openai HTTP/1.1"),
+            (&["providers", "delete", "openai", "-y"], false, 0, "DELETE /api/v1/llm-providers/openai HTTP/1.1"),
+        ] {
+            let mut prompter = ScriptedPrompter::answering(answer);
+
+            let (result, requests, _) = run_providers_answering(
+                words,
+                vec![GET_BUILT_IN, GET_CUSTOM, PUT_CUSTOM, DELETE_BUILT_IN],
+                &mut prompter,
+            )
+            .await;
+
+            result.unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+            assert_eq!(prompter.questions.len(), asked, "{words:?}");
+            assert!(start_lines(&requests).contains(&write.to_owned()), "{words:?}: {:?}", start_lines(&requests));
         }
     }
 }

@@ -412,3 +412,9 @@ impl Prompter for ScriptedPrompter {
 /// the CLI treats it as an Agent Stream access token, and says plainly that it
 /// is not a real one.
 pub const TEST_ACCESS_TOKEN: &str = "aspat_test-not-real";
+
+/// The client a test hands a group's `run_with` as its connection: the
+/// scripted Agent Stream at `host`, with [`TEST_ACCESS_TOKEN`].
+pub fn test_client(host: &str) -> Result<crate::client::GatewayClient> {
+    crate::client::GatewayClient::for_agent_stream(host, TEST_ACCESS_TOKEN)
+}

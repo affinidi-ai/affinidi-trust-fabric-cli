@@ -145,6 +145,7 @@ fabric agent-stream prompts remove-version support-greeter 2
 - The version callers get by default can't be removed. That is the `default_version`, or the highest version when the template has none. Set another default first.
 - The last version can't be removed either. Delete the template instead.
 - Agent Stream keeps no copy of a removed version, so keep one with `prompts get` first if you may need it.
+- The command asks before it saves, and only `y` or `yes` goes ahead. `--dry-run` asks nothing, since it saves nothing. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes` or `--dry-run`, it refuses before sending anything.
 
 ## Preview a template with `render`
 
@@ -164,4 +165,4 @@ fabric agent-stream prompts get support-greeter > template.json
 fabric agent-stream prompts delete support-greeter
 ```
 
-Requests that name the template are refused from then on. There is no confirmation prompt. A template with the same id can be created again later.
+Requests that name the template are refused from then on. A template with the same id can be created again later. The command asks before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything.
