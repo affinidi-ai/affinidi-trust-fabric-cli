@@ -433,13 +433,11 @@ mod tests {
 
         let error = run_shared(
             &client(host),
-            SharedCommand::Identities(
-                IdentityCommand::Transfer {
-                    id: "i-1".to_owned(),
-                    file: document.path().to_path_buf(),
-                }
-                .into(),
-            ),
+            SharedCommand::identities(IdentityCommand::Transfer {
+                id: "i-1".to_owned(),
+                file: document.path().to_path_buf(),
+                yes: true,
+            }),
             Output::Table,
         )
         .await
