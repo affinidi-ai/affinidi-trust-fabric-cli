@@ -233,10 +233,13 @@ Service call failed because there is no D-Bus session or the message bus answere
 gets no hint.
 
 `remove_connection`, behind `config remove` and `logout` on both products, refuses an
-unknown name before it opens the keyring. For a saved profile it tries the keyring
-entries first, then removes the profile from the file whatever the keyring answered; a
-keyring failure becomes a warning from `keyring_entries_left_warning` that names the
-service and both accounts to delete by hand. The legacy token migration runs before `dispatch_with` and
+unknown name before it opens the keyring. For a saved profile it deletes the token, then
+the bound host, so a token is never left without the host it is tied to. When that fails,
+`KeyringFailure` decides: `logout` keeps the profile and returns the error, since a session
+or token may still be valid on the appliance; `config remove` removes the profile only
+when `comes_from_unreachable_keyring` matches, with a warning from
+`keyring_entries_left_warning` that names the service and both accounts to delete by
+hand, and keeps it on any other keyring error. The legacy token migration runs before `dispatch_with` and
 reruns on every command that may use the store, so it adds its own hint through
 `add_no_keyring_migration_hint`: copy the plaintext `token` value into `FABRIC_TOKEN`,
 delete that line from `config.toml`, and set `FABRIC_HOST` too.

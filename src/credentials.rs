@@ -253,11 +253,25 @@ pub fn add_no_keyring_migration_hint(
 
 /// Whether any cause in `error` is a keyring error that
 /// [`is_unreachable_keyring`] accepts.
-fn comes_from_unreachable_keyring(error: &anyhow::Error) -> bool {
+pub(crate) fn comes_from_unreachable_keyring(error: &anyhow::Error) -> bool {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<keyring::Error>())
         .any(is_unreachable_keyring)
+}
+
+/// The error keyring gives on a Mac with no default keychain, for tests of
+/// what happens when no keyring can be reached.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unreachable_keyring_error() -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(security_framework::base::Error::from_code(-25307)))
+}
+
+/// The error keyring gives on Linux with no D-Bus session, for tests of what
+/// happens when no keyring can be reached.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn unreachable_keyring_error() -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(secret_service::Error::Unavailable))
 }
 
 /// D-Bus error name the message bus answers with when no program provides,

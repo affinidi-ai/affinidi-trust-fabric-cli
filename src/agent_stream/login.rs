@@ -15,8 +15,8 @@ use super::Globals;
 use crate::{
     client::{GatewayClient, RawAuth, response_status, status_error},
     commands::{
-        DEFAULT_CONNECTION, checked_connection_name, end_session_note, non_empty_token, prompt_token, read_stdin_token,
-        remove_connection, save_login,
+        DEFAULT_CONNECTION, KeyringFailure, checked_connection_name, end_session_note, non_empty_token, prompt_token,
+        read_stdin_token, remove_connection, save_login,
     },
     config::{Config, Connection, normalize_user_host, saved_host_http_warning},
     credentials::CredentialStore,
@@ -267,7 +267,7 @@ pub async fn logout(
         Some(connection) => end_remote_session(credentials, &name, connection).await,
         None => None,
     };
-    remove_connection(saved, credentials, &name, path)?;
+    remove_connection(saved, credentials, &name, path, KeyringFailure::KeepProfile)?;
     if let Some(note) = note {
         eprintln!("{note}");
     }
