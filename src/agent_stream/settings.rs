@@ -18,7 +18,7 @@ pub enum SettingsCommand {
     /// from `feature_flags` is removed, and a category missing from
     /// `audit_categories` is switched off. `payments_min_display` is ignored
     /// here, because it is a per-user setting: set it with
-    /// `fabric agent-stream api post /v1/user-settings --file <file>`, which
+    /// `fabric agent-stream user-settings set --file <file>`, which
     /// refuses an access token with explicit scopes. Prints the settings as
     /// read back after the write.
     #[command(after_long_help = SET_EXAMPLES)]
