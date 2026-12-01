@@ -223,6 +223,7 @@ impl GatewayClient {
         body: Option<Value>,
     ) -> Result<Value> {
         let url = self.url(path)?;
+        let route = Route::of(&method, path);
         let mut request = self
             .http
             .request(method, &url)
@@ -231,8 +232,10 @@ impl GatewayClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        self.send_json(request, &url)
-            .await
+        let (value, _) = self
+            .send_json_with_headers(request, &url, route)
+            .await?;
+        Ok(value)
     }
 
     /// `GET path`, handled like [`Self::request`], also handing back the
@@ -247,7 +250,7 @@ impl GatewayClient {
             .get(&url)
             .timeout(self.total_timeout)
             .bearer_auth(&self.token);
-        self.send_json_with_headers(request, &url)
+        self.send_json_with_headers(request, &url, Route::Other)
             .await
     }
 
@@ -281,16 +284,18 @@ impl GatewayClient {
         url: &str,
     ) -> Result<Value> {
         let (value, _) = self
-            .send_json_with_headers(request, url)
+            .send_json_with_headers(request, url, Route::Other)
             .await?;
         Ok(value)
     }
 
-    /// [`Self::send_json`], also handing back the response headers.
+    /// [`Self::send_json`], also handing back the response headers. `route`
+    /// says which request this was, for an error only that route can mean.
     async fn send_json_with_headers(
         &self,
         request: RequestBuilder,
         url: &str,
+        route: Route,
     ) -> Result<(Value, HeaderMap)> {
         let response = request
             .send()
@@ -304,7 +309,7 @@ impl GatewayClient {
             .await
             .with_context(|| format!("read {name} response"))?;
         if !status.is_success() {
-            return Err(self.response_error(status, text.as_bytes()));
+            return Err(self.route_error(route, status, text.as_bytes(), RawAuth::Bearer));
         }
         if text.trim().is_empty() {
             return Ok((Value::Null, headers));
@@ -399,12 +404,23 @@ impl GatewayClient {
         body: &[u8],
         auth: RawAuth<'_>,
     ) -> anyhow::Error {
+        self.route_error(Route::Other, status, body, auth)
+    }
+
+    /// [`Self::raw_response_error`] for an answer to `route`.
+    fn route_error(
+        &self,
+        route: Route,
+        status: StatusCode,
+        body: &[u8],
+        auth: RawAuth<'_>,
+    ) -> anyhow::Error {
         let credential = match auth {
             RawAuth::Basic { .. } => Credential::Basic,
             RawAuth::Bearer if product::token_product(&self.token).is_some() => Credential::AccessToken,
             RawAuth::Bearer => Credential::SessionToken,
         };
-        product_error(self.product, credential, status, body, &self.secrets(auth))
+        product_error(self.product, credential, route, status, body, &self.secrets(auth))
     }
 
     /// The credentials a request made with `auth` carries in its
@@ -623,7 +639,40 @@ pub fn gateway_error(
     body: &[u8],
     secrets: &[String],
 ) -> anyhow::Error {
-    product_error(Product::AgentGateway, Credential::SessionToken, status, body, secrets)
+    product_error(Product::AgentGateway, Credential::SessionToken, Route::Other, status, body, secrets)
+}
+
+/// Which request an error answered, for the one error only a single route can
+/// mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// `POST /v1/identities/<id>/transfer`, whose body carries the
+    /// `current_owner_authorization` a [`TRANSFER_PROOF_REJECTED`] answer is
+    /// about.
+    IdentityTransfer,
+    /// Any other request.
+    Other,
+}
+
+impl Route {
+    /// The route of a `method` request to `path`, such as
+    /// `/v1/identities/<id>/transfer`, with any query left out.
+    fn of(
+        method: &Method,
+        path: &str,
+    ) -> Self {
+        let path = path
+            .split_once('?')
+            .map_or(path, |(path, _)| path);
+        let segments: Vec<&str> = path
+            .trim_start_matches('/')
+            .split('/')
+            .collect();
+        match (method, segments.as_slice()) {
+            (&Method::POST, ["v1", "identities", id, "transfer"]) if !id.is_empty() => Self::IdentityTransfer,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// What the `Authorization` header of a request that failed carried, which
@@ -642,9 +691,10 @@ enum Credential {
 /// [`gateway_error`] for an answer of `product` to a request that carried
 /// `credential`. The message is the server's own reason when it gave one, else
 /// the status. The body's `code`, when it has one, is kept on the error for
-/// [`response_code`], whatever the message says. On both products, a 401
-/// whose `error` is [`TRANSFER_PROOF_REJECTED`] says that the transfer's proof
-/// was refused rather than the token. Three answers read
+/// [`response_code`], whatever the message says. On both products, a 401 to an
+/// identity transfer whose `error` is [`TRANSFER_PROOF_REJECTED`] says that
+/// the transfer's proof was refused rather than the token; the same answer to
+/// any other route reads as any other 401. Three answers read
 /// differently on Agent Stream. A 401, which comes with an empty body, says
 /// what to do next, which depends on whether the request carried an access
 /// token or a session token, whose session Agent Stream ends after a while
@@ -660,6 +710,7 @@ enum Credential {
 fn product_error(
     product: Product,
     credential: Credential,
+    route: Route,
     status: StatusCode,
     body: &[u8],
     secrets: &[String],
@@ -732,7 +783,7 @@ fn product_error(
         .and_then(|value| value.get("error"))
         .and_then(Value::as_str)
         == Some(TRANSFER_PROOF_REJECTED);
-    if status == StatusCode::UNAUTHORIZED && transfer_proof_rejected {
+    if status == StatusCode::UNAUTHORIZED && route == Route::IdentityTransfer && transfer_proof_rejected {
         return coded_error(status, transfer_proof_rejected_message(product, &detail));
     }
     if status == StatusCode::UNAUTHORIZED {
@@ -822,13 +873,16 @@ const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
 
 /// What a [`TRANSFER_PROOF_REJECTED`] answer means: the proof in the request
 /// body was refused, while the token the request carried was accepted, since
-/// the handler only runs after it. `detail` is what the server said, already
-/// cleaned. Only Agent Stream's window for `iat` is stated, because Agent
-/// Gateway checks the proof with other code and says why in `detail`.
+/// the handler only runs after it. `detail` is what the server said, with the
+/// request's secrets already replaced; it is made safe for a terminal here
+/// too, so the message never depends on the caller having done it. Only Agent
+/// Stream's window for `iat` is stated, because Agent Gateway checks the proof
+/// with other code and says why in `detail`.
 fn transfer_proof_rejected_message(
     product: Product,
     detail: &str,
 ) -> String {
+    let detail = sanitize_for_terminal(detail);
     let fresh = match product {
         Product::AgentStream => "an `iat` at most 5 minutes old",
         Product::AgentGateway => "a fresh `iat`",
@@ -2362,7 +2416,14 @@ mod tests {
 
     #[test]
     fn an_agent_stream_session_refused_with_401_says_the_session_ended_and_suggests_an_access_token() {
-        let error = product_error(Product::AgentStream, Credential::SessionToken, StatusCode::UNAUTHORIZED, b"", &[]);
+        let error = product_error(
+            Product::AgentStream,
+            Credential::SessionToken,
+            Route::Other,
+            StatusCode::UNAUTHORIZED,
+            b"",
+            &[],
+        );
 
         assert_eq!(
             error.to_string(),
@@ -2379,6 +2440,7 @@ mod tests {
         let error = product_error(
             Product::AgentStream,
             Credential::AccessToken,
+            Route::Other,
             StatusCode::UNAUTHORIZED,
             b"bad token aspat_secret",
             &secrets,
@@ -2391,7 +2453,14 @@ mod tests {
 
     #[test]
     fn an_access_token_agent_stream_refuses_with_401_names_an_owner_no_longer_approved() {
-        let error = product_error(Product::AgentStream, Credential::AccessToken, StatusCode::UNAUTHORIZED, b"", &[]);
+        let error = product_error(
+            Product::AgentStream,
+            Credential::AccessToken,
+            Route::Other,
+            StatusCode::UNAUTHORIZED,
+            b"",
+            &[],
+        );
 
         assert_eq!(
             error.to_string(),
@@ -2404,7 +2473,14 @@ mod tests {
     fn a_rejected_transfer_proof_on_agent_stream_blames_the_proof_and_not_the_token() {
         let body = br#"{"error":"Current owner authorization rejected"}"#;
         for credential in [Credential::AccessToken, Credential::SessionToken] {
-            let error = product_error(Product::AgentStream, credential, StatusCode::UNAUTHORIZED, body, &[]);
+            let error = product_error(
+                Product::AgentStream,
+                credential,
+                Route::IdentityTransfer,
+                StatusCode::UNAUTHORIZED,
+                body,
+                &[],
+            );
 
             assert_eq!(response_status(&error), Some(StatusCode::UNAUTHORIZED));
             assert_eq!(
@@ -2428,7 +2504,14 @@ mod tests {
     #[test]
     fn a_rejected_transfer_proof_on_agent_gateway_keeps_the_reason_it_gives() {
         let body = br#"{"error":"Current owner authorization rejected","details":"challenge mismatch"}"#;
-        let error = product_error(Product::AgentGateway, Credential::SessionToken, StatusCode::UNAUTHORIZED, body, &[]);
+        let error = product_error(
+            Product::AgentGateway,
+            Credential::SessionToken,
+            Route::IdentityTransfer,
+            StatusCode::UNAUTHORIZED,
+            body,
+            &[],
+        );
 
         let text = error.to_string();
         assert!(text.starts_with("Agent Gateway rejected the transfer's `current_owner_authorization`"), "{text}");
@@ -2441,10 +2524,68 @@ mod tests {
         assert!(!text.contains("bearer token"), "{text}");
     }
 
+    /// The transfer wording rests on the request having carried the proof, so
+    /// the same answer to any other route keeps the usual advice to log in.
+    #[test]
+    fn the_transfer_rejection_answered_to_another_route_reads_as_any_401() {
+        let body = br#"{"error":"Current owner authorization rejected"}"#;
+        let error = product_error(
+            Product::AgentStream,
+            Credential::AccessToken,
+            Route::Other,
+            StatusCode::UNAUTHORIZED,
+            body,
+            &[],
+        );
+
+        let text = error.to_string();
+        assert!(text.starts_with("Agent Stream did not accept the access token"), "{text}");
+        assert!(!text.contains("current_owner_authorization"), "{text}");
+    }
+
+    #[test]
+    fn only_a_post_to_an_identity_transfer_is_the_transfer_route() {
+        assert_eq!(Route::of(&Method::POST, "/v1/identities/i-1/transfer"), Route::IdentityTransfer);
+        assert_eq!(Route::of(&Method::POST, "/v1/identities/a+b/transfer?x=1"), Route::IdentityTransfer);
+        for (method, path) in [
+            (Method::GET, "/v1/identities/i-1/transfer"),
+            (Method::POST, "/v1/identities/i-1/rotate-keys"),
+            (Method::POST, "/v1/identities//transfer"),
+            (Method::POST, "/v1/identities/i-1/transfer/extra"),
+            (Method::POST, "/v1/other/i-1/transfer"),
+        ] {
+            assert_eq!(Route::of(&method, path), Route::Other, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_transfer_proof_never_prints_control_characters_from_the_server() {
+        let body =
+            br#"{"error":"Current owner authorization rejected","details":"\u001b[2J\u001b]0;owned\u0007bad\nline"}"#;
+        let error = product_error(
+            Product::AgentGateway,
+            Credential::SessionToken,
+            Route::IdentityTransfer,
+            StatusCode::UNAUTHORIZED,
+            body,
+            &[],
+        );
+
+        let text = error.to_string();
+        assert!(
+            !text
+                .chars()
+                .any(char::is_control),
+            "{text:?}"
+        );
+        assert!(text.contains("bad line"), "{text}");
+        assert!(!transfer_proof_rejected_message(Product::AgentStream, "\u{1b}[2Jx").contains('\u{1b}'));
+    }
+
     #[test]
     fn only_a_401_whose_error_is_the_transfer_rejection_blames_the_proof() {
         let blames_proof = |product, status, body: &[u8]| {
-            product_error(product, Credential::AccessToken, status, body, &[])
+            product_error(product, Credential::AccessToken, Route::IdentityTransfer, status, body, &[])
                 .to_string()
                 .contains("current_owner_authorization")
         };
@@ -2466,7 +2607,8 @@ mod tests {
 
     #[test]
     fn an_agent_stream_403_without_a_reason_names_the_role_the_scopes_and_a_missing_required_header() {
-        let error = product_error(Product::AgentStream, Credential::AccessToken, StatusCode::FORBIDDEN, b"", &[]);
+        let error =
+            product_error(Product::AgentStream, Credential::AccessToken, Route::Other, StatusCode::FORBIDDEN, b"", &[]);
 
         assert_eq!(
             error.to_string(),
@@ -2480,7 +2622,14 @@ mod tests {
     #[test]
     fn only_an_agent_stream_403_with_an_empty_body_counts_as_unexplained() {
         let unexplained = |product, status, body: &[u8]| {
-            is_unexplained_agent_stream_forbidden(&product_error(product, Credential::AccessToken, status, body, &[]))
+            is_unexplained_agent_stream_forbidden(&product_error(
+                product,
+                Credential::AccessToken,
+                Route::Other,
+                status,
+                body,
+                &[],
+            ))
         };
 
         assert!(unexplained(Product::AgentStream, StatusCode::FORBIDDEN, b""));
@@ -2492,7 +2641,8 @@ mod tests {
 
     #[test]
     fn an_agent_stream_403_without_a_reason_to_basic_credentials_reports_the_status_alone() {
-        let error = product_error(Product::AgentStream, Credential::Basic, StatusCode::FORBIDDEN, b"", &[]);
+        let error =
+            product_error(Product::AgentStream, Credential::Basic, Route::Other, StatusCode::FORBIDDEN, b"", &[]);
 
         assert_eq!(error.to_string(), "Agent Stream returned 403 Forbidden: no additional detail from server");
         assert_eq!(response_status(&error), Some(StatusCode::FORBIDDEN));
@@ -2503,6 +2653,7 @@ mod tests {
         let error = product_error(
             Product::AgentStream,
             Credential::SessionToken,
+            Route::Other,
             StatusCode::FORBIDDEN,
             br#"{"code":"TERMS_ACCEPTANCE_REQUIRED"}"#,
             &[],
@@ -2521,6 +2672,7 @@ mod tests {
         let error = product_error(
             Product::AgentStream,
             Credential::SessionToken,
+            Route::Other,
             StatusCode::FORBIDDEN,
             br#"{"code":"OTHER"}"#,
             &[],
@@ -2534,6 +2686,7 @@ mod tests {
         let error = product_error(
             Product::AgentGateway,
             Credential::SessionToken,
+            Route::Other,
             StatusCode::FORBIDDEN,
             br#"{"code":"TERMS_ACCEPTANCE_REQUIRED"}"#,
             &[],
@@ -2547,6 +2700,7 @@ mod tests {
         let named = product_error(
             Product::AgentStream,
             Credential::AccessToken,
+            Route::Other,
             StatusCode::FORBIDDEN,
             br#"{"required_permission":"access_tokens.view"}"#,
             &[],
@@ -2556,6 +2710,7 @@ mod tests {
         let terms = product_error(
             Product::AgentStream,
             Credential::AccessToken,
+            Route::Other,
             StatusCode::FORBIDDEN,
             br#"{"code":"TERMS_ACCEPTANCE_REQUIRED","message":"Sign in to Agent Stream and accept the terms."}"#,
             &[],
@@ -2572,7 +2727,7 @@ mod tests {
                 br#"{"code":"TERMS_ACCEPTANCE_REQUIRED","message":"Sign in to Agent Stream and accept the terms."}"#,
             ),
         ] {
-            let error = product_error(Product::AgentStream, credential, StatusCode::FORBIDDEN, body, &[]);
+            let error = product_error(Product::AgentStream, credential, Route::Other, StatusCode::FORBIDDEN, body, &[]);
 
             assert!(
                 !error
@@ -2583,14 +2738,22 @@ mod tests {
             assert_eq!(response_code(&error), Some("TERMS_ACCEPTANCE_REQUIRED"), "{credential:?}");
         }
 
-        let no_code = product_error(Product::AgentStream, Credential::AccessToken, StatusCode::FORBIDDEN, b"", &[]);
+        let no_code =
+            product_error(Product::AgentStream, Credential::AccessToken, Route::Other, StatusCode::FORBIDDEN, b"", &[]);
         assert_eq!(response_code(&no_code), None);
         assert_eq!(response_code(&status_error(StatusCode::FORBIDDEN, "refused".to_owned())), None);
     }
 
     #[test]
     fn an_agent_stream_answer_with_nothing_to_say_names_agent_stream() {
-        let error = product_error(Product::AgentStream, Credential::AccessToken, StatusCode::BAD_GATEWAY, b"", &[]);
+        let error = product_error(
+            Product::AgentStream,
+            Credential::AccessToken,
+            Route::Other,
+            StatusCode::BAD_GATEWAY,
+            b"",
+            &[],
+        );
 
         assert_eq!(error.to_string(), "Agent Stream returned 502 Bad Gateway: no additional detail from server");
     }
@@ -2599,11 +2762,13 @@ mod tests {
     fn a_gateway_answer_keeps_its_wording_whatever_the_token() {
         for credential in [Credential::AccessToken, Credential::SessionToken, Credential::Basic] {
             assert_eq!(
-                product_error(Product::AgentGateway, credential, StatusCode::UNAUTHORIZED, b"", &[]).to_string(),
+                product_error(Product::AgentGateway, credential, Route::Other, StatusCode::UNAUTHORIZED, b"", &[])
+                    .to_string(),
                 "gateway rejected the bearer token: no additional detail from server"
             );
             assert_eq!(
-                product_error(Product::AgentGateway, credential, StatusCode::FORBIDDEN, b"", &[]).to_string(),
+                product_error(Product::AgentGateway, credential, Route::Other, StatusCode::FORBIDDEN, b"", &[])
+                    .to_string(),
                 "gateway returned 403 Forbidden: no additional detail from server"
             );
         }
