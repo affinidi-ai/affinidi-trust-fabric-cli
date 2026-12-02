@@ -28,7 +28,7 @@ All of these commands start with `fabric agent-stream`.
 | `drift.view` | `drift status`, `drift baseline get`, `drift runs` | administrators only |
 | `drift.manage` | `drift run`, `drift cancel`, `drift baseline set` | administrators only |
 
-`drift run` also needs `drift.view` for its check for a run in progress, unless `--force` is given, and `drift baseline set` needs it to read the current baseline, unless `--yes` is given. An access token must list each permission in its scopes too. When Agent Stream refuses a request with 403, the error names the permission the command needed.
+`drift run` also needs `drift.view` for its check for a run in progress, unless `--force` is given, and with `--wait` to read the run. `drift baseline set` needs it to read the current baseline, unless `--yes` is given. An access token must list each permission in its scopes too. When Agent Stream refuses a request with 403, the error names the permission the command needed.
 
 A token limited to a tenant or to some resources gets `404` for a surface outside its scope, and the error says there is `no surface '<id>' that this login can read`. Agent Stream does not otherwise check that a surface exists, so for an administrator a mistyped surface ID is not an error: `records list` finds no records, `verify` reports a valid chain of 0 records, and `drift status` shows every dimension as `unknown`. Check the ID with `governance surfaces` when a result looks empty.
 
@@ -225,14 +225,14 @@ Without a terminal and without `--yes`, the command refuses before sending anyth
 | `--variant` | Replay against this variant (by its alias) of the target, or of the surface |
 | `--wait` | Wait until the run ends |
 | `--timeout` | With `--wait`, stop waiting when the run is still in progress after this long, such as `30m` or `2h`, at most `30d`. The run goes on |
-| `--yes` | Start without asking |
+| `--yes` | Start without asking, and without reading or showing the caps |
 | `--force` | Start even though a run is already in progress |
 
 With `--variant`, or a `--target` other than the surface itself, the run is an experiment: it never feeds the surface's drift series or verdict.
 
 Without `--wait`, the command prints `Started drift run '<id>' on surface '<id>'.` (with `--output json`, the run as Agent Stream answered, its samples hidden) and exits. `drift run` has no `--reveal`; `drift runs get <id> --reveal` shows a run's samples.
 
-With `--wait`, progress goes to standard error whenever it changes, such as `drift run '<id>': running, 12 of 50 sessions done`. When the run ends, it is printed with its samples hidden, and the command exits 1 if the run did not complete: `error: drift run '<id>' ended cancelled`. A read of the run that fails with a server error or no answer is tried again, up to 5 times in a row. After that, or after any other failure such as a refusal, the command stops waiting and says that the run may still be going, with the `drift runs get` and `drift cancel` commands for it. With `--timeout`, the command also stops waiting when the run is still in progress after that long, however slowly Agent Stream answers, and exits 1 with the same advice, so a script never waits forever. A value over 30 days is refused before the run starts. When the waiting starts, the `drift cancel` command for the run is printed on standard error; Ctrl-C then stops waiting without cancelling the run.
+With `--wait`, progress goes to standard error whenever it changes, such as `drift run '<id>': running, 12 of 50 sessions done`. When the run ends, it is printed with its samples hidden, and the command exits 1 if the run did not complete: `error: drift run '<id>' ended cancelled`. A read of the run that fails with a server error or no answer is tried again. After 5 such reads in a row, or after any other failure such as a refusal, the command stops waiting and says that the run may still be going, with the `drift runs get` and `drift cancel` commands for it. With `--timeout`, the command also stops waiting when the run is still in progress after that long, however slowly Agent Stream answers, and exits 1 with the same advice, so a script never waits forever. A value over 30 days is refused before the run starts. When the waiting starts, the `drift cancel` command for the run is printed on standard error; Ctrl-C then stops waiting without cancelling the run.
 
 ### Cancel a run
 
@@ -252,7 +252,7 @@ Agent Stream stops the run after the session in progress. The run is recorded as
 | Unix seconds | `1763629200` |
 | A duration before now | `30m`, `24h`, `7d`, `2w` (units `s`, `m`, `h`, `d`, `w`) |
 
-The CLI turns each into unix seconds before sending it. `--since` must be before `--until`. `drift baseline set --window` takes a duration only.
+The CLI turns each into unix seconds before sending it. Eight digits that make a date, such as `20261120`, are refused rather than read as seconds in 1970; write the date as an RFC 3339 time. `--since` must be before `--until`. `drift baseline set --window` takes a duration only.
 
 ## Not covered
 

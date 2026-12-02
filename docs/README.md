@@ -35,7 +35,7 @@ Start with the [Agent Stream quickstart](agent-stream/QUICKSTART.md). Signing in
 | --- | --- |
 | [Governance and drift](agent-stream/GOVERNANCE_AND_DRIFT.md) | `governance` and `drift`: governance records, chain checks, drift verdicts, baselines, and replay runs |
 | [Prompt templates](agent-stream/PROMPTS.md) | `prompts`: create, version, preview, and roll back prompt templates |
-| [Members and teams](agent-stream/TEAMS.md) | `members` and `teams`: register callers by identifier, group them into teams, add or remove members, and set team budgets, token caps, and member rate limits |
+| [Members and teams](agent-stream/TEAMS.md) | `members` and `teams`: register callers by identifier, group them into teams, add or remove members, and set team budgets, token caps, and member rate limits; also which `identities` commands ask first |
 | [LLM providers](agent-stream/PROVIDERS.md) | `providers`: the Model catalog's built-in and custom providers, their models, and prices, and connecting a provider to a surface |
 | [Surface features](agent-stream/SURFACE_FEATURES.md) | `surfaces features`, `add-feature`, `remove-feature`, and `budget`: rate limits, cost tracking and budgets, usage limits and alerts, guardrails, routing, and failover on a surface |
 

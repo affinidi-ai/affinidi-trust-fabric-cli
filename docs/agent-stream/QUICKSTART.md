@@ -18,7 +18,7 @@ printf '%s' "$ASPAT" | fabric agent-stream login --host https://stream.example.c
 fabric agent-stream whoami
 ```
 
-Without `--token-stdin`, `login` asks for the token without echo. The connection is saved as `default`, apart from any Agent Gateway connection; see [Agent Stream](../AUTHENTICATION.md#agent-stream) in the authentication guide.
+Without `--token-stdin`, `login` reads piped standard input as the token, and at a terminal asks for it without echo. The connection is saved as `default`, apart from any Agent Gateway connection; see [Agent Stream](../AUTHENTICATION.md#agent-stream) in the authentication guide.
 
 ## 2. Pick an LLM provider
 

@@ -104,7 +104,8 @@ pub enum DriftCommand {
     /// from the surface whose sessions are replayed even for an experiment, or
     /// `unknown` when that surface can't be read. Then it asks you to confirm;
     /// only `y` or `yes` starts the run. Without a terminal it refuses unless
-    /// --yes is given.
+    /// --yes is given. --yes starts the run without reading or showing the
+    /// caps.
     ///
     /// It also refuses while a run that replays or targets the surface (or,
     /// for an experiment, the target) is pending or running, unless --force is
@@ -112,12 +113,11 @@ pub enum DriftCommand {
     /// the 200 most recent runs this login can see for runs from other
     /// surfaces that target them, asking each time for runs in progress only,
     /// so it does not download a surface's run history. When the command
-    /// asked you to confirm, it
-    /// checks again after you answer. Unless --force is given, the command
-    /// needs `drift.view` for that check as well as the `drift.manage` the
-    /// run needs. Agent Stream itself doesn't stop two
-    /// runs at once, so the check narrows the window for one but can't close
-    /// it.
+    /// asked you to confirm, it checks again after you answer. Besides the
+    /// `drift.manage` the run needs, the command needs `drift.view` for that
+    /// check unless --force is given, and with --wait to read the run. Agent
+    /// Stream itself doesn't stop two runs at once, so the check narrows the
+    /// window for one but can't close it.
     ///
     /// With --variant, or a --target other than the surface itself, the run
     /// is an experiment: it replays the surface's sessions against another
@@ -127,9 +127,9 @@ pub enum DriftCommand {
     /// Prints the new run's id. With --wait, progress goes to standard error
     /// until the run ends, then the run is printed; the command exits 1 when
     /// the run failed, was cancelled, or was stopped. A read of the run that
-    /// fails with a server error or no answer is tried again, up to 5 times in
-    /// a row; then the command stops waiting and says how to check or cancel
-    /// the run. With --timeout, it also stops waiting when the run is still
+    /// fails with a server error or no answer is tried again; after 5 such
+    /// reads in a row, the command stops waiting and says how to check or
+    /// cancel the run. With --timeout, it also stops waiting when the run is still
     /// in progress after that long (at most 30 days), however slowly Agent
     /// Stream answers, and exits 1 with the same advice. Ctrl-C
     /// stops waiting without cancelling the run; the command to cancel it is
@@ -155,8 +155,8 @@ pub struct StatusArgs {
     #[arg(long)]
     surface: String,
     /// Start of the window: an RFC 3339 time (2026-11-20T09:00:00Z), unix
-    /// seconds, or a duration before now (30m, 24h, 7d). Defaults to 24 hours
-    /// before the end of the window.
+    /// seconds (not an 8-digit date such as 20261120), or a duration before
+    /// now (30m, 24h, 7d). Defaults to 24 hours before the end of the window.
     #[arg(long)]
     since: Option<String>,
     /// End of the window, in the forms --since takes. Defaults to now.
@@ -706,11 +706,23 @@ async fn spend_caps(
         .and_then(|eval| eval.get("max_run_cost_usd"))
         .and_then(Value::as_f64)
     {
-        Some(cost) if cost > 0.0 => format!("USD {cost:.2}"),
+        Some(cost) if cost > 0.0 => describe_cost_cap(cost),
         Some(_) => "none (turned off for this surface)".to_owned(),
         None => "the Agent Stream default, if one is set".to_owned(),
     };
     (sessions, cost)
+}
+
+/// A cost cap in USD to the cent, such as `USD 2.50`, or with every decimal
+/// it has when cents would show a different amount, such as `USD 0.004`, so
+/// a cap is never shown smaller or larger than Agent Stream applies it.
+fn describe_cost_cap(cost: f64) -> String {
+    let cents = format!("{cost:.2}");
+    if cents.parse::<f64>() == Ok(cost) {
+        format!("USD {cents}")
+    } else {
+        format!("USD {cost}")
+    }
 }
 
 /// Starts a drift run. `confirm` asks the question it is given and says
@@ -1439,6 +1451,15 @@ mod tests {
             caps_for("HTTP/1.1 403 Forbidden", "Insufficient permissions").await,
             ("unknown".to_owned(), "unknown".to_owned())
         );
+    }
+
+    #[test]
+    fn test_a_cost_cap_is_shown_to_the_cent_unless_that_changes_it() {
+        for (cost, shown) in
+            [(2.5, "USD 2.50"), (5.0, "USD 5.00"), (0.004, "USD 0.004"), (0.0049, "USD 0.0049"), (99.999, "USD 99.999")]
+        {
+            assert_eq!(describe_cost_cap(cost), shown, "{cost}");
+        }
     }
 
     #[tokio::test]

@@ -156,8 +156,8 @@ pub struct RecordListArgs {
     #[arg(long, value_delimiter = ',')]
     stage: Vec<String>,
     /// Only records at or after this time: an RFC 3339 time
-    /// (2026-11-20T09:00:00Z), unix seconds, or a duration before now (30m,
-    /// 24h, 7d).
+    /// (2026-11-20T09:00:00Z), unix seconds (not an 8-digit date such as
+    /// 20261120), or a duration before now (30m, 24h, 7d).
     #[arg(long)]
     since: Option<String>,
     /// Only records before this time, in the forms --since takes.
@@ -562,7 +562,11 @@ async fn verify(
         Some(surface) => (vec![surface], true),
         None => {
             // A list this CLI can't read fails the command, so it never
-            // reports success for surfaces it did not check.
+            // reports success for surfaces it did not check. Agent Stream
+            // answers with every surface the caller may read in one list,
+            // with no paging or cap (`surfaces` and `visible_surfaces` in
+            // `src/identity/handlers/governance.rs` of
+            // `affinidi-ai/agent-stream` at commit `a043a77`).
             let listed = read(client, SURFACES_PATH).await?;
             let Some(listed) = listed.as_array() else {
                 bail!("Agent Stream answered the governance surfaces list with something other than a list");

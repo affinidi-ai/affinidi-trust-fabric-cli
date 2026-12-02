@@ -49,7 +49,7 @@ fabric agent-stream members list
 fabric agent-stream members get 6f1c2d3e-0000-4000-8000-000000000001
 ```
 
-- Agent Stream leaves deleted members out of `list`. `get` still returns one, with `status` set to `deleted`, because Agent Stream keeps it for its usage history.
+- Agent Stream leaves deleted members out of `list`. `get` still returns one, with `status` set to `deleted`, because Agent Stream keeps its record so usage already counted against it still resolves; its usage metrics are deleted with it.
 - `--output json` prints the whole members, limits included.
 
 ### Create a member
@@ -264,3 +264,15 @@ When step 3 stops, run a flag change again to apply it to the record as it is no
 If Agent Stream's answer to a create or a save is lost, after a timeout, a dropped connection, or a 502 or 504 from a proxy in front of it, Agent Stream may have applied it anyway, and the error says so. Pressing Ctrl-C while a create or save is running prints nothing, and the change may have been applied too. Check with `members list`, `teams list`, or `get` before running the command again: Agent Stream allows two teams with one name, so a repeated `teams create` makes a second team.
 
 After a save, table output lists each changed field with its old and new value, and `--output json` prints the record as Agent Stream answered the save, which can go straight back to `--file`. `--dry-run` shows the changes and saves nothing; with `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`.
+
+## Identities that ask first
+
+`fabric agent-stream identities` manages the did:webvh identities of an Agent Stream with the same commands as [Agent Gateway identities](../IDENTITY_AND_ACCESS.md#identities), and `--help` on each command lists its options. Three of them can't be undone, so on Agent Stream they ask first:
+
+| Command | The question |
+| --- | --- |
+| `identities rotate-keys <id>` | `Rotate the signing keys of identity '<did>' (<id>) on <host>? The old key stops working at once, and this cannot be undone.` |
+| `identities transfer <id> --file transfer.json` | `Transfer identity '<did>' (<id>) on <host> to <new_controller>? This cannot be undone.` The file is read first, so a missing file or one without `new_controller` is refused before the question. |
+| `identities deactivate <id>` | `Deactivate identity '<did>' (<id>) on <host>? This cannot be undone.` |
+
+Only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, the command refuses and changes nothing. With `--file -`, standard input carries the document and can't answer the question, so pass `--yes`.

@@ -50,10 +50,15 @@ pub enum IdentityCommand {
     },
     /// Rotate an identity's signing keys.
     ///
-    /// The new key takes over at once, with no confirmation prompt, and the
-    /// answer carries its public key as `new_public_key`. Without --file
-    /// Agent Stream generates the new key pair. A deactivated identity, or a
-    /// connection point's identity, cannot be rotated.
+    /// The command asks for confirmation first unless you pass --yes, because
+    /// the new key takes over at once, the old key stops working, and the
+    /// rotation cannot be undone. Without a terminal it refuses before
+    /// sending anything unless --yes is given. With `--file -` the document
+    /// comes from standard input, which then cannot answer the prompt, so
+    /// pass --yes. The answer carries the new public key as
+    /// `new_public_key`. Without --file Agent Stream generates the new key
+    /// pair. A deactivated identity, or a connection point's identity, cannot
+    /// be rotated.
     #[command(name = "rotate-keys", after_long_help = ROTATE_KEYS_EXAMPLES)]
     RotateKeys {
         id: String,
@@ -63,6 +68,10 @@ pub enum IdentityCommand {
         /// and install a key pair of its own.
         #[arg(short, long)]
         file: Option<PathBuf>,
+        /// Skip the confirmation prompt. Required when running
+        /// non-interactively or reading the document from standard input.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Transfer an identity to a new controller.
     ///
@@ -174,8 +183,11 @@ const UPDATE_EXAMPLES: &str = r#"Examples:
 
 /// Examples shown at the bottom of `identities rotate-keys --help`.
 const ROTATE_KEYS_EXAMPLES: &str = r#"Examples:
-  Let Agent Stream generate the new key pair:
+  Let Agent Stream generate the new key pair, after the prompt:
     fabric agent-stream identities rotate-keys <id>
+
+  Rotate from a script, with no prompt:
+    fabric agent-stream identities rotate-keys <id> --yes
 
   Supply your own Ed25519 key pair:
     fabric agent-stream identities rotate-keys <id> --file rotate-keys.json
@@ -222,16 +234,22 @@ const TRUST_POLICY_SET_EXAMPLES: &str = r#"Examples:
       --file trust-policy.json"#;
 
 impl IdentityCommand {
-    /// Whether this is a deactivate or a transfer that asks for confirmation
-    /// first, because --yes was not given.
+    /// Whether this is a deactivate, a transfer, or a key rotation that asks
+    /// for confirmation first, because --yes was not given.
     fn asks_first(&self) -> bool {
-        matches!(self, Self::Deactivate { yes: false, .. } | Self::Transfer { yes: false, .. })
+        matches!(
+            self,
+            Self::Deactivate { yes: false, .. }
+                | Self::Transfer { yes: false, .. }
+                | Self::RotateKeys { yes: false, .. }
+        )
     }
 }
 
 impl commands::SharedCommand {
     /// The shared form of an Agent Stream identity command, which remembers
-    /// whether a deactivate or a transfer asks for confirmation first.
+    /// whether a deactivate, a transfer, or a key rotation asks for
+    /// confirmation first.
     pub(crate) fn identities(command: IdentityCommand) -> Self {
         Self::Identities {
             ask_first: command.asks_first(),
@@ -249,7 +267,7 @@ impl From<IdentityCommand> for commands::IdentityCommand {
             IdentityCommand::Get { id } => Self::Get { id, reveal: false },
             IdentityCommand::Create { file } => Self::Create { file },
             IdentityCommand::Update { id, file } => Self::Update { id, file },
-            IdentityCommand::RotateKeys { id, file } => Self::RotateKeys { id, file },
+            IdentityCommand::RotateKeys { id, file, .. } => Self::RotateKeys { id, file },
             IdentityCommand::Transfer { id, file, .. } => Self::Transfer { id, file },
             IdentityCommand::History { id } => Self::History { id },
             IdentityCommand::TrustPolicy { command } => Self::TrustPolicy {
@@ -315,7 +333,11 @@ mod tests {
                 id: id(),
                 file: path(&document),
             },
-            IdentityCommand::RotateKeys { id: id(), file: None },
+            IdentityCommand::RotateKeys {
+                id: id(),
+                file: None,
+                yes: true,
+            },
             IdentityCommand::Transfer {
                 id: id(),
                 file: path(&document),
@@ -381,6 +403,7 @@ mod tests {
                         .path()
                         .to_path_buf(),
                 ),
+                yes: true,
             }),
             Output::Table,
         )
@@ -521,6 +544,69 @@ mod tests {
         assert_eq!(start_lines(&requests), ["DELETE /api/v1/identities/i-1 HTTP/1.1"]);
     }
 
+    fn rotate_keys(yes: bool) -> SharedCommand {
+        SharedCommand::identities(IdentityCommand::RotateKeys {
+            id: "i-1".to_owned(),
+            file: None,
+            yes,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_declined_key_rotation_names_the_identity_warns_and_sends_no_rotation() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST)]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host.clone()), rotate_keys(false), Output::Table, &mut prompter)
+            .await
+            .expect("a declined rotation is not an error");
+
+        assert_eq!(
+            prompter.questions,
+            [format!(
+                "Rotate the signing keys of identity 'did:webvh:abc:example.com:agents:billing' (i-1) on {host}? The \
+                 old key stops working at once, and this cannot be undone."
+            )]
+        );
+        assert_eq!(prompter.aborted, ["Aborted. The keys of identity 'i-1' were not rotated."]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/identities HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_key_rotation_answered_yes_sends_the_rotation_after_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/identities", "HTTP/1.1 200 OK", IDENTITY_LIST),
+            ("POST /api/v1/identities/i-1/rotate-keys", "HTTP/1.1 200 OK", "{}"),
+        ])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        run_shared_with(&client(host), rotate_keys(false), Output::Table, &mut prompter)
+            .await
+            .expect("rotate-keys");
+
+        assert_eq!(prompter.questions.len(), 1);
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/identities HTTP/1.1", "POST /api/v1/identities/i-1/rotate-keys HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_rotation_with_yes_sends_the_rotation_without_asking() {
+        let (host, requests) =
+            scripted_agent_stream(vec![("POST /api/v1/identities/i-1/rotate-keys", "HTTP/1.1 200 OK", "{}")]).await;
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        run_shared_with(&client(host), rotate_keys(true), Output::Table, &mut prompter)
+            .await
+            .expect("rotate-keys");
+
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["POST /api/v1/identities/i-1/rotate-keys HTTP/1.1"]);
+    }
+
     const TRANSFER: &str = r#"{"new_controller":"did:web:partner.example.com","current_owner_authorization":"jws"}"#;
 
     fn transfer(
@@ -613,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_deactivate_or_transfer_without_yes_asks_first_and_agent_gateway_has_no_yes() {
+    fn only_a_deactivate_transfer_or_key_rotation_without_yes_asks_first_and_agent_gateway_has_no_yes() {
         assert!(
             IdentityCommand::Deactivate {
                 id: "i-1".to_owned(),
@@ -635,6 +721,18 @@ mod tests {
         };
         assert!(transfer(false).asks_first());
         assert!(!transfer(true).asks_first());
+        let rotate = |yes| IdentityCommand::RotateKeys {
+            id: "i-1".to_owned(),
+            file: None,
+            yes,
+        };
+        assert!(rotate(false).asks_first());
+        assert!(!rotate(true).asks_first());
+        assert!(Cli::try_parse_from(["fabric", "agent-stream", "identities", "rotate-keys", "i-1", "--yes"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["fabric", "agent-gateway", "identities", "rotate-keys", "i-1", "--yes"]).is_err(),
+            "Agent Gateway's identities rotate-keys keeps its flags"
+        );
         assert!(!IdentityCommand::History { id: "i-1".to_owned() }.asks_first());
         assert!(Cli::try_parse_from(["fabric", "agent-stream", "identities", "deactivate", "i-1", "--yes"]).is_ok());
         assert!(

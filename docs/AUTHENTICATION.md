@@ -342,7 +342,7 @@ A saved token is only sent to the host it was saved for. `--host` with a differe
 The global `--host` and `--token` options, and `FABRIC_HOST` and `FABRIC_TOKEN`, apply to a single command and are never saved.
 
 - With a saved connection selected, by `--connection`, `FABRIC_CONNECTION`, or the current connection, they override that connection's host or token for this command. A command given both never opens the OS credential store.
-- With no saved connection selected, a command needs both of them, as described below. With only one, it fails with `no gateway connection configured`, which says to run `login` or set both.
+- With no saved connection selected, a command needs both of them, as described below. With only one, it fails with `no Agent Gateway connection configured`, which says to run `login` or set both.
 
 ### Run without a saved connection
 
@@ -407,7 +407,8 @@ fabric agent-stream --connection production login --host https://stream.example.
 fabric agent-stream whoami
 ```
 
-- With no token given, `login` asks for it on the terminal without echo.
+- With no token given by `--token`, `FABRIC_TOKEN`, `--token-stdin`, or `--paste`, `login` reads piped standard input as the token, and at a terminal asks for it without echo. `--paste` asks at the terminal even when standard input is piped.
+- A token given with `--token` or `FABRIC_TOKEN` can't be combined with `--token-stdin` or `--paste`; `login` refuses before anything is sent.
 - The connection is saved under `--connection`, or `default`, and becomes the current Agent Stream connection.
 - `fabric agent-stream logout` cannot revoke an access token, because Agent Stream cannot tell the CLI which token it is. It prints how to revoke it instead.
 

@@ -97,11 +97,12 @@ impl Product {
     }
 
     /// How a message names one of this product's saved connections:
-    /// `gateway connection`, as the Agent Gateway messages always have, or
-    /// `Agent Stream connection`.
+    /// `Agent Gateway connection` or `Agent Stream connection`, never
+    /// `gateway connection`, which the glossary keeps for a
+    /// gateway-to-gateway link.
     pub(crate) fn connection_noun(self) -> &'static str {
         match self {
-            Self::AgentGateway => "gateway connection",
+            Self::AgentGateway => "Agent Gateway connection",
             Self::AgentStream => "Agent Stream connection",
         }
     }

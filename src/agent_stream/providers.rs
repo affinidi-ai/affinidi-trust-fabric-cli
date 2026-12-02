@@ -13,6 +13,7 @@
 //! names.
 
 mod connect;
+mod credential;
 
 use std::path::PathBuf;
 
@@ -21,7 +22,10 @@ use clap::{ArgGroup, Args, Subcommand};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
-use super::{records, surfaces::print_change};
+use super::{
+    records::{self, text_field},
+    surfaces::print_change,
+};
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
     commands::{
@@ -91,11 +95,23 @@ pub enum ProviderCommand {
     /// mandatory, optional, or none; a name and a path on each endpoint; a
     /// name and a value on each model, with no two models sharing a value;
     /// and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also
-    /// requires a base URL that resolves to a public address.
+    /// requires a base URL that resolves to a public address. A text field
+    /// that may hold a credential, at any depth, is refused, because the
+    /// catalog keeps it in plain text: one named like `api_key`, `secret`,
+    /// `password`, or `token`, one that starts like a provider's API key
+    /// (`sk-` and others), a URL with a password in it, a `Bearer` value, or
+    /// the value of a header such as `x-api-key`. A number, true or false, or
+    /// a name like `max_tokens` or `key` is not refused for its name alone.
+    /// Store the key with `secrets create` instead. `update` and the model
+    /// and price commands refuse only such a field the change adds or
+    /// changes, so a provider that already holds one, such as a built-in
+    /// provider from the catalog, can still be changed elsewhere; `get`,
+    /// `list`, and `models` warn about it on standard error.
     ///
     /// The provider is added by reading the custom catalog, adding it, and
     /// sending the whole custom catalog back, as `providers update` does for
-    /// a custom provider. --dry-run reads the catalog, shows the new
+    /// a custom provider. --dry-run reads the catalog, checks the provider
+    /// and the custom catalog it would send as a save does, shows the new
     /// provider, and saves nothing.
     #[command(after_long_help = CREATE_EXAMPLES)]
     Create(CreateArgs),
@@ -103,7 +119,9 @@ pub enum ProviderCommand {
     /// it with a JSON document.
     ///
     /// The CLI reads the provider, applies the change on this machine, and
-    /// checks it as `create` does. It then reads again and stops if, since
+    /// checks it as `create` does, apart from a field that may hold a
+    /// credential the provider already held, which is left as it is. It then
+    /// reads again and stops if, since
     /// the first read, the provider changed (for a built-in one) or anything
     /// in the custom catalog changed (for a custom one); otherwise it saves. A
     /// built-in provider is replaced on its own. A custom provider is saved by
@@ -126,8 +144,10 @@ pub enum ProviderCommand {
     /// `value` or `path`, such as `models[gpt-4o-mini].cost_per_1k_input`;
     /// --output json prints the provider as Agent Stream answered the save.
     /// --dry-run shows the changes, or with --output json the changes and the
-    /// whole new provider, and saves nothing. A built-in provider changed here
-    /// is replaced again by the next catalog refresh.
+    /// whole new provider, and saves nothing; for a custom provider it is
+    /// refused, as the save would be, by an entry that blocks every custom
+    /// save. A built-in provider changed here is replaced again by the next
+    /// catalog refresh.
     #[command(after_long_help = UPDATE_EXAMPLES)]
     Update(UpdateArgs),
     /// Delete a provider.
@@ -461,6 +481,13 @@ async fn run_with(
         ProviderCommand::List => {
             let catalog = Catalog::read(&client).await?;
             let rows = catalog.listed();
+            for row in &rows {
+                let built_in = row
+                    .get("source")
+                    .and_then(Value::as_str)
+                    == Some(Source::BuiltIn.label());
+                warn_held_credential(row, built_in);
+            }
             match output {
                 Output::Json => println!("{}", pretty_json_for_terminal(&Value::Array(rows))?),
                 Output::Table => {
@@ -474,18 +501,20 @@ async fn run_with(
             Ok(())
         }
         ProviderCommand::Get { id } => {
-            let provider = Catalog::read(&client)
+            let found = Catalog::read(&client)
                 .await?
-                .find_to_read(&id)?
-                .provider;
+                .find_to_read(&id)?;
+            warn_held_credential(&found.provider, matches!(found.source, Source::BuiltIn));
+            let provider = found.provider;
             println!("{}", pretty_json_for_terminal(&provider)?);
             Ok(())
         }
         ProviderCommand::Models { id } => {
-            let provider = Catalog::read(&client)
+            let found = Catalog::read(&client)
                 .await?
-                .find_to_read(&id)?
-                .provider;
+                .find_to_read(&id)?;
+            warn_held_credential(&found.provider, matches!(found.source, Source::BuiltIn));
+            let provider = found.provider;
             let models = provider
                 .get("models")
                 .cloned()
@@ -562,6 +591,9 @@ struct Found {
     source: Source,
     /// The custom catalog the provider was read from, for a custom provider.
     custom: Value,
+    /// The built-in providers read with it, for a dry run's check of the
+    /// custom catalog it would send.
+    built_in: Vec<Value>,
 }
 
 impl Catalog {
@@ -671,6 +703,7 @@ impl Catalog {
                 provider: provider.clone(),
                 source: Source::BuiltIn,
                 custom: self.custom,
+                built_in: self.built_in.clone(),
             });
         }
         if let Some(provider) = custom_providers(&self.custom)
@@ -681,6 +714,7 @@ impl Catalog {
                 provider: provider.clone(),
                 source: Source::Custom,
                 custom: self.custom.clone(),
+                built_in: self.built_in.clone(),
             });
         }
         bail!("the Model catalog has no provider '{id}'; see `fabric agent-stream providers list`")
@@ -757,16 +791,6 @@ fn enum_value(provider: &Value) -> &str {
     text_field(provider, "enum_value")
 }
 
-fn text_field<'a>(
-    value: &'a Value,
-    field: &str,
-) -> &'a str {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-}
-
 /// Refuses an id Agent Stream would refuse: empty, longer than
 /// [`MAX_ID_LEN`], or holding anything but ASCII letters, digits, `-` and `_`.
 fn check_id(id: &str) -> Result<()> {
@@ -812,6 +836,7 @@ async fn create(
             .or_insert(Value::Bool(!args.disabled));
     }
     check_provider(&provider)?;
+    refuse_new_credential(None, &provider)?;
     let id = enum_value(&provider).to_owned();
     let catalog = Catalog::read(client).await?;
     if catalog.has_exact_built_in_id(&id) {
@@ -835,6 +860,8 @@ async fn create(
         after: Some(provider.clone()),
     };
     if dry_run {
+        let custom = edited_custom(&catalog.custom, |providers| providers.push(provider.clone()));
+        refuse_blocking_entries(&catalog.built_in, &custom)?;
         println!("{}", preview(&[change], &provider, output)?);
         return Ok(());
     }
@@ -1018,8 +1045,8 @@ fn check_price_value(price: f64) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a provider Agent Stream would refuse. Agent Stream keeps a field
-/// it does not know, so field names are not checked.
+/// Refuses a provider Agent Stream would refuse. Agent Stream keeps a field it
+/// does not know, so other field names are not checked.
 fn check_provider(provider: &Value) -> Result<()> {
     let Some(fields) = provider.as_object() else {
         bail!("a provider must be a JSON object");
@@ -1102,9 +1129,72 @@ fn check_provider(provider: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Warns on standard error, once, when `provider` holds a field that may hold
+/// a credential ([`held_credential_warning`]).
+fn warn_held_credential(
+    provider: &Value,
+    built_in: bool,
+) {
+    if let Some(warning) = held_credential_warning(provider, built_in) {
+        eprintln!("{warning}");
+    }
+}
+
+/// The warning for a `provider` that holds a field that may hold a credential
+/// ([`credential::credential_fields`]), naming its first path and never its
+/// value. A built-in provider's field comes from the catalog Agent Stream
+/// ships, which a refresh puts back, so `--unset` is not suggested for it.
+fn held_credential_warning(
+    provider: &Value,
+    built_in: bool,
+) -> Option<String> {
+    let (path, _) = credential::credential_fields(provider)
+        .into_iter()
+        .next()?;
+    let id = sanitize_for_terminal(enum_value(provider));
+    let path = sanitize_for_terminal(&path);
+    let remove = if built_in {
+        ": it comes from the catalog Agent Stream ships, so ask whoever manages that catalog to remove it, since \
+         `--unset` lasts only until the next catalog refresh"
+            .to_owned()
+    } else if path.contains('[') {
+        format!(" with `fabric agent-stream providers update {id} --file`")
+    } else {
+        format!(" with `fabric agent-stream providers update {id} --unset {path}`")
+    };
+    Some(format!(
+        "warning: provider '{id}' holds a field that looks like a credential at `{path}`; rotate that key, then \
+         remove the field{remove}"
+    ))
+}
+
+/// Refuses `after` when it adds or changes a field that may hold a credential
+/// compared with `before`, the provider as read before the change, or with
+/// nothing on `create` ([`credential::new_credential_field`]). A field the
+/// provider already held is left alone, so a built-in provider the catalog
+/// ships with one can still be changed. The error names the field, never its
+/// value. Run after [`check_provider`], so a mistyped catalog field gets its
+/// own error first.
+fn refuse_new_credential(
+    before: Option<&Value>,
+    after: &Value,
+) -> Result<()> {
+    if let Some(path) = credential::new_credential_field(before, after) {
+        bail!(
+            "the provider's `{}` looks like it holds a credential, and the Model catalog keeps every field in plain \
+             text, where `providers get` and `list` print it; leave it out, store the key with `fabric agent-stream \
+             secrets create`, and point a surface at it with `fabric agent-stream providers connect --secret`",
+            sanitize_for_terminal(&path)
+        );
+    }
+    Ok(())
+}
+
 /// Saves `after` in place of the provider `found`: checks it, shows the
 /// changes, and stops with nothing sent on a dry run, on no change, or when
-/// the provider's store changed since `found` was read.
+/// the provider's store changed since `found` was read. A dry run of a custom
+/// provider is refused, as the save would be, when the custom catalog it
+/// would send still holds an entry that blocks every custom save.
 async fn save(
     client: &GatewayClient,
     found: Found,
@@ -1113,9 +1203,14 @@ async fn save(
     output: Output,
 ) -> Result<()> {
     check_provider(&after)?;
+    refuse_new_credential(Some(&found.provider), &after)?;
     let id = enum_value(&found.provider).to_owned();
     let changes = provider_changes(&found.provider, &after);
     if dry_run {
+        if matches!(found.source, Source::Custom) {
+            let custom = edited_custom(&found.custom, |providers| replace_provider(providers, &id, after.clone()));
+            refuse_blocking_entries(&found.built_in, &custom)?;
+        }
         println!("{}", preview(&changes, &after, output)?);
         return Ok(());
     }
@@ -1141,15 +1236,7 @@ async fn save(
                 .map_err(|error| may_have_saved(error, &id))?
         }
         Source::Custom => {
-            edit_custom(client, &id, &found.custom, |providers| {
-                if let Some(slot) = providers
-                    .iter_mut()
-                    .find(|provider| enum_value(provider) == id)
-                {
-                    *slot = after;
-                }
-            })
-            .await?
+            edit_custom(client, &id, &found.custom, |providers| replace_provider(providers, &id, after)).await?
         }
     };
     match output {
@@ -1180,6 +1267,21 @@ async fn edit_custom(
     edit: impl FnOnce(&mut Vec<Value>),
 ) -> Result<Value> {
     save_custom(client, id, before, edited_custom(before, edit)).await
+}
+
+/// Puts `provider` in place of the one in `providers` whose id is exactly
+/// `id`.
+fn replace_provider(
+    providers: &mut [Value],
+    id: &str,
+    provider: Value,
+) {
+    if let Some(slot) = providers
+        .iter_mut()
+        .find(|provider| enum_value(provider) == id)
+    {
+        *slot = provider;
+    }
 }
 
 /// The custom catalog `before` with `edit` applied to its providers.
@@ -1772,6 +1874,186 @@ mod tests {
         }
     }
 
+    const PROVIDER_KEY: &str = "sk-proj-0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn create_refuses_a_field_that_may_hold_a_credential_without_printing_it() {
+        for (field, document) in [
+            ("api_key", json!({"enum_value":"x","name":"X","api_key":PROVIDER_KEY})),
+            ("apiKey", json!({"enum_value":"x","name":"X","apiKey":PROVIDER_KEY})),
+            ("key2", json!({"enum_value":"x","name":"X","key2":PROVIDER_KEY})),
+            ("settings.token", json!({"enum_value":"x","name":"X","settings":{"token":PROVIDER_KEY}})),
+            (
+                "models[0].api_keys[0]",
+                json!({"enum_value":"x","name":"X","models":[{"name":"M","value":"m","api_keys":[PROVIDER_KEY]}]}),
+            ),
+            (
+                "default_base_url",
+                json!({"enum_value":"x","name":"X","default_base_url":format!("https://user:{PROVIDER_KEY}@llm.example")}),
+            ),
+            (
+                "hero.headers[0]",
+                json!({"enum_value":"x","name":"X","hero":{"headers":[format!("Authorization: Bearer {PROVIDER_KEY}")]}}),
+            ),
+            ("extra", json!({"enum_value":"x","name":"X","extra":PROVIDER_KEY})),
+            (
+                "headers[0].value",
+                json!({"enum_value":"x","name":"X","headers":[{"name":"x-api-key","value":PROVIDER_KEY}]}),
+            ),
+        ] {
+            let file = json_file(&document.to_string());
+            let (result, requests) =
+                run_providers(&["providers", "create", "--file", file.path().to_str().unwrap()], vec![]).await;
+            let text = error_text(result);
+            assert!(
+                text.starts_with(&format!("the provider's `{field}` looks like it holds a credential")),
+                "{field}: {text}"
+            );
+            assert!(!text.contains(PROVIDER_KEY), "{field}: {text}");
+            assert!(start_lines(&requests).is_empty(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_refuses_a_key_given_with_set() {
+        let (result, requests) = run_providers(
+            &["providers", "update", "acme", "--set", &format!("api_key={PROVIDER_KEY}")],
+            vec![GET_BUILT_IN, GET_CUSTOM, PUT_CUSTOM],
+        )
+        .await;
+        let text = error_text(result);
+        assert!(text.starts_with("the provider's `api_key` looks like it holds a credential"), "{text}");
+        assert!(!text.contains(PROVIDER_KEY), "{text}");
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    /// A built-in catalog whose `openai` holds a key-like field, as a catalog
+    /// refresh or the dashboard could leave it.
+    const BUILT_IN_WITH_KEY: &str = r#"{"providers":[{"enum_value":"openai","name":"OpenAI","enabled":true,
+        "api_key":"sk-proj-0123456789abcdef0123456789abcdef",
+        "models":[{"name":"GPT-4o mini","value":"gpt-4o-mini"}]}]}"#;
+
+    /// A custom catalog whose `acme` holds a key-like field.
+    const CUSTOM_WITH_KEY: &str = r#"{"raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\",\"api_key\":\"sk-proj-0123456789abcdef0123456789abcdef\"}]}","providers":[]}"#;
+
+    #[test]
+    fn a_provider_holding_a_key_gets_a_warning_naming_the_path_and_never_the_value() {
+        let provider = json!({"enum_value": "acme", "name": "Acme", "api_key": PROVIDER_KEY});
+        let custom = held_credential_warning(&provider, false).unwrap();
+        let built_in = held_credential_warning(&provider, true).unwrap();
+        let in_a_list = held_credential_warning(&json!({"enum_value": "acme", "keys": [PROVIDER_KEY]}), false).unwrap();
+
+        assert_eq!(
+            custom,
+            "warning: provider 'acme' holds a field that looks like a credential at `api_key`; rotate that key, then \
+             remove the field with `fabric agent-stream providers update acme --unset api_key`"
+        );
+        assert!(built_in.contains("comes from the catalog Agent Stream ships"), "{built_in}");
+        assert!(!built_in.contains("--unset api_key"), "{built_in}");
+        assert!(in_a_list.ends_with("providers update acme --file`"), "{in_a_list}");
+        for warning in [custom, built_in, in_a_list] {
+            assert!(!warning.contains(PROVIDER_KEY), "{warning}");
+        }
+        assert_eq!(held_credential_warning(&json!({"enum_value": "acme", "max_tokens": 10}), false), None);
+    }
+
+    #[tokio::test]
+    async fn set_price_on_a_built_in_provider_already_holding_a_key_sends_the_change() {
+        let get_built_in = ("GET /api/v1/llm-providers", "HTTP/1.1 200 OK", BUILT_IN_WITH_KEY);
+        let (result, requests) = run_providers(
+            &["providers", "set-price", "openai", "gpt-4o-mini", "--input-price", "0.5", "--output-price", "1.5"],
+            vec![get_built_in, GET_CUSTOM, PUT_OPENAI],
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(sent_writes(&requests), 1);
+        let sent = body_of(&requests, 3);
+        assert_eq!(sent["models"][0]["cost_per_1k_input"], json!(0.5));
+        assert_eq!(sent["api_key"], json!(PROVIDER_KEY));
+    }
+
+    #[tokio::test]
+    async fn update_refuses_a_new_value_for_a_key_the_built_in_provider_already_holds() {
+        let get_built_in = ("GET /api/v1/llm-providers", "HTTP/1.1 200 OK", BUILT_IN_WITH_KEY);
+        let new_key = "sk-proj-ffffffffffffffffffffffffffffffff";
+        let (result, requests) = run_providers(
+            &["providers", "update", "openai", "--set", &format!("api_key={new_key}")],
+            vec![get_built_in, GET_CUSTOM, PUT_OPENAI],
+        )
+        .await;
+
+        let text = error_text(result);
+        assert!(text.starts_with("the provider's `api_key` looks like it holds a credential"), "{text}");
+        assert!(!text.contains(new_key) && !text.contains(PROVIDER_KEY), "{text}");
+        assert!(!text.contains("--unset"), "{text}");
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn update_of_another_field_on_a_custom_provider_already_holding_a_key_is_saved() {
+        let get_custom = ("GET /api/v1/llm-providers/custom", "HTTP/1.1 200 OK", CUSTOM_WITH_KEY);
+        let (result, requests) = run_providers(
+            &["providers", "update", "acme", "--set", "name=Acme 2"],
+            vec![GET_BUILT_IN, get_custom, PUT_CUSTOM],
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(sent_writes(&requests), 1);
+        let sent = body_of(&requests, 4);
+        assert_eq!(sent["providers"][0]["name"], json!("Acme 2"));
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_takes_token_counts_and_parameter_keys_for_what_they_are() {
+        let document = json!({
+            "enum_value": "thinker", "name": "Thinker",
+            "models": [{
+                "name": "T", "value": "t", "context_window_tokens": 200000, "cost_per_1m_tokens": 3.0,
+                "request_profile": {
+                    "required_params": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+                    "param_aliases": {"max_tokens": "max_completion_tokens"}
+                },
+                "model_parameters": [{"key": "temperature"}, {"max_tokens": {"min": 1, "max": 4096}}]
+            }]
+        });
+        let file = json_file(&document.to_string());
+
+        let (result, requests) = run_providers(
+            &["providers", "create", "--file", file.path().to_str().unwrap(), "--dry-run"],
+            vec![GET_BUILT_IN, GET_CUSTOM],
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(sent_writes(&requests), 0);
+    }
+
+    #[test]
+    fn the_catalog_s_own_fields_are_not_taken_for_a_credential() {
+        let provider = json!({
+            "enum_value": "acme", "name": "Acme", "enabled": true, "description": "Needs an API key",
+            "api_schema": "openai", "api_version_prefix": "/v1", "default_base_url": "https://llm.acme.example",
+            "api_key_label": "API key", "api_key_required": true, "api_key_validation": "mandatory",
+            "requires_forward_caller_token": false, "filter_tag": "llm", "icon": "acme.svg",
+            "hero": {"logo_path": "acme.svg", "width": 40, "height": 40},
+            "provider_capabilities": {"supports_json_mode": true, "supports_realtime": false},
+            "rate_limiting": {"requests_per_minute": 60, "tokens_per_minute": 90000},
+            "endpoints": [{"name": "Chat", "path": "/chat/completions", "is_default": true, "capabilities": ["chat"]}],
+            "models": [{
+                "name": "A", "value": "a", "enabled": true, "cost_per_1k_input": 0.1, "cost_per_1k_output": 0.2,
+                "zero_price_confirmed": false, "max_input_tokens": 128000, "max_output_tokens": 4096,
+                "request_profile": {"unsupported_params": ["top_p"], "reasoning": {"type": "effort"},
+                    "param_aliases": {"max_tokens": "max_completion_tokens"}, "required_params": {"max_tokens": 4096}},
+                "model_parameters": [{"label": "Max tokens", "min": 1, "max": 4096, "step": 1, "default": 1024}]
+            }]
+        });
+
+        check_provider(&provider).unwrap();
+        refuse_new_credential(None, &provider).unwrap();
+    }
+
     #[tokio::test]
     async fn disable_model_on_a_built_in_provider_replaces_that_provider_only() {
         let (result, requests) = run_providers(
@@ -1971,6 +2253,17 @@ mod tests {
         let text = error_text(result);
         assert!(text.contains("block every custom save: 'OPENAI'"), "{text}");
         assert_eq!(sent_writes(&requests), 0);
+
+        // A dry run of an update or a create is refused the same way.
+        for words in [
+            &["providers", "update", "acme", "--set", "description=x", "--dry-run"][..],
+            &["providers", "create", "--id", "new-llm", "--name", "New", "--dry-run"],
+        ] {
+            let (result, requests) = run_providers(words, routes()).await;
+            let text = error_text(result);
+            assert!(text.contains("block every custom save: 'OPENAI'"), "{words:?}: {text}");
+            assert_eq!(sent_writes(&requests), 0, "{words:?}");
+        }
 
         // Deleting the clashing entry is allowed, and sends the catalog without it.
         let (result, requests) = run_providers(&["providers", "delete", "OPENAI", "--yes"], routes()).await;

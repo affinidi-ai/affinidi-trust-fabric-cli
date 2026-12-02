@@ -719,7 +719,7 @@ fn key_parts(key: &str) -> Vec<String> {
 /// last part that is not one of those, keeping its letters. So
 /// `signing_key_v2`, `hmac_key_hex`, and `key2` end in `key`, while
 /// `base64` and `v2` stay whole.
-fn meaningful_key_parts(key: &str) -> Vec<String> {
+pub(crate) fn meaningful_key_parts(key: &str) -> Vec<String> {
     let mut parts = key_parts(key);
     while let Some(last) = parts.last_mut() {
         if is_encoding_part(last) {
@@ -826,12 +826,18 @@ fn is_secret_value(value: &Value) -> bool {
 /// connection string with a credential setting, such as `Password=` or
 /// `AccountKey=`, or a URL whose query carries a credential, such as
 /// `?token=`, `&sig=`, or `&password=`.
-fn is_secret_text(text: &str) -> bool {
+pub(crate) fn is_secret_text(text: &str) -> bool {
+    is_secret_text_ignoring_header_lines(text) || has_credential_header_line(text.trim())
+}
+
+/// Whether `text` holds a credential as [`is_secret_text`] decides, without
+/// its check for a `Name: value` header line, which in a description is more
+/// often a heading, such as `Tokens: up to 128k`, than a header.
+pub(crate) fn is_secret_text_ignoring_header_lines(text: &str) -> bool {
     let text = text.trim();
     is_secret_url(text)
         || is_private_key_pem(text)
         || is_authorization_credential(text)
-        || has_credential_header_line(text)
         || has_connection_string_secret(text)
         || has_secret_query_parameter(text)
 }

@@ -84,7 +84,8 @@ pub enum MemberCommand {
     /// limits included.
     ///
     /// A deleted member is still returned, with `status` set to `deleted`,
-    /// because Agent Stream keeps it for its usage history.
+    /// because Agent Stream keeps its record so usage already counted against
+    /// it still resolves; its usage metrics are deleted with it.
     #[command(after_long_help = GET_EXAMPLES)]
     Get {
         /// Id of the member (see `fabric agent-stream members list`).
