@@ -62,6 +62,10 @@ pub enum ProviderCommand {
     /// Agent Stream treats one with no `enabled` as on. MODELS is the number
     /// of models it lists. --output json prints each
     /// provider as Agent Stream keeps it, with `source` added.
+    ///
+    /// A provider holding a field that looks like a credential gets a
+    /// warning on standard error naming the field, never its value, as
+    /// `providers create` describes.
     #[command(after_long_help = LIST_EXAMPLES)]
     List,
     /// Get a provider by id, as the JSON document Agent Stream keeps.
@@ -69,7 +73,9 @@ pub enum ProviderCommand {
     /// Ids are matched exactly. When a custom provider's id is a built-in
     /// one's in another case, which a catalog refresh can cause, the provider
     /// shown comes with a warning: Agent Stream ignores the custom one, and it
-    /// blocks every custom save until it is deleted.
+    /// blocks every custom save until it is deleted. A provider holding a
+    /// field that looks like a credential gets a warning on standard error
+    /// naming the field, never its value, as `providers create` describes.
     #[command(after_long_help = GET_EXAMPLES)]
     Get {
         /// Id of the provider, its `enum_value` (see `fabric agent-stream
@@ -97,12 +103,16 @@ pub enum ProviderCommand {
     /// and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also
     /// requires a base URL that resolves to a public address. A text field
     /// that may hold a credential, at any depth, is refused, because the
-    /// catalog keeps it in plain text: one named like `api_key`, `secret`,
-    /// `password`, or `token`, one that starts like a provider's API key
-    /// (`sk-` and others), a URL with a password in it, a `Bearer` value, or
-    /// the value of a header such as `x-api-key`. A number, true or false, or
-    /// a name like `max_tokens` or `key` is not refused for its name alone.
-    /// Store the key with `secrets create` instead. `update` and the model
+    /// catalog keeps it in plain text: one whose name ends in a word such as
+    /// `key`, `token`, `secret`, `password`, or `credentials` (`azure_key`,
+    /// `github_token`), any text in a list or object under such a name, one
+    /// that starts like a provider's API key (`sk-` and others), a URL with a
+    /// password in it, a `Bearer` value, or the value of a header or
+    /// parameter named like one, such as `{"key": "api-key", "value": ...}`.
+    /// A number, true or false, a count such as `max_tokens`, and catalog
+    /// names such as a parameter's `key`, `api_key_secret`, or `eos_token`
+    /// are not refused for their name alone. Store the key with `secrets
+    /// create` instead. `update` and the model
     /// and price commands refuse only such a field the change adds or
     /// changes, so a provider that already holds one, such as a built-in
     /// provider from the catalog, can still be changed elsewhere; `get`,
@@ -180,7 +190,10 @@ pub enum ProviderCommand {
     /// Stream treats a model with no `enabled` as enabled. Prices are USD per
     /// 1,000 tokens, and "-" means the catalog sets none. --output json prints
     /// the provider's `models` list. Ids are matched exactly, with a warning
-    /// when a custom provider's id is a built-in one's in another case.
+    /// when a custom provider's id is a built-in one's in another case. A
+    /// provider holding a field that looks like a credential gets a warning
+    /// on standard error naming the field, never its value, as `providers
+    /// create` describes.
     #[command(after_long_help = MODELS_EXAMPLES)]
     Models {
         /// Id of the provider (see `fabric agent-stream providers list`).
@@ -480,14 +493,14 @@ async fn run_with(
     match command {
         ProviderCommand::List => {
             let catalog = Catalog::read(&client).await?;
-            let rows = catalog.listed();
-            for row in &rows {
-                let built_in = row
-                    .get("source")
-                    .and_then(Value::as_str)
-                    == Some(Source::BuiltIn.label());
-                warn_held_credential(row, built_in);
-            }
+            let rows: Vec<Value> = catalog
+                .listed()
+                .into_iter()
+                .map(|(source, row)| {
+                    warn_held_credential(&row, matches!(source, Source::BuiltIn));
+                    row
+                })
+                .collect();
             match output {
                 Output::Json => println!("{}", pretty_json_for_terminal(&Value::Array(rows))?),
                 Output::Table => {
@@ -604,14 +617,15 @@ impl Catalog {
         Ok(Self { built_in, custom })
     }
 
-    /// Every provider, built-in first, each with `source` added.
-    fn listed(&self) -> Vec<Value> {
+    /// Every provider, built-in first, each with its store and with `source`
+    /// added.
+    fn listed(&self) -> Vec<(Source, Value)> {
         let with_source = |provider: &Value, source: Source| {
             let mut provider = provider.clone();
             if let Some(fields) = provider.as_object_mut() {
                 fields.insert("source".to_owned(), Value::String(source.label().to_owned()));
             }
-            provider
+            (source, provider)
         };
         self.built_in
             .iter()
@@ -1745,7 +1759,7 @@ mod tests {
         let rows: Vec<Value> = catalog
             .listed()
             .iter()
-            .map(list_row)
+            .map(|(_, row)| list_row(row))
             .collect();
         assert_eq!(
             rows,
@@ -1876,6 +1890,9 @@ mod tests {
 
     const PROVIDER_KEY: &str = "sk-proj-0123456789abcdef0123456789abcdef";
 
+    /// A credential with no shape of its own, found only by where it sits.
+    const PLAIN_SECRET: &str = "plain-do-not-print";
+
     #[tokio::test]
     async fn create_refuses_a_field_that_may_hold_a_credential_without_printing_it() {
         for (field, document) in [
@@ -1900,6 +1917,17 @@ mod tests {
                 "headers[0].value",
                 json!({"enum_value":"x","name":"X","headers":[{"name":"x-api-key","value":PROVIDER_KEY}]}),
             ),
+            ("azure_key", json!({"enum_value":"x","name":"X","azure_key":PLAIN_SECRET})),
+            ("github_token", json!({"enum_value":"x","name":"X","github_token":PLAIN_SECRET})),
+            ("webhook_secret", json!({"enum_value":"x","name":"X","webhook_secret":PLAIN_SECRET})),
+            ("credential", json!({"enum_value":"x","name":"X","credential":PLAIN_SECRET})),
+            ("api_key.value", json!({"enum_value":"x","name":"X","api_key":{"value":PLAIN_SECRET}})),
+            ("secrets.primary", json!({"enum_value":"x","name":"X","secrets":{"primary":PLAIN_SECRET}})),
+            ("credentials.openai", json!({"enum_value":"x","name":"X","credentials":{"openai":PLAIN_SECRET}})),
+            (
+                "query_params[0].value",
+                json!({"enum_value":"x","name":"X","query_params":[{"key":"api-key","value":PLAIN_SECRET}]}),
+            ),
         ] {
             let file = json_file(&document.to_string());
             let (result, requests) =
@@ -1910,6 +1938,7 @@ mod tests {
                 "{field}: {text}"
             );
             assert!(!text.contains(PROVIDER_KEY), "{field}: {text}");
+            assert!(!text.contains(PLAIN_SECRET), "{field}: {text}");
             assert!(start_lines(&requests).is_empty(), "{field}");
         }
     }
