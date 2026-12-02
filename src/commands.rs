@@ -4308,7 +4308,7 @@ fn settings_write_warnings(
         let (per_user, refusal) = match product {
             Product::AgentGateway => ("user-settings set", ""),
             Product::AgentStream => {
-                ("api post /v1/user-settings --file <file>", ", which refuses an access token with explicit scopes")
+                ("user-settings set --file <file>", ", which refuses an access token with explicit scopes")
             }
         };
         warnings.push(format!(
@@ -5109,7 +5109,7 @@ mod gateway_config_tests {
             settings_write_warnings(Product::AgentStream, &document),
             [
                 "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user \
-                 with `fabric agent-stream api post /v1/user-settings --file <file>`, which refuses an access token \
+                 with `fabric agent-stream user-settings set --file <file>`, which refuses an access token \
                  with explicit scopes",
                 "'prometheus_auth_password_hash' is blanked on every read and is ignored on write; send \
                  'prometheus_auth_password' to change the password",
