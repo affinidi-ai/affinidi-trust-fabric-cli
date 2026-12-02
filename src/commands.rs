@@ -2246,7 +2246,12 @@ pub(crate) enum SharedCommand {
         command: CrudCommand,
         ask_first: bool,
     },
-    Runtime(RuntimeCommand),
+    /// `ask_first` is set for a full reload that must be confirmed at a
+    /// prompt first, since it binds every listener again.
+    Runtime {
+        command: RuntimeCommand,
+        ask_first: bool,
+    },
     Settings(SettingsCommand),
     UserSettings(UserSettingsCommand),
     /// `ask_first` is set for a deactivate that must be confirmed at a prompt
@@ -2738,6 +2743,19 @@ impl SharedCommand {
                 Target::Appliance,
                 "Aborted. The customer Terms of Use were not deactivated.".to_owned(),
             )),
+            Self::Runtime {
+                command: RuntimeCommand::Reload { surface: None },
+                ask_first: true,
+            } => Some(Confirmation {
+                warning: Some("Requests in flight can be cut off."),
+                ..Confirmation::new(
+                    "reload",
+                    "every listener",
+                    "Rebuild the Fabric surfaces and bind every listener again",
+                    Target::Appliance,
+                    "Aborted. Nothing was reloaded.".to_owned(),
+                )
+            }),
             _ => None,
         }
     }
@@ -2820,8 +2838,8 @@ impl SharedCommand {
         }
     }
 
-    /// Fails, as [`refuse_without_terminal`] does, for a delete or a revoke
-    /// that would ask for a confirmation nobody can give. Called before the
+    /// Fails, as [`refuse_without_terminal`] does, for a delete, a revoke or
+    /// a full reload that would ask for a confirmation nobody can give. Called before the
     /// host is asked which product it is, so a refused command sends nothing
     /// at all.
     pub(crate) fn refuse_unconfirmed_removal(&self) -> Result<()> {
@@ -2899,7 +2917,7 @@ async fn run_shared_command(
         SharedCommand::Connections { command, .. } => Command::Connections { command },
         SharedCommand::ConnectionPoints { command, .. } => Command::ConnectionPoints { command },
         SharedCommand::Mediators { command, .. } => Command::Mediators { command },
-        SharedCommand::Runtime(command) => Command::Runtime { command },
+        SharedCommand::Runtime { command, .. } => Command::Runtime { command },
         SharedCommand::Settings(command) => Command::Settings { command },
         SharedCommand::UserSettings(command) => Command::UserSettings { command },
         SharedCommand::Terms { command, .. } => Command::Terms { command },

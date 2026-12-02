@@ -72,6 +72,20 @@ The gateway answers a reload of an id no surface has with a `500`, not a `404`. 
 
 </details>
 
+### Agent Stream
+
+`fabric agent-stream runtime` takes the same commands, with these differences:
+
+- `runtime show` has `surface-routing` and `networking`, but no `x402` view. `surface-routing` shows the routes as saved in `agent-stream.json`, so an edit shows there before `runtime reload` applies it (the OAuth callback route only on restart). An access token with its own scope list needs `pipes.view` for `surface-routing` and `settings.view` for `networking`.
+- Surfaces need no reload. A full `runtime reload` rebuilds the Fabric surfaces and re-reads the `listeners`, `routes` and `pipe_paths` sections of `agent-stream.json`, then binds every listener again, so requests in flight can be cut off. It asks for confirmation first unless you pass `--yes`, and is refused without a terminal. It needs `config.reload`, which only administrators have by default.
+- `--surface` takes a Fabric surface id, as a connection's or connection point's `exposed_channels` lists it, and binds no listener, so it never asks. An id Agent Stream has no Fabric surface for gets Agent Stream's own `500`, which says it was not found; the CLI adds no lookup.
+
+```sh
+fabric agent-stream runtime reload            # asks first
+fabric agent-stream runtime reload --yes      # from a script
+fabric agent-stream runtime reload --surface <fabric-surface-id>
+```
+
 ## Appliance settings
 
 `settings` manages the single appliance-wide settings document.

@@ -733,7 +733,7 @@ async fn run_command(
         AgentStreamCommand::Connections { command } => SharedCommand::connections(command),
         AgentStreamCommand::ConnectionPoints { command } => SharedCommand::connection_points(command),
         AgentStreamCommand::Mediators { command } => SharedCommand::mediators(command),
-        AgentStreamCommand::Runtime { command } => SharedCommand::Runtime(command.into()),
+        AgentStreamCommand::Runtime { command } => SharedCommand::runtime(command),
         AgentStreamCommand::Settings { command } => SharedCommand::Settings(command.into()),
         AgentStreamCommand::UserSettings { command } => SharedCommand::UserSettings(command.into()),
         AgentStreamCommand::Terms { command } => SharedCommand::terms(command),
@@ -765,7 +765,8 @@ async fn run_command(
 /// `connections delete`, `connection-points delete`, `mediators delete`,
 /// `terms deactivate`, `certificates delete`, `credential-providers delete`,
 /// `jwt-verification-strategies delete`, `delegation-vault revoke`,
-/// `delegation-vault revoke-user`, or `integrations delete` that would ask for
+/// `delegation-vault revoke-user`, `integrations delete`, or full `runtime
+/// reload` that would ask for
 /// a confirmation nobody can give, and an `integrations get`, `update`, or
 /// `delete` whose ID is empty or names another integrations route. Only
 /// refusals that need neither the host nor a file belong here; the ones that
@@ -794,9 +795,9 @@ fn refuse_before_connecting(command: &SharedCommand) -> Result<()> {
         | SharedCommand::Certificates { .. }
         | SharedCommand::CredentialProviders { .. }
         | SharedCommand::JwtVerificationStrategies { .. }
-        | SharedCommand::DelegationVault { .. } => command.refuse_unconfirmed_removal(),
-        SharedCommand::Runtime(_)
-        | SharedCommand::UserSettings(_)
+        | SharedCommand::DelegationVault { .. }
+        | SharedCommand::Runtime { .. } => command.refuse_unconfirmed_removal(),
+        SharedCommand::UserSettings(_)
         | SharedCommand::Notifications(_)
         | SharedCommand::TenantOwnership(_)
         | SharedCommand::Audit(_) => Ok(()),
@@ -1720,7 +1721,7 @@ mod tests {
 
     /// The groups `fabric agent-stream` runs through the Agent Gateway
     /// commands.
-    const SHARED_GROUPS: [&str; 21] = [
+    const SHARED_GROUPS: [&str; 22] = [
         "secrets",
         "users",
         "identities",
@@ -1729,6 +1730,7 @@ mod tests {
         "connections",
         "connection-points",
         "mediators",
+        "runtime",
         "settings",
         "user-settings",
         "terms",
