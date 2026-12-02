@@ -14,7 +14,10 @@ const MOMENT_FORMS: &str = "an RFC 3339 time (2026-11-20T09:00:00Z), unix second
 
 /// Reads a moment typed on the command line as unix seconds: an RFC 3339
 /// time, a count of unix seconds, or a duration (see [`parse_duration`])
-/// counted back from `now`. `flag` names the option in the error.
+/// counted back from `now`. Eight digits that make a date, such as
+/// `20261120`, are refused rather than read as seconds in 1970, since they
+/// are far more likely a date written without dashes. `flag` names the
+/// option in the error.
 pub fn parse_moment(
     flag: &str,
     text: &str,
@@ -26,6 +29,15 @@ pub fn parse_moment(
             .chars()
             .all(|c| c.is_ascii_digit())
     {
+        if is_compact_date(text) {
+            bail!(
+                "{flag} '{}' looks like a date; write it as an RFC 3339 time, such as {}-{}-{}T00:00:00Z",
+                flatten(text),
+                &text[..4],
+                &text[4..6],
+                &text[6..]
+            );
+        }
         return text
             .parse()
             .map_err(|_| moment_error(flag, text));
@@ -36,6 +48,21 @@ pub fn parse_moment(
             .ok_or_else(|| moment_error(flag, text));
     }
     rfc3339_seconds(text).ok_or_else(|| moment_error(flag, text))
+}
+
+/// Whether `digits` are eight digits that make a date as `YYYYMMDD`, from
+/// 1970 on.
+fn is_compact_date(digits: &str) -> bool {
+    if digits.len() != 8 {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| {
+        digits[range]
+            .parse::<i64>()
+            .unwrap_or(0)
+    };
+    let (year, month, day) = (number(0..4), number(4..6), number(6..8));
+    year >= 1970 && (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)
 }
 
 /// Reads a duration such as `90s`, `30m`, `24h`, `7d` or `2w` as seconds.
@@ -129,7 +156,11 @@ fn rfc3339_seconds(text: &str) -> Option<u64> {
                 b'-' => -1,
                 _ => return None,
             };
-            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
+            let digits = |part: &str| {
+                part.bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            };
+            if rest.len() != 6 || rest.as_bytes()[3] != b':' || !digits(&rest[1..3]) || !digits(&rest[4..6]) {
                 return None;
             }
             let hours: i64 = rest[1..3].parse().ok()?;
@@ -209,6 +240,18 @@ mod tests {
         assert_eq!(parse_moment("--since", "7d", NOW).expect("7d"), NOW - 7 * 86_400);
         assert_eq!(parse_moment("--since", "30m", NOW).expect("30m"), NOW - 1_800);
         assert_eq!(parse_moment("--since", "0s", NOW).expect("0s"), NOW);
+        assert_eq!(parse_moment("--since", "0", NOW).expect("0"), 0);
+        assert_eq!(parse_moment("--since", "19691231", NOW).expect("not a date from 1970 on"), 19_691_231);
+        assert_eq!(parse_moment("--since", "20261320", NOW).expect("no month 13"), 20_261_320);
+    }
+
+    #[test]
+    fn test_parse_moment_refuses_a_date_written_without_dashes() {
+        let error = parse_moment("--since", "20261120", NOW).expect_err("a date");
+        assert_eq!(
+            error.to_string(),
+            "--since '20261120' looks like a date; write it as an RFC 3339 time, such as 2026-11-20T00:00:00Z"
+        );
     }
 
     #[test]
@@ -223,6 +266,9 @@ mod tests {
             "2023-11-14T25:00:00Z",
             "2023-11-14T22:13:20",
             "2023-11-14T22:13:20+0800",
+            "2023-11-14T22:13:20+-1:00",
+            "2023-11-14T22:13:20+0-:00",
+            "2023-11-14T22:13:20+01:-1",
             "2023-11-14",
             "1969-12-31T23:59:59Z",
             "99999999999999999999",

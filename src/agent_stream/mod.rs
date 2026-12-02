@@ -1014,11 +1014,10 @@ mod tests {
     }
 
     #[test]
-    fn login_takes_one_token_source_at_a_time() {
+    fn login_takes_paste_or_token_stdin_not_both() {
         for words in [
-            ["login", "--token", ACCESS_TOKEN, "--token-stdin"],
-            ["login", "--token", ACCESS_TOKEN, "--paste"],
             ["login", "--token-stdin", "--paste", "--host=https://stream.example"],
+            ["login", "--paste", "--token-stdin", "--host=https://stream.example"],
         ] {
             assert!(
                 Cli::try_parse_from(
@@ -1571,20 +1570,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_with_a_token_typed_before_it_refuses_paste_and_token_stdin_before_anything_is_sent() {
+    async fn login_with_a_given_token_refuses_paste_and_token_stdin_before_anything_is_sent() {
         let (host, requests) = scripted_agent_stream(vec![STREAM_PERMISSIONS, PROFILE]).await;
         let credentials = MemoryCredentials::default();
 
         for (flag, expected) in [
-            ("--paste", "the argument '--paste' cannot be used with '--token <TOKEN>'"),
-            ("--token-stdin", "the argument '--token-stdin' cannot be used with '--token <TOKEN>'"),
+            (
+                "--paste",
+                "--paste can't be used with a token given with --token or FABRIC_TOKEN; leave out --token, or unset \
+                 FABRIC_TOKEN",
+            ),
+            (
+                "--token-stdin",
+                "--token-stdin can't be used with a token given with --token or FABRIC_TOKEN; leave out --token, or \
+                 unset FABRIC_TOKEN",
+            ),
         ] {
-            let error =
-                run_stream(&["--token", ACCESS_TOKEN, "login", flag, "--host", &host], Config::default(), &credentials)
+            for words in [
+                ["--token", ACCESS_TOKEN, "login", flag, "--host", &host],
+                ["login", "--token", ACCESS_TOKEN, flag, "--host", &host],
+            ] {
+                let error = run_stream(&words, Config::default(), &credentials)
                     .await
                     .expect_err("two token sources");
 
-            assert_eq!(error.to_string(), expected);
+                assert_eq!(error.to_string(), expected, "{words:?}");
+            }
         }
         assert!(
             requests

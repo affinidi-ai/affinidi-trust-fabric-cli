@@ -21,7 +21,7 @@ All commands start with `fabric agent-stream`. Every one of them, reading includ
 
 ## API keys are not in the catalog
 
-No `providers` command takes or prints an API key, because the catalog holds none. A provider's key is stored in Agent Stream as a secret, and each surface that uses the provider names that secret; [`providers connect`](#connect-a-provider-to-a-surface) sets that name. The catalog only describes the key a provider expects, in fields such as `api_key_label` and `api_key_required`.
+The catalog is not the place for an API key, because it keeps every field in plain text. So `create` and `update` refuse a provider with a field that may hold a credential, at any depth, such as `api_key`, `token`, `password`, or `key2`, or a URL or header line carrying one, and name the field without its value. A field like that saved another way, such as in the dashboard's custom catalog editor, is still printed by `get` and `list`, and every change to that provider is refused, apart from `delete`, until the change removes the field: `update --unset <field>`, or `update --file` for a field inside a list. A provider's key is stored in Agent Stream as a secret, and each surface that uses the provider names that secret; [`providers connect`](#connect-a-provider-to-a-surface) sets that name. The catalog only describes the key a provider expects, in fields such as `api_key_label` and `api_key_required`.
 
 ## Built-in and custom providers
 
@@ -63,7 +63,7 @@ fabric agent-stream providers create --file provider.json --dry-run
 | `--description` | What the provider is |
 | `--disabled` | Save the provider turned off (`enabled` false). Without it, the provider is saved with `enabled` true |
 | `--file` | A whole provider document (`-` reads standard input). Can't be combined with the flags above |
-| `--dry-run` | Read the catalog, show the new provider, and save nothing |
+| `--dry-run` | Read the catalog, check the provider and the custom catalog it would send as a save does, show the new provider, and save nothing |
 
 - A new provider always goes into the custom catalog, so a refresh doesn't remove it.
 - The provider is saved with `enabled` true unless `--disabled` is given or a `--file` document sets `enabled` itself. Agent Stream treats a provider with no `enabled` as on, but the dashboard's provider list shows it as disabled, so the CLI always writes it. `list` shows ENABLED `no` only for a provider whose `enabled` is false.
@@ -71,7 +71,7 @@ fabric agent-stream providers create --file provider.json --dry-run
 - If an id is a built-in provider's, the refusal points to `providers update <id>` instead; the next catalog refresh undoes a change made that way.
 - If an id is already a custom provider's, an earlier `create` may have saved it, for example one whose answer was lost after a timeout or a 502 or 504 from a proxy; see it with `providers get <id>`. Pressing Ctrl-C while a save is running prints nothing, and the change may have been saved too.
 - Before the token or the provider is sent, the CLI checks the provider the way Agent Stream would: an id and a name; `api_key_validation`, when set, of `mandatory`, `optional`, or `none`; a name and a path on each endpoint; a name and a value on each model; and prices from 0 to 100 USD per 1,000 tokens. Agent Stream also requires a base URL that resolves to a public address.
-- Agent Stream keeps fields it doesn't know, so the CLI doesn't refuse them.
+- Agent Stream keeps fields it doesn't know, so the CLI doesn't refuse them, apart from a field that may hold a credential (see [API keys are not in the catalog](#api-keys-are-not-in-the-catalog)). The catalog's own `requires_forward_caller_token` is a true or false, so it passes.
 
 ## Change a provider
 
@@ -98,7 +98,7 @@ How every change is saved, including the model commands:
 3. It reads again, and stops with nothing saved if, since the first read, the provider changed (for a built-in one) or anything in the custom catalog changed (for a custom one). A save that lands in the short gap before the send is still overwritten.
 4. It saves the provider, or for a custom one the whole custom catalog with only that provider changed. A change that leaves the provider as it was sends nothing.
 
-After a save, table output lists each changed field, and `--output json` prints the provider as Agent Stream answered the save. A model is named by its `value` and an endpoint by its `path`, so a price change reads `models[gpt-4o-mini].cost_per_1k_input: 0.00015 -> 0.0002`, and an added or removed model shows whole. `--dry-run` shows the changes and saves nothing; with `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`.
+After a save, table output lists each changed field, and `--output json` prints the provider as Agent Stream answered the save. A model is named by its `value` and an endpoint by its `path`, so a price change reads `models[gpt-4o-mini].cost_per_1k_input: 0.00015 -> 0.0002`, and an added or removed model shows whole. `--dry-run` checks the provider, and for a custom provider the [entries that block every custom save](#when-the-custom-catalog-blocks-a-save), shows the changes, and saves nothing; with `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`.
 
 ## Models and prices
 
@@ -150,7 +150,7 @@ fabric agent-stream providers connect openai --surface s-1a2b3c4d5e6f \
 | `--base-url` | Where the surface sends the provider's calls, instead of Agent Stream's default URL for the provider (the catalog's, for a custom provider). Give the host without the API version, such as `https://llm.example.com`, not `https://llm.example.com/v1`: Agent Stream adds the version path |
 | `--dry-run` | Show the changes, and save nothing |
 
-- The surface keeps only the secret's id. The key itself is never read, sent, or printed. A `--secret` that looks like an API key, 32 characters or more starting the way provider keys do, such as `sk-`, is refused, as is one that can't name a secret: 1 to 256 letters, digits, `-`, `_`, or `.`, without `..`. A secret whose id really starts that way can be given by its internal `id` from `secrets list`, which Agent Stream accepts too.
+- The surface keeps only the secret's id. The key itself is never read, sent, or printed. A `--secret` that looks like an API key, 32 characters or more starting with `sk-`, `sk_`, `gsk_`, `xai-`, `AIza`, `hf_`, `r8_`, `nvapi-`, or `pplx-`, is refused, as is one that can't name a secret: 1 to 256 letters, digits, `-`, `_`, or `.`, without `..`. A secret whose id really starts that way can be given by its internal `id` from `secrets list`, which Agent Stream accepts too. A key that starts any other way isn't caught: it is taken as a secret id, shown in the change list, and sent to Agent Stream as the surface's `api_key_secret`, so check that `--secret` is an id from `secrets list`.
 - A model from `--model` must be in the provider's catalog entry and enabled there, and so must the surface's own model when the surface moves to another provider. On the same provider, the surface's own model is refused only when the catalog disables it, since Agent Stream refuses to save a surface on a disabled model; one the catalog doesn't list, such as a fine-tuned model, is kept with a warning. Otherwise nothing is saved, and the error points to `providers models` or `providers enable-model`.
 - `--base-url` must be an http or https URL with no user name, password, or query string, any of which could hold a key the surface would keep and print. It is refused for providers whose surface settings have no base URL, such as `anthropic`, `gemini`, `cohere`, `mistral`, and a custom provider with the `anthropic` or `gemini` API schema in any case, because Agent Stream would drop it without an error.
 - `azure` and `custom` are refused: a surface describes them with other fields, such as an Azure deployment name. Set those with `surfaces update <id> --allow-new-field --set pipe_type.provider.<field>=<value>`.

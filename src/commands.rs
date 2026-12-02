@@ -51,7 +51,7 @@ enum Appliance {
 
 #[derive(Debug, Args)]
 struct AgentGatewayArgs {
-    /// Named gateway connection. On `login` this names the connection being
+    /// Named Agent Gateway connection. On `login` this names the connection being
     /// saved; on commands that talk to a gateway it selects which saved
     /// connection to use.
     #[arg(short, long, global = true, env = "FABRIC_CONNECTION")]
@@ -304,7 +304,7 @@ impl Output {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Authenticate and save a named gateway connection.
+    /// Authenticate and save a named Agent Gateway connection.
     ///
     /// Opens a browser for the gateway's passkey or SSO login and captures the
     /// token. Use --pat for a personal access token, or --paste, --token-stdin,
@@ -318,7 +318,7 @@ enum Command {
     /// See docs/AUTHENTICATION.md for details.
     #[command(after_long_help = LOGIN_EXAMPLES)]
     Login(LoginArgs),
-    /// Sign out and remove a saved gateway connection.
+    /// Sign out and remove a saved Agent Gateway connection.
     ///
     /// Removes the connection's name, host, and token from this machine.
     /// Without --connection it removes the current connection, and the first
@@ -2206,9 +2206,9 @@ async fn dispatch_with(
 /// `TenantOwnership` maps onto an Agent Gateway [`Command`] and runs through
 /// [`run_and_print`]; `TenantOwnership` runs through [`run_ownership_change`],
 /// which the Agent Gateway command ends in too. A variant with `ask_first`
-/// holds a delete or a revoke that must be confirmed at a prompt first: on
-/// Agent Stream it asks unless --yes is given, while the Agent Gateway command
-/// of the same name never asks and never comes here.
+/// holds a delete, revoke, deactivate, transfer, or key rotation that must be
+/// confirmed at a prompt first: on Agent Stream it asks unless --yes is given, while the
+/// Agent Gateway command of the same name never asks and never comes here.
 #[cfg(feature = "agent-stream")]
 pub(crate) enum SharedCommand {
     Secrets {
@@ -2220,8 +2220,8 @@ pub(crate) enum SharedCommand {
         command: UserCommand,
         ask_first: bool,
     },
-    /// `ask_first` is set for a deactivate or a transfer that must be
-    /// confirmed at a prompt first.
+    /// `ask_first` is set for a deactivate, a transfer, or a key rotation
+    /// that must be confirmed at a prompt first.
     Identities {
         command: IdentityCommand,
         ask_first: bool,
@@ -2290,9 +2290,9 @@ pub(crate) enum SharedCommand {
 }
 
 /// Runs one shared command on the appliance behind `client` and prints its
-/// answer as the Agent Gateway command of the same name does. A delete or a
-/// revoke with `ask_first` set is first confirmed at the terminal, as
-/// [`run_shared_with`] describes.
+/// answer as the Agent Gateway command of the same name does. A delete,
+/// revoke, deactivate, transfer, or key rotation with `ask_first` set is
+/// first confirmed at the terminal, as [`run_shared_with`] describes.
 #[cfg(feature = "agent-stream")]
 pub(crate) async fn run_shared(
     client: &GatewayClient,
@@ -2303,11 +2303,10 @@ pub(crate) async fn run_shared(
 }
 
 /// [`run_shared`], with the confirmation prompt answered by `prompter`. A
-/// delete, revoke, deactivate, or transfer with `ask_first` set first asks a
-/// question naming what it acts on and the host, and when the answer is not
-/// yes it reports an `Aborted.` line and sends nothing that changes it. A
-/// `revoke-user` question
-/// says how many grants the grant list shows for the user hash, and when it
+/// delete, revoke, deactivate, transfer, or key rotation with `ask_first`
+/// set first asks a question naming what it acts on and the host, and when
+/// the answer is not yes it reports an `Aborted.` line and sends nothing that
+/// changes it. A `revoke-user` question says how many grants the grant list shows for the user hash, and when it
 /// shows none, asks whether to revoke anyway. Only `secrets` takes
 /// a document that --reveal could have unmasked, so in every other group a
 /// document still carrying a masked placeholder is refused with
@@ -2498,6 +2497,16 @@ impl<'a> Confirmation<'a> {
         }
     }
 
+    /// The confirmation of an identity key rotation, which warns that the old
+    /// key stops working at once.
+    fn key_rotation(id: &'a str) -> Self {
+        Self {
+            warning: Some("The old key stops working at once, and this cannot be undone."),
+            aborted: format!("Aborted. The keys of identity '{}' were not rotated.", sanitize_whole(id)),
+            ..Self::identity(id, "rotate the keys of", "Rotate the signing keys of identity", "rotated")
+        }
+    }
+
     /// This confirmation, with a revoke-user's grants counted from the grant
     /// list: those whose `user_identity_hash` is the hash given. The count
     /// stays unknown when the grant list can't be read, for example without
@@ -2608,7 +2617,8 @@ async fn count_user_grants(
 #[cfg(feature = "agent-stream")]
 impl SharedCommand {
     /// What this command asks before it runs, or `None` when it runs at once:
-    /// a delete or a revoke with `ask_first` set.
+    /// a delete, revoke, deactivate, transfer, or key rotation with
+    /// `ask_first` set.
     fn confirmation(&self) -> Option<Confirmation<'_>> {
         match self {
             Self::Policies {
@@ -2727,6 +2737,10 @@ impl SharedCommand {
                 command: IdentityCommand::Transfer { id, .. },
                 ask_first: true,
             } => Some(Confirmation::identity(id, "transfer", "Transfer identity", "transferred")),
+            Self::Identities {
+                command: IdentityCommand::RotateKeys { id, .. },
+                ask_first: true,
+            } => Some(Confirmation::key_rotation(id)),
             Self::Terms {
                 command: TermsCommand::Deactivate,
                 ask_first: true,
@@ -2819,10 +2833,10 @@ impl SharedCommand {
         }
     }
 
-    /// Fails, as [`refuse_without_terminal`] does, for a delete or a revoke
-    /// that would ask for a confirmation nobody can give. Called before the
-    /// host is asked which product it is, so a refused command sends nothing
-    /// at all.
+    /// Fails, as [`refuse_without_terminal`] does, for a delete, revoke,
+    /// deactivate, transfer, or key rotation that would ask for a
+    /// confirmation nobody can give. Called before the host is asked which
+    /// product it is, so a refused command sends nothing at all.
     pub(crate) fn refuse_unconfirmed_removal(&self) -> Result<()> {
         match self.confirmation() {
             Some(confirmation) => refuse_without_terminal(confirmation.verb, confirmation.id, false),
@@ -3863,7 +3877,7 @@ async fn logout(
 ) -> Result<()> {
     let name = requested
         .or(config.current.as_deref())
-        .context("no gateway connection selected")?
+        .context("no Agent Gateway connection selected")?
         .to_owned();
     let remote_note = match config.connections.get(&name) {
         Some(connection) => {
@@ -20700,7 +20714,7 @@ mod tests {
         .expect_err("there is no token to send");
 
         let text = error.to_string();
-        assert!(text.contains("no gateway connection configured"), "{text}");
+        assert!(text.contains("no Agent Gateway connection configured"), "{text}");
         assert!(text.contains("login --host <URL>`, or set both FABRIC_HOST and FABRIC_TOKEN"), "{text}");
     }
 
@@ -22016,7 +22030,7 @@ mod tests {
         )
         .expect_err("ghost is not saved");
 
-        assert_eq!(error.to_string(), "gateway connection 'ghost' does not exist");
+        assert_eq!(error.to_string(), "Agent Gateway connection 'ghost' does not exist");
         assert_eq!(config.current.as_deref(), Some("default"));
         assert!(!path.exists(), "nothing is written for a refused name");
     }

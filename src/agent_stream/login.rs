@@ -27,13 +27,23 @@ use crate::{
 pub struct LoginArgs {
     /// Read the token from standard input. Safer than --token, which stays in
     /// shell history.
-    #[arg(long, conflicts_with = "token")]
+    #[arg(long)]
     pub(super) token_stdin: bool,
     /// Ask for the token on this terminal, without echo, even when standard
     /// input is piped.
-    #[arg(long, conflicts_with_all = ["token", "token_stdin"])]
+    #[arg(long, conflicts_with = "token_stdin")]
     pub(super) paste: bool,
 }
+
+/// What `login` says to --token-stdin when a token is given with --token or
+/// FABRIC_TOKEN too.
+const GIVEN_TOKEN_AND_STDIN: &str = "--token-stdin can't be used with a token given with --token or FABRIC_TOKEN; \
+                                     leave out --token, or unset FABRIC_TOKEN";
+
+/// What `login` says to --paste when a token is given with --token or
+/// FABRIC_TOKEN too.
+const GIVEN_TOKEN_AND_PASTE: &str = "--paste can't be used with a token given with --token or FABRIC_TOKEN; leave \
+                                     out --token, or unset FABRIC_TOKEN";
 
 /// What `login` says when Agent Stream does not know a token without an access
 /// token prefix as a signed-in session.
@@ -137,10 +147,10 @@ impl std::fmt::Debug for TokenSource {
 /// terminal for --paste, else standard input when it is piped
 /// (`stdin_is_terminal` false), else the terminal.
 ///
-/// A given token together with --token-stdin or --paste is refused, as clap
-/// refuses `login --token ... --paste`: --token is a global flag here, so clap
-/// lets it through when it is typed before `login` or comes from the shell's
-/// own flags.
+/// A given token together with --token-stdin or --paste is refused here,
+/// rather than by clap, so the error names FABRIC_TOKEN too: --token is a
+/// global flag read from FABRIC_TOKEN as well, and a token typed before
+/// `login` or given to the shell gets the same error.
 fn token_source(
     given: Option<&str>,
     args: &LoginArgs,
@@ -148,10 +158,10 @@ fn token_source(
 ) -> Result<TokenSource> {
     if let Some(token) = given {
         if args.token_stdin {
-            bail!("the argument '--token-stdin' cannot be used with '--token <TOKEN>'");
+            bail!(GIVEN_TOKEN_AND_STDIN);
         }
         if args.paste {
-            bail!("the argument '--paste' cannot be used with '--token <TOKEN>'");
+            bail!(GIVEN_TOKEN_AND_PASTE);
         }
         return Ok(TokenSource::Given(token.to_owned()));
     }
@@ -424,11 +434,13 @@ mod tests {
 
     #[test]
     fn a_given_token_with_token_stdin_or_paste_is_refused() {
-        for (args, flag) in [(login_args(true, false), "--token-stdin"), (login_args(false, true), "--paste")] {
+        for (args, expected) in
+            [(login_args(true, false), GIVEN_TOKEN_AND_STDIN), (login_args(false, true), GIVEN_TOKEN_AND_PASTE)]
+        {
             for stdin_is_terminal in [true, false] {
                 let error = token_source(Some(GIVEN_TOKEN), &args, stdin_is_terminal).expect_err("two token sources");
 
-                assert_eq!(error.to_string(), format!("the argument '{flag}' cannot be used with '--token <TOKEN>'"));
+                assert_eq!(error.to_string(), expected);
             }
         }
     }

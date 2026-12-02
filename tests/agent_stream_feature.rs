@@ -661,7 +661,8 @@ fn connections_delete_with_yes_sends_the_delete_without_asking() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn deletes_revokes_deactivates_and_transfers_without_yes_and_with_a_typed_host_and_no_terminal_send_nothing() {
+fn deletes_revokes_deactivates_transfers_and_key_rotations_without_yes_and_with_a_typed_host_and_no_terminal_send_nothing()
+ {
     for (words, refusal) in [
         (&["certificates", "delete", "cert-1"][..], "refusing to delete 'cert-1'"),
         (&["credential-providers", "delete", "cp-1"], "refusing to delete 'cp-1'"),
@@ -675,6 +676,7 @@ fn deletes_revokes_deactivates_and_transfers_without_yes_and_with_a_typed_host_a
         (&["mediators", "delete", "m-1"], "refusing to delete 'm-1'"),
         (&["identities", "deactivate", "i-1"], "refusing to deactivate 'i-1'"),
         (&["identities", "transfer", "i-1", "--file", "-"], "refusing to transfer 'i-1'"),
+        (&["identities", "rotate-keys", "i-1"], "refusing to rotate the keys of 'i-1'"),
         (&["terms", "deactivate"], "refusing to deactivate 'customer Terms of Use'"),
     ] {
         let (host, requests) = agent_stream_host();

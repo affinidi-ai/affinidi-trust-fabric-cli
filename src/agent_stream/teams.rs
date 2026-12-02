@@ -828,7 +828,9 @@ fn parse_token_cap(text: &str) -> std::result::Result<u64, String> {
 /// The team `teams create` sends: the --file document, or one built from the
 /// flags with each member named by identifier looked up through `client`,
 /// with an empty `id` for Agent Stream to replace, checked as Agent Stream
-/// would check it.
+/// would check it. A team built from flags is also checked with its members
+/// as given before any of them is looked up, so a blank name or a member
+/// given twice stops the command before the token is sent.
 async fn create_body(
     client: Option<&GatewayClient>,
     args: CreateArgs,
@@ -837,14 +839,18 @@ async fn create_body(
         Some(file) => read_json(&file)?,
         None => {
             let name = args.name.unwrap_or_default();
+            let mut team = json!({ "name": name, "members": args.member });
+            if let Some(description) = args.description {
+                team["description"] = Value::String(description);
+            }
+            // The team is checked with the members as given first, so one
+            // Agent Stream would refuse stops before a lookup sends the token.
+            check_team(&team, None)?;
             let mut members = Vec::new();
             for reference in &args.member {
                 members.push(Value::String(resolve_member(client, reference).await?));
             }
-            let mut team = json!({ "name": name, "members": members });
-            if let Some(description) = args.description {
-                team["description"] = Value::String(description);
-            }
+            team["members"] = Value::Array(members);
             team
         }
     };
@@ -1185,6 +1191,34 @@ mod tests {
                 run_teams(&["teams", "create", "--file", file.path().to_str().unwrap()], vec![]).await;
             assert!(error_text(result).contains(expected), "{document}");
             assert!(start_lines(&requests).is_empty(), "{document}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_checks_the_team_from_flags_before_a_member_lookup_sends_the_token() {
+        for (words, expected) in [
+            (
+                ["teams", "create", "--name", " ", "--member", "email:ada@example.com"].as_slice(),
+                "`name` that is not blank",
+            ),
+            (
+                [
+                    "teams",
+                    "create",
+                    "--name",
+                    "R",
+                    "--member",
+                    "email:ada@example.com",
+                    "--member",
+                    "email:ada@example.com",
+                ]
+                .as_slice(),
+                "twice",
+            ),
+        ] {
+            let (result, requests) = run_teams(words, vec![MEMBERS_OK]).await;
+            assert!(error_text(result).contains(expected), "{words:?}");
+            assert!(start_lines(&requests).is_empty(), "{words:?}");
         }
     }
 

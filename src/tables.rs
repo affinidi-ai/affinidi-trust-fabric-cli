@@ -443,7 +443,7 @@ pub static API_KEYS: Layout = Layout {
 };
 
 pub static CONNECTION_SETTINGS: Layout = Layout {
-    empty: "No gateway connections yet.",
+    empty: "No Agent Gateway connections yet.",
     columns: &[whole("NAME", &["name"]), whole("HOST", &["host"]), col("CURRENT", &["current"])],
 };
 

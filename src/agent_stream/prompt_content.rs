@@ -37,6 +37,16 @@ const SIGNED_VC: &str = "signed_vc";
 /// Where prompt content sits in a drift run: each replayed sample's input and
 /// output, and its error, which carries the pipeline's error text and can
 /// quote the prompt (a guard's rejection, a provider's message).
+///
+/// The run's own `failure_reason` is shown: Agent Stream builds it only from
+/// its own fixed messages, such as `all 3 replayed sessions failed`, a cost
+/// or usage cap with the scope or member it names, or `not metered: <code>`,
+/// and never from a session's or a provider's error text. Checked against
+/// `affinidi-ai/agent-stream` at commit `a043a77`, in
+/// `src/drift/runner.rs` (`failure_reason`, `cost_stop_reason`,
+/// `limit_stop_reason`, and the budget refusal) and
+/// `src/drift/eval_state.rs` (`apply_outcome`). If Agent Stream ever copies
+/// a sample's error into it, add it here.
 const RUN_FIELDS: &[&[&str]] = &[&["samples", "*", "input"], &["samples", "*", "output"], &["samples", "*", "error"]];
 
 /// Which kind of item holds the prompt content.
@@ -97,7 +107,15 @@ fn mask_path(
                 .iter_mut()
                 .map(|item| mask_path(item, rest, placeholder))
                 .sum(),
-            _ => 0,
+            Value::Null => 0,
+            Value::String(text) if text == placeholder => 0,
+            // Agent Stream always sends a list here; anything else is hidden
+            // whole, once. A list item that isn't an object is left as is,
+            // because Agent Stream sends only objects in these lists.
+            other => {
+                *other = json!(placeholder);
+                1
+            }
         };
     }
     let Some(child) = value
@@ -193,5 +211,20 @@ mod tests {
         assert_eq!(run["samples"][0]["input"], json!(LIST_MASKED_VALUE));
         assert_eq!(run["samples"][1]["output"], Value::Null);
         assert_eq!(run["samples"][0]["passed"], json!(true));
+    }
+
+    #[test]
+    fn test_mask_hides_a_list_field_that_is_not_a_list_whole() {
+        let mut record = json!({"record": {
+            "stages": {"judge": {"input": "my card is 4111"}},
+            "attachments": "passport.png"
+        }});
+        assert_eq!(count(&record, Item::GovernanceRecord), 2);
+        assert_eq!(mask(&mut record, Item::GovernanceRecord, MASKED_VALUE), 2);
+        assert_eq!(record["record"]["stages"], json!(MASKED_VALUE));
+        assert_eq!(record["record"]["attachments"], json!(MASKED_VALUE));
+        let mut run = json!({"samples": {"input": "hi"}});
+        assert_eq!(mask(&mut run, Item::DriftRun, LIST_MASKED_VALUE), 1);
+        assert_eq!(run["samples"], json!(LIST_MASKED_VALUE));
     }
 }

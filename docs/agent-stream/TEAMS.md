@@ -49,7 +49,7 @@ fabric agent-stream members list
 fabric agent-stream members get 6f1c2d3e-0000-4000-8000-000000000001
 ```
 
-- Agent Stream leaves deleted members out of `list`. `get` still returns one, with `status` set to `deleted`, because Agent Stream keeps it for its usage history.
+- Agent Stream leaves deleted members out of `list`. `get` still returns one, with `status` set to `deleted`, because Agent Stream keeps its record so usage already counted against it still resolves; its usage metrics are deleted with it.
 - `--output json` prints the whole members, limits included.
 
 ### Create a member

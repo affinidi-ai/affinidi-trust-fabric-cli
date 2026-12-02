@@ -562,7 +562,11 @@ async fn verify(
         Some(surface) => (vec![surface], true),
         None => {
             // A list this CLI can't read fails the command, so it never
-            // reports success for surfaces it did not check.
+            // reports success for surfaces it did not check. Agent Stream
+            // answers with every surface the caller may read in one list,
+            // with no paging or cap (`surfaces` and `visible_surfaces` in
+            // `src/identity/handlers/governance.rs` of
+            // `affinidi-ai/agent-stream` at commit `a043a77`).
             let listed = read(client, SURFACES_PATH).await?;
             let Some(listed) = listed.as_array() else {
                 bail!("Agent Stream answered the governance surfaces list with something other than a list");

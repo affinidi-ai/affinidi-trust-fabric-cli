@@ -793,6 +793,40 @@ fn looks_like_a_credential_key(key: &str) -> bool {
                 .is_some_and(|qualifier| NON_SECRET_KEY_QUALIFIERS.contains(&qualifier.as_str())))
 }
 
+/// Whether `value` under `key` may hold a credential, by the key and value
+/// rules the masking above uses: a string, number, object, or list under a
+/// key that ends in one of [`INTEGRATION_CREDENTIAL_KEY_ENDINGS`], such as
+/// `api_key` or `token`, or that [`looks_like_a_credential_key`] counts,
+/// such as `key2` or `HMACKey`, apart from a number or a string under a
+/// count such as `max_tokens` ([`is_count_key`]), which a catalog's
+/// `param_aliases` and `required_params` use; or, under any key, a string that
+/// [`is_secret_text`] counts. Null and a boolean hold none. Unlike the
+/// integration masking, a bare `url` key does not count.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn may_hold_a_credential(
+    key: &str,
+    value: &Value,
+) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let names_one = INTEGRATION_CREDENTIAL_KEY_ENDINGS
+        .iter()
+        .any(|ending| lower.ends_with(ending))
+        || looks_like_a_credential_key(key);
+    match value {
+        Value::Null | Value::Bool(_) => false,
+        Value::Number(_) => names_one && !is_count_key(key),
+        Value::String(text) => (names_one && !is_count_key(key)) || is_secret_text(text),
+        Value::Array(_) | Value::Object(_) => names_one,
+    }
+}
+
+/// Whether `text` holds a credential whatever key it sits under, as
+/// [`is_secret_text`] decides.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn is_credential_text(text: &str) -> bool {
+    is_secret_text(text)
+}
+
 pub(crate) fn is_integration_credential_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     INTEGRATION_CREDENTIAL_HEADER_PARTS

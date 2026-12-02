@@ -872,9 +872,15 @@ fn agent_stream_unauthorized(
 
 /// The `error` both products answer an `identities transfer` with, as a 401,
 /// when the `current_owner_authorization` in the request body does not prove
-/// control of the identity's current key. It is the only 401 that carries this
-/// text: the one for a rejected access or session token has an empty body on
-/// both products.
+/// control of the identity's current key: `transfer_ownership` in
+/// `src/identity/didwebvh/handlers.rs`, checked against
+/// `affinidi-ai/agent-stream` at commit `a043a77` and `agent-gateway` at
+/// commit `be6967d1`. Both write `last_transfer` into the identity's
+/// `metadata` there, which `identities get` returns. A 401 with this text is
+/// read as a rejected proof only on the transfer route (see
+/// [`product_error`]), so the same text on any other route is an ordinary
+/// 401. If either product rewords it, a rejected proof reads as a rejected
+/// token again.
 const TRANSFER_PROOF_REJECTED: &str = "Current owner authorization rejected";
 
 /// What a [`TRANSFER_PROOF_REJECTED`] answer means: the proof in the request
