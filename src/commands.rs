@@ -11,13 +11,14 @@ use serde_json::{Value, json};
 
 use crate::{
     client::{
-        GatewayClient, id_from_response, pretty_json_for_terminal, response_status, sanitize_for_terminal,
-        sanitize_multiline, sanitize_whole,
+        GatewayClient, TERMS_ACCEPTANCE_REQUIRED, id_from_response, pretty_json_for_terminal, response_code,
+        response_status, sanitize_for_terminal, sanitize_multiline, sanitize_whole,
     },
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
-    product::{self, Product},
+    integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
+    product::{self, Given, Product},
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
     tool_gate_preview::{self, Conditions, Gating, Preview, ToolPreview, Verdict},
@@ -27,7 +28,7 @@ use crate::{
 const PAT_TOKEN_PREFIX: &str = product::AGENT_GATEWAY_PAT_PREFIX;
 
 /// Connection name `login` saves under when --connection is not supplied.
-const DEFAULT_CONNECTION: &str = "default";
+pub(crate) const DEFAULT_CONNECTION: &str = "default";
 
 #[derive(Debug, Parser)]
 #[command(name = "fabric", version, about = "Manage Affinidi appliances", args_override_self = true)]
@@ -45,12 +46,12 @@ enum Appliance {
     /// Manage Affinidi Agent Stream.
     #[cfg(feature = "agent-stream")]
     #[command(name = "agent-stream")]
-    AgentStream(crate::agent_stream::AgentStreamArgs),
+    AgentStream(Box<crate::agent_stream::AgentStreamArgs>),
 }
 
 #[derive(Debug, Args)]
 struct AgentGatewayArgs {
-    /// Named gateway connection. On `login` this names the connection being
+    /// Named Agent Gateway connection. On `login` this names the connection being
     /// saved; on commands that talk to a gateway it selects which saved
     /// connection to use.
     #[arg(short, long, global = true, env = "FABRIC_CONNECTION")]
@@ -120,67 +121,169 @@ impl Cli {
         }
     }
 
-    /// Whether this is `fabric agent-gateway shell`, the one command that opens
-    /// the interactive shell.
+    /// The Agent Stream arguments of a command line that tests parsed for
+    /// Agent Stream.
+    #[cfg(all(test, feature = "agent-stream"))]
+    pub(crate) fn into_agent_stream(self) -> crate::agent_stream::AgentStreamArgs {
+        match self.appliance {
+            Appliance::AgentStream(args) => *args,
+            Appliance::AgentGateway(_) => panic!("the test parsed an Agent Gateway command"),
+        }
+    }
+
+    /// Whether this is the `shell` command of an appliance, which opens the
+    /// interactive shell.
     pub fn is_interactive(&self) -> bool {
-        matches!(
-            self.agent_gateway_args()
-                .map(|gateway| &gateway.command),
-            Some(Command::Shell)
-        )
+        match &self.appliance {
+            Appliance::AgentGateway(gateway) => matches!(gateway.command, Command::Shell),
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(stream) => stream.is_shell(),
+        }
+    }
+
+    /// What the interactive shell opened by this command shows: its banner,
+    /// prompt and token prompt name the appliance the shell runs commands on.
+    pub fn shell_text(&self) -> &'static ShellText {
+        match &self.appliance {
+            Appliance::AgentGateway(_) => &GATEWAY_SHELL_TEXT,
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(_) => &crate::agent_stream::SHELL_TEXT,
+        }
     }
 
     /// Arguments every line typed in the interactive shell is parsed after:
-    /// `fabric agent-gateway`, the one appliance with a shell, plus the global
-    /// flags the shell was started with.
+    /// the appliance the shell was opened for, `fabric agent-gateway` or
+    /// `fabric agent-stream`, plus the global flags the shell was started with.
     pub fn interactive_prefix(&self) -> Vec<String> {
-        let mut args = vec!["fabric".to_owned(), "agent-gateway".to_owned()];
+        #[cfg(feature = "agent-stream")]
+        if let Appliance::AgentStream(stream) = &self.appliance {
+            return stream.interactive_prefix();
+        }
         let Some(gateway) = self.agent_gateway_args() else {
-            return args;
+            return vec!["fabric".to_owned(), "agent-gateway".to_owned()];
         };
-        if let Some(connection) = &gateway.connection {
-            args.extend(["--connection".to_owned(), connection.clone()]);
-        }
-        if let Some(host) = &gateway.host {
-            args.extend(["--host".to_owned(), host.clone()]);
-        }
-        if let Some(token) = &gateway.token {
-            args.extend(["--token".to_owned(), token.clone()]);
-        }
-        if gateway.allow_http {
-            args.push("--allow-http".to_owned());
-        }
-        if gateway.allow_host_override {
-            args.push("--allow-host-override".to_owned());
-        }
-        args.extend([
-            "--output".to_owned(),
-            gateway
-                .output
-                .as_str()
-                .to_owned(),
-        ]);
-        args
-    }
-
-    pub fn login_wants_paste_prompt(&self) -> bool {
-        matches!(
-            self.agent_gateway_args()
-                .map(|gateway| &gateway.command),
-            Some(Command::Login(args)) if args.paste && args.token.is_none() && !args.token_stdin
+        shell_prefix(
+            Product::AgentGateway,
+            ShellGlobals {
+                connection: gateway.connection.as_deref(),
+                host: gateway.host.as_deref(),
+                token: gateway.token.as_deref(),
+                flags: HostFlags {
+                    allow_http: gateway.allow_http,
+                    allow_host_override: gateway.allow_host_override,
+                },
+                output: gateway.output,
+            },
         )
     }
 
+    /// Whether this is `login --paste` with no token given, which the
+    /// interactive shell asks for at its own prompt.
+    pub fn login_wants_paste_prompt(&self) -> bool {
+        match &self.appliance {
+            Appliance::AgentGateway(gateway) => {
+                matches!(&gateway.command, Command::Login(args) if args.paste && args.token.is_none() && !args.token_stdin)
+            }
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(stream) => stream.login_wants_paste_prompt(),
+        }
+    }
+
+    /// Gives a `login` the token the interactive shell read for it.
     pub fn set_login_token(
         &mut self,
         token: String,
     ) {
-        if let Appliance::AgentGateway(gateway) = &mut self.appliance
-            && let Command::Login(args) = &mut gateway.command
-        {
-            args.token = Some(token);
+        match &mut self.appliance {
+            Appliance::AgentGateway(gateway) => {
+                if let Command::Login(args) = &mut gateway.command {
+                    args.token = Some(token);
+                }
+            }
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(stream) => stream.set_login_token(token),
         }
     }
+}
+
+/// What the interactive shell of one appliance shows, and how its `login`
+/// asks for a token on the terminal.
+pub struct ShellText {
+    /// The appliance the shell runs commands on.
+    pub product: Product,
+    /// The line printed when the shell opens.
+    pub banner: &'static str,
+    /// The prompt before every typed line.
+    pub prompt: &'static str,
+    /// The note for `shell` typed inside the shell.
+    pub already_open: &'static str,
+    /// The prompt for the token of `login --paste`, and of a `login` that
+    /// asks on the terminal.
+    pub paste_prompt: &'static str,
+    /// What messages about a token typed at [`Self::paste_prompt`] call it.
+    pub token_name: &'static str,
+}
+
+/// What the interactive shell shows when it was opened with
+/// `fabric agent-gateway shell`, and how `fabric agent-gateway login` asks for a token
+/// on the terminal.
+pub(crate) const GATEWAY_SHELL_TEXT: ShellText = ShellText {
+    product: Product::AgentGateway,
+    banner: "Fabric Agent Gateway interactive shell. Type `help` for commands; `exit` or `quit` to leave.",
+    prompt: "fabric agent-gateway> ",
+    already_open: "note: already in the interactive shell; type a command such as `surfaces list`",
+    paste_prompt: "Gateway bearer token: ",
+    token_name: "bearer token",
+};
+
+/// The global flags of an appliance that the interactive shell passes to
+/// every typed line.
+pub(crate) struct ShellGlobals<'a> {
+    pub(crate) connection: Option<&'a str>,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) token: Option<&'a str>,
+    pub(crate) flags: HostFlags,
+    pub(crate) output: Output,
+}
+
+/// Arguments every line typed in the interactive shell of `product` is parsed
+/// after: its command group, such as `fabric agent-gateway`, then the
+/// `globals` the shell was started with, each that was given, and `--output`.
+pub(crate) fn shell_prefix(
+    product: Product,
+    globals: ShellGlobals<'_>,
+) -> Vec<String> {
+    let mut args: Vec<String> = product
+        .command()
+        .split(' ')
+        .map(str::to_owned)
+        .collect();
+    if let Some(connection) = globals.connection {
+        args.extend(["--connection".to_owned(), connection.to_owned()]);
+    }
+    if let Some(host) = globals.host {
+        args.extend(["--host".to_owned(), host.to_owned()]);
+    }
+    if let Some(token) = globals.token {
+        args.extend(["--token".to_owned(), token.to_owned()]);
+    }
+    if globals.flags.allow_http {
+        args.push("--allow-http".to_owned());
+    }
+    if globals
+        .flags
+        .allow_host_override
+    {
+        args.push("--allow-host-override".to_owned());
+    }
+    args.extend([
+        "--output".to_owned(),
+        globals
+            .output
+            .as_str()
+            .to_owned(),
+    ]);
+    args
 }
 
 /// How a command that returns data prints it.
@@ -191,7 +294,7 @@ pub(crate) enum Output {
 }
 
 impl Output {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Json => "json",
             Self::Table => "table",
@@ -201,7 +304,7 @@ impl Output {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Authenticate and save a named gateway connection.
+    /// Authenticate and save a named Agent Gateway connection.
     ///
     /// Opens a browser for the gateway's passkey or SSO login and captures the
     /// token. Use --pat for a personal access token, or --paste, --token-stdin,
@@ -215,7 +318,7 @@ enum Command {
     /// See docs/AUTHENTICATION.md for details.
     #[command(after_long_help = LOGIN_EXAMPLES)]
     Login(LoginArgs),
-    /// Sign out and remove a saved gateway connection.
+    /// Sign out and remove a saved Agent Gateway connection.
     ///
     /// Removes the connection's name, host, and token from this machine.
     /// Without --connection it removes the current connection, and the first
@@ -696,7 +799,7 @@ struct LoginArgs {
 }
 
 #[derive(Debug, Subcommand)]
-enum ConfigCommand {
+pub(crate) enum ConfigCommand {
     /// List saved gateway profiles, with their hosts and which one is current.
     List,
     /// Select the default gateway profile.
@@ -798,7 +901,7 @@ impl RuntimeView {
 }
 
 #[derive(Debug, Subcommand)]
-enum SettingsCommand {
+pub(crate) enum SettingsCommand {
     /// Show the appliance-wide settings.
     ///
     /// The gateway blanks `prometheus_auth_password_hash` on every response,
@@ -827,7 +930,7 @@ enum SettingsCommand {
     #[command(after_long_help = SETTINGS_RESET_EXAMPLES)]
     Reset {
         /// Confirm the reset. Without it the command lists what it would
-        /// clear and sends nothing.
+        /// clear and sends neither the token nor the reset.
         #[arg(long)]
         force: bool,
     },
@@ -860,7 +963,7 @@ const SETTINGS_RESET_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway settings reset --force"#;
 
 #[derive(Debug, Subcommand)]
-enum UserSettingsCommand {
+pub(crate) enum UserSettingsCommand {
     /// Show this user's settings.
     ///
     /// Without --overrides this is the effective document — appliance defaults
@@ -922,7 +1025,7 @@ const USER_SETTINGS_RESET_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway user-settings set --file overrides.json"#;
 
 #[derive(Debug, Subcommand)]
-enum TermsCommand {
+pub(crate) enum TermsCommand {
     /// Show the Terms of Use definitions.
     Show,
     /// Show the terms that apply to this gateway.
@@ -971,7 +1074,7 @@ const TERMS_DRAFT_EXAMPLES: &str = r#"Examples:
     }"#;
 
 #[derive(Debug, Subcommand)]
-enum NotificationCommand {
+pub(crate) enum NotificationCommand {
     /// Manage the welcome notification sent to newly approved users.
     #[command(name = "welcome-template")]
     WelcomeTemplate {
@@ -999,7 +1102,7 @@ and fires any integration bound to the user.accessed event. Prints a
 confirmation line, or null with --output json."#;
 
 #[derive(Debug, Subcommand)]
-enum WelcomeTemplateCommand {
+pub(crate) enum WelcomeTemplateCommand {
     /// Show the welcome notification template.
     Show,
     /// Replace the welcome notification template from a JSON document.
@@ -1023,31 +1126,31 @@ const NOTIFICATIONS_WELCOME_TEMPLATE_SET_EXAMPLES: &str = r#"Examples:
       agent-gateway notifications welcome-template set --file -"#;
 
 #[derive(Debug, Args)]
-struct GuardedJsonFileArgs {
+pub(crate) struct GuardedJsonFileArgs {
     /// JSON request body. Use '-' to read from standard input.
     #[arg(short, long)]
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     /// Submit a document carrying fields a per-user update cannot store. A
     /// document carrying `feature_flags.terms` is still refused.
     #[arg(long)]
-    force: bool,
+    pub(crate) force: bool,
 }
 
 #[derive(Debug, Args)]
-struct SendWelcomeArgs {
+pub(crate) struct SendWelcomeArgs {
     /// Gateway user id of the recipient.
     #[arg(long)]
-    user_id: String,
+    pub(crate) user_id: String,
     /// Heading shown in the recipient's notification feed.
     #[arg(long)]
-    title: String,
+    pub(crate) title: String,
     /// Body of the notification.
     #[arg(long)]
-    message: String,
+    pub(crate) message: String,
 }
 
 #[derive(Debug, Subcommand)]
-enum CrudCommand {
+pub(crate) enum CrudCommand {
     /// List entities.
     List,
     /// Get an entity by ID.
@@ -1066,10 +1169,10 @@ enum CrudCommand {
 }
 
 #[derive(Debug, Args)]
-struct JsonFileArgs {
+pub(crate) struct JsonFileArgs {
     /// JSON request body. Use '-' to read from standard input.
     #[arg(short, long)]
-    file: PathBuf,
+    pub(crate) file: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1563,7 +1666,7 @@ struct FeaturePlacementArgs {
 }
 
 #[derive(Debug, Subcommand)]
-enum AccessTokenCommand {
+pub(crate) enum AccessTokenCommand {
     /// List personal access tokens.
     ///
     /// STATUS is REVOKED for a token that has been revoked or has expired, and
@@ -1653,7 +1756,7 @@ const TOKENS_ROTATE_EXAMPLES: &str = r#"Examples:
     PAT=$(fabric agent-gateway tokens rotate <token-id> --yes)"#;
 
 #[derive(Debug, Args)]
-struct AccessTokenRevokeArgs {
+pub(crate) struct AccessTokenRevokeArgs {
     /// ID of the personal access token to revoke.
     id: String,
     /// Skip the confirmation prompt. Required when running non-interactively.
@@ -1662,7 +1765,7 @@ struct AccessTokenRevokeArgs {
 }
 
 #[derive(Debug, Args)]
-struct AccessTokenRotateArgs {
+pub(crate) struct AccessTokenRotateArgs {
     /// ID of the personal access token to rotate.
     id: String,
     /// Skip the confirmation prompt. Required when running non-interactively.
@@ -1671,7 +1774,7 @@ struct AccessTokenRotateArgs {
 }
 
 #[derive(Debug, Args)]
-struct AccessTokenCreateArgs {
+pub(crate) struct AccessTokenCreateArgs {
     /// Token name. Required unless --file is given.
     #[arg(long, required_unless_present = "file")]
     name: Option<String>,
@@ -1727,7 +1830,7 @@ fn parse_required_header(raw: &str) -> Result<(String, String), String> {
 }
 
 #[derive(Debug, Subcommand)]
-enum PolicyCommand {
+pub(crate) enum PolicyCommand {
     /// List policy definitions.
     List,
     /// Get a policy definition by ID.
@@ -1814,29 +1917,57 @@ const POLICY_CREATE_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway surfaces add-feature "Sales Agent" policy \
       --policy-id allow-sales"#;
 
+/// The `policy_type` of a policy definition. Only the Agent Gateway types
+/// can be typed after `fabric agent-gateway policies create --policy-type`;
+/// the Agent Stream ones come from `fabric agent-stream policies create`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum PolicyType {
+pub(crate) enum PolicyType {
     Gateway,
     AgentSurface,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    Appliance,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    Llm,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    Ide,
+}
+
+impl PolicyType {
+    /// The value the policy definition routes store in `policy_type`.
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::AgentSurface => "agent_surface",
+            #[cfg(feature = "agent-stream")]
+            Self::Appliance => "appliance",
+            #[cfg(feature = "agent-stream")]
+            Self::Llm => "llm",
+            #[cfg(feature = "agent-stream")]
+            Self::Ide => "ide",
+        }
+    }
 }
 
 #[derive(Debug, Args)]
-struct ApiArgs {
+pub(crate) struct ApiArgs {
     /// HTTP method.
     #[arg(value_enum)]
-    method: ApiMethod,
+    pub(crate) method: ApiMethod,
     /// API path such as /v1/limits.
-    path: String,
+    pub(crate) path: String,
     /// Inline JSON request body.
     #[arg(long, conflicts_with = "file")]
-    data: Option<String>,
+    pub(crate) data: Option<String>,
     /// JSON request body file. Use '-' for standard input.
     #[arg(short, long)]
-    file: Option<PathBuf>,
+    pub(crate) file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum ApiMethod {
+pub(crate) enum ApiMethod {
     Get,
     Post,
     Put,
@@ -1905,21 +2036,27 @@ pub fn inline_secret_warnings(args: &[String]) -> Vec<String> {
 /// from environment variables, so a token set in a shell profile and a host set
 /// by a project's `.envrc` do not meet without a word. A token or host typed on
 /// the command line, or a host that comes from the saved connection, is the
-/// user's own choice and gets no note. `matches` is the parsed command line.
+/// user's own choice and gets no note. `matches` is the parsed command line,
+/// of either appliance; only Agent Gateway's `login` has a host and token of
+/// its own besides the global ones.
 pub fn env_token_and_host_note(matches: &ArgMatches) -> Option<String> {
-    let gateway = matches.subcommand_matches("agent-gateway")?;
-    let login = gateway.subcommand_matches("login");
+    let (appliance, login) = match matches.subcommand()? {
+        ("agent-gateway", gateway) => (gateway, gateway.subcommand_matches("login")),
+        #[cfg(feature = "agent-stream")]
+        ("agent-stream", stream) => (stream, None),
+        _ => return None,
+    };
     let source = |id: &str| {
         login
             .and_then(|login| login.value_source(id))
-            .or_else(|| gateway.value_source(id))
+            .or_else(|| appliance.value_source(id))
     };
     if source("token") != Some(ValueSource::EnvVariable) || source("host") != Some(ValueSource::EnvVariable) {
         return None;
     }
     let host = login
         .and_then(|login| login.get_one::<String>("host"))
-        .or_else(|| gateway.get_one::<String>("host"))?;
+        .or_else(|| appliance.get_one::<String>("host"))?;
     Some(format!(
         "note: sending the token from FABRIC_TOKEN to the host from FABRIC_HOST ({})",
         sanitize_for_terminal(host)
@@ -1944,15 +2081,17 @@ fn run_offline(cli: &AgentGatewayArgs) -> Option<Result<()>> {
 
 /// Runs one command, on the appliance it is addressed to. Both the one-shot
 /// CLI and the interactive shell print what this returns, so every gateway
-/// command's error passes through `add_terms_hint` here, and only here: the
-/// gateway's Terms gate can refuse any route, not only the terms ones.
+/// command's error passes through `add_terms_hint` here: the gateway's Terms
+/// gate can refuse any route, not only the terms ones. Agent Stream's Terms
+/// gate can refuse any route too, so `crate::agent_stream::dispatch` gives
+/// every Agent Stream command's error the same hint.
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.appliance {
         Appliance::AgentGateway(args) => dispatch(*args)
             .await
-            .map_err(add_terms_hint),
+            .map_err(|error| add_terms_hint(Product::AgentGateway, error)),
         #[cfg(feature = "agent-stream")]
-        Appliance::AgentStream(args) => crate::agent_stream::dispatch(args),
+        Appliance::AgentStream(args) => crate::agent_stream::dispatch(*args).await,
     }
 }
 
@@ -1994,7 +2133,9 @@ async fn dispatch_with(
             login(&mut config, credentials, connection, args, cli.allow_http).await
         }
         Command::Logout(args) => logout(&mut config, credentials, cli.connection.as_deref(), args.revoke_token).await,
-        Command::Config { command } => run_config(&mut config, credentials, command, cli.output),
+        Command::Config { command } => {
+            run_config(&mut config, credentials, command, &crate::config::config_path()?, cli.output)
+        }
         Command::Whoami => {
             whoami(
                 &config,
@@ -2038,120 +2179,907 @@ async fn dispatch_with(
                          {name} --host {host}`"
                     )
                 })?;
-            product::check_product(Product::AgentGateway, &host, Some(&token), cli.host.is_some()).await?;
+            match &command {
+                Command::AccessTokens { command } => command.refuse_without_terminal()?,
+                Command::ApiKeys { command } => command.refuse_without_terminal()?,
+                _ => {}
+            }
+            product::check_product(
+                Product::AgentGateway,
+                &host,
+                Some(&token),
+                Given {
+                    host: cli.host.is_some(),
+                    token: cli.token.is_some(),
+                },
+            )
+            .await?;
             let client = GatewayClient::new(host, token)?;
-            if let Command::AccessTokens { command } = command {
-                return run_access_tokens(&client, command, cli.output).await;
-            }
-            let command = match command {
-                Command::Surfaces { command } => Command::Surfaces {
-                    command: resolve_surface_command(&client, command).await?,
-                },
-                command => command,
-            };
-            if let Command::Surfaces {
-                command:
-                    SurfaceCommand::ToolGatePreview(ToolGatePreviewArgs {
-                        surface_id: Some(surface_id),
-                        tools,
-                        conditions,
-                        ..
-                    }),
-            } = &command
-            {
-                return preview_saved_surface(&client, surface_id, tools, conditions, cli.output).await;
-            }
-            let created = create_kind(&command);
-            let confirmation = delete_confirmation(&command).or_else(|| update_confirmation(&command));
-            let layout = list_layout(&command);
-            let scope = list_scope(&command);
-            let value = match command {
-                Command::Runtime { command } => run_runtime(&client, command).await?,
-                Command::Settings { command } => run_settings(&client, command).await?,
-                Command::UserSettings { command } => run_user_settings(&client, command).await?,
-                Command::Terms { command } => match run_terms(&client, command, cli.output).await? {
-                    Some(value) => value,
-                    None => return Ok(()),
-                },
-                Command::Notifications { command } => match run_notifications(&client, command, cli.output).await? {
-                    Some(value) => value,
-                    None => return Ok(()),
-                },
-                Command::Surfaces { command } => match run_surfaces(&client, command, cli.output).await? {
-                    Some(value) => value,
-                    None => return Ok(()),
-                },
-                Command::Connections { command } => run_crud(&client, "/v1/gateways", command).await?,
-                Command::ConnectionPoints { command } => run_crud(&client, "/v1/connection-points", command).await?,
-                Command::Policies { command } => run_policies(&client, command).await?,
-                Command::Issuers { command } => run_crud(&client, "/v1/issuers", command).await?,
-                Command::Authorities { command } => run_crud(&client, "/v1/authorities", command).await?,
-                Command::TrustRegistries { command } => run_crud(&client, "/v1/trust-registries", command).await?,
-                Command::Mediators { command } => run_crud(&client, "/v1/mediators", command).await?,
-                Command::McpProxies { command } => run_crud(&client, "/v1/mcp-proxies", command).await?,
-                Command::A2aProxies { command } => run_crud(&client, "/v1/a2a-proxies", command).await?,
-                Command::StsClients { command } => run_crud(&client, "/v1/sts/clients", command).await?,
-                // These four print their own output (the audit and payments
-                // tables, the metrics commands, and log files written to disk),
-                // so they finish here instead of returning a value to the
-                // shared printer.
-                Command::Audit { command } => return run_audit(&client, command, cli.output).await,
-                Command::Payments { command } => return run_payments(&client, command, cli.output).await,
-                Command::Metrics { command } => return run_metrics(&client, command, cli.output).await,
-                Command::Logs { command } => return run_logs(&client, command, cli.output).await,
-                Command::CredentialProviders { command } => {
-                    run_crud(&client, "/v1/credential-providers", command).await?
-                }
-                Command::Certificates { command, reveal } => {
-                    match run_certificates(&client, command, reveal, cli.output).await? {
-                        Some(value) => value,
-                        None => return Ok(()),
-                    }
-                }
-                Command::Secrets { command, reveal } => {
-                    match run_secrets(&client, command, reveal, cli.output).await? {
-                        Some(value) => value,
-                        None => return Ok(()),
-                    }
-                }
-                Command::DelegationVault { command } => match run_delegation_vault(&client, command, cli.output).await?
-                {
-                    Some(value) => value,
-                    None => return Ok(()),
-                },
-                Command::Integrations { command } => run_crud(&client, "/v1/integrations", command).await?,
-                Command::Users { command } => run_users(&client, command).await?,
-                Command::Identities { command } => run_identities(&client, command).await?,
-                // API keys print themselves, since create and rotate answer with
-                // a secret shown once, which goes alone to standard output while
-                // the confirmation goes to standard error.
-                Command::ApiKeys { command } => return run_api_keys(&client, command, cli.output).await,
-                Command::TenantOwnership { command } => run_tenant_ownership(&client, command).await?,
-                Command::JwtVerificationStrategies { command } => run_jwt_strategies(&client, command).await?,
-                Command::Api(args) => run_api(&client, args).await?,
-                Command::AccessTokens { .. }
-                | Command::Login(_)
-                | Command::Logout(_)
-                | Command::Config { .. }
-                | Command::Whoami
-                | Command::Shell => unreachable!(),
-            };
-            match confirmation {
-                Some(confirmation) => print_outcome(&value, cli.output, &confirmation),
-                None => match layout {
-                    Some(layout) => print_list(&value, cli.output, layout, scope),
-                    None => print_created_or_value(&value, cli.output, created),
-                },
-            }
+            run_and_print(&client, command, cli.output).await
         }
+    }
+}
+
+/// A command of a group Agent Gateway and Agent Stream share, which `fabric
+/// agent-stream` runs through [`run_shared`] so that it prints the same tables
+/// and confirmation lines as on Agent Gateway. Every variant but
+/// `TenantOwnership` maps onto an Agent Gateway [`Command`] and runs through
+/// [`run_and_print`]; `TenantOwnership` runs through [`run_ownership_change`],
+/// which the Agent Gateway command ends in too. A variant with `ask_first`
+/// holds a delete, revoke, deactivate, transfer, or key rotation that must be
+/// confirmed at a prompt first: on Agent Stream it asks unless --yes is given, while the
+/// Agent Gateway command of the same name never asks and never comes here.
+#[cfg(feature = "agent-stream")]
+pub(crate) enum SharedCommand {
+    Secrets {
+        command: SecretCommand,
+        reveal: bool,
+        ask_first: bool,
+    },
+    Users {
+        command: UserCommand,
+        ask_first: bool,
+    },
+    /// `ask_first` is set for a deactivate, a transfer, or a key rotation
+    /// that must be confirmed at a prompt first.
+    Identities {
+        command: IdentityCommand,
+        ask_first: bool,
+    },
+    ApiKeys(ApiKeyCommand),
+    Policies {
+        command: PolicyCommand,
+        ask_first: bool,
+    },
+    /// `ask_first` is set for a delete that must be confirmed at a prompt
+    /// first. Agent Stream's `connections delete` asks unless --yes is given;
+    /// Agent Gateway's `connections delete` never asks and never comes here.
+    Connections {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    ConnectionPoints {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    Mediators {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    Settings(SettingsCommand),
+    UserSettings(UserSettingsCommand),
+    /// `ask_first` is set for a deactivate that must be confirmed at a prompt
+    /// first.
+    Terms {
+        command: TermsCommand,
+        ask_first: bool,
+    },
+    Notifications(NotificationCommand),
+    /// Agent Stream tracks ownership for other resource kinds than Agent
+    /// Gateway, so the kind arrives as its path name rather than as an
+    /// [`OwnershipKind`].
+    TenantOwnership(OwnershipChange),
+    /// Agent Stream never returns a certificate's private key, so there is
+    /// nothing to reveal: a key that appears anyway is removed, with a note.
+    Certificates {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    CredentialProviders {
+        command: CrudCommand,
+        ask_first: bool,
+    },
+    JwtVerificationStrategies {
+        command: JwtStrategyCommand,
+        ask_first: bool,
+    },
+    DelegationVault {
+        command: DelegationVaultCommand,
+        ask_first: bool,
+    },
+    /// Agent Stream answers integrations in its own model, so a
+    /// secret-looking `configuration` value that appears is hidden, with a
+    /// note.
+    Integrations {
+        command: SharedIntegrationCommand,
+        ask_first: bool,
+    },
+    Audit(AuditCommand),
+    Metrics(MetricsCommand),
+    Logs(LogsCommand),
+}
+
+/// Runs one shared command on the appliance behind `client` and prints its
+/// answer as the Agent Gateway command of the same name does. A delete,
+/// revoke, deactivate, transfer, or key rotation with `ask_first` set is
+/// first confirmed at the terminal, as [`run_shared_with`] describes.
+#[cfg(feature = "agent-stream")]
+pub(crate) async fn run_shared(
+    client: &GatewayClient,
+    command: SharedCommand,
+    output: Output,
+) -> Result<()> {
+    run_shared_with(client, command, output, &mut AtTheTerminal).await
+}
+
+/// [`run_shared`], with the confirmation prompt answered by `prompter`. A
+/// delete, revoke, deactivate, transfer, or key rotation with `ask_first`
+/// set first asks a question naming what it acts on and the host, and when
+/// the answer is not yes it reports an `Aborted.` line and sends nothing that
+/// changes it. A `revoke-user` question says how many grants the grant list shows for the user hash, and when it
+/// shows none, asks whether to revoke anyway. Only `secrets` takes
+/// a document that --reveal could have unmasked, so in every other group a
+/// document still carrying a masked placeholder is refused with
+/// [`without_reveal_hint`]'s wording, which names no flag.
+#[cfg(feature = "agent-stream")]
+pub(crate) async fn run_shared_with(
+    client: &GatewayClient,
+    command: SharedCommand,
+    output: Output,
+    prompter: &mut impl Prompter,
+) -> Result<()> {
+    let offers_reveal = matches!(command, SharedCommand::Secrets { .. });
+    let result = run_shared_command(client, command, output, prompter).await;
+    result.map_err(|error| {
+        if offers_reveal {
+            error
+        } else {
+            without_reveal_hint(error)
+        }
+    })
+}
+
+/// Where the confirmation of a command that asks first is answered: a shared
+/// command run through `run_shared_with`, or a Stream-only delete run through
+/// its group's `run_with`.
+#[cfg(feature = "agent-stream")]
+pub(crate) trait Prompter {
+    /// Asks the question `question` builds and returns whether the answer is
+    /// yes. `verb` and `id` name the action in a refusal.
+    async fn ask(
+        &mut self,
+        verb: &str,
+        id: &str,
+        question: impl std::future::Future<Output = String>,
+    ) -> Result<bool>;
+
+    /// Reports, in `line`, that the action was not taken because the answer
+    /// was not yes.
+    fn aborted(
+        &mut self,
+        line: &str,
+    );
+}
+
+/// The [`Prompter`] of a real run: it asks on standard error, reads the answer
+/// from a terminal through [`confirm_action`], and prints the line saying the
+/// action was not taken on standard output.
+#[cfg(feature = "agent-stream")]
+pub(crate) struct AtTheTerminal;
+
+#[cfg(feature = "agent-stream")]
+impl Prompter for AtTheTerminal {
+    async fn ask(
+        &mut self,
+        verb: &str,
+        id: &str,
+        question: impl std::future::Future<Output = String>,
+    ) -> Result<bool> {
+        confirm_action(verb, id, question).await
+    }
+
+    fn aborted(
+        &mut self,
+        line: &str,
+    ) {
+        println!("{line}");
+    }
+}
+
+/// Asks `prompter` the question `question` builds, unless `yes` is set, and
+/// reports the `aborted` line when the answer is not yes. Returns whether the
+/// action goes ahead. `verb` and `id` name the action in a refusal.
+#[cfg(feature = "agent-stream")]
+pub(crate) async fn ask_first(
+    prompter: &mut impl Prompter,
+    yes: bool,
+    verb: &str,
+    id: &str,
+    question: impl std::future::Future<Output = String>,
+    aborted: &str,
+) -> Result<bool> {
+    if yes
+        || prompter
+            .ask(verb, id, question)
+            .await?
+    {
+        return Ok(true);
+    }
+    prompter.aborted(aborted);
+    Ok(false)
+}
+
+/// What a shared command that asks first is about to do: the `verb` and `id`
+/// a refusal names, the `action` its question starts with, the `target` the
+/// question describes, where an identity transfer sends the identity, the
+/// `warning` that follows the question, if any, and the `aborted` line
+/// reported when the answer is no.
+#[cfg(feature = "agent-stream")]
+struct Confirmation<'a> {
+    verb: &'static str,
+    id: &'a str,
+    action: &'static str,
+    target: Target,
+    new_controller: Option<String>,
+    warning: Option<&'static str>,
+    aborted: String,
+}
+
+/// What the question of a [`Confirmation`] shows beside the id and host.
+#[cfg(feature = "agent-stream")]
+enum Target {
+    /// One entity, whose name the question reads from this path.
+    Entity(String),
+    /// One entity, whose name the question reads from its entry in the list
+    /// at `path`, the one with the id in one of `id_fields`, for an entity
+    /// whose own route answers with content the question must not fetch, such
+    /// as a secret's value or an identity's key pair, or reports the read, as
+    /// Agent Stream's user route sends a `user.accessed` integration event.
+    /// The list is the answer itself, or its `wrapper` field when it has one.
+    Listed { path: &'static str, id_fields: &'static [&'static str], wrapper: Option<&'static str> },
+    /// The appliance itself: the question names the host only.
+    Appliance,
+    /// Every grant of a user hash, with how many there are once
+    /// [`Confirmation::with_grant_count`] has counted them, or `None` when
+    /// the grant list could not be read.
+    UserGrants { count: Option<usize> },
+}
+
+#[cfg(feature = "agent-stream")]
+impl<'a> Confirmation<'a> {
+    /// A confirmation with no transfer destination and no warning.
+    fn new(
+        verb: &'static str,
+        id: &'a str,
+        action: &'static str,
+        target: Target,
+        aborted: String,
+    ) -> Self {
+        Self {
+            verb,
+            id,
+            action,
+            target,
+            new_controller: None,
+            warning: None,
+            aborted,
+        }
+    }
+
+    /// The confirmation of a delete of the entity at `path`, whose question
+    /// starts with `action` and whose `Aborted.` line names it as `what`.
+    fn delete(
+        id: &'a str,
+        action: &'static str,
+        what: &str,
+        path: String,
+    ) -> Self {
+        Self::delete_of(id, action, what, Target::Entity(path))
+    }
+
+    /// [`Self::delete`] for an entity the question names through `target`.
+    fn delete_of(
+        id: &'a str,
+        action: &'static str,
+        what: &str,
+        target: Target,
+    ) -> Self {
+        Self::new("delete", id, action, target, format!("Aborted. {what} '{}' was not deleted.", sanitize_whole(id)))
+    }
+
+    /// The confirmation of an identity action that cannot be undone, such as
+    /// a deactivate or a transfer: `verb` names it in a refusal and in the
+    /// `Aborted.` line, as its past participle `done`.
+    fn identity(
+        id: &'a str,
+        verb: &'static str,
+        action: &'static str,
+        done: &str,
+    ) -> Self {
+        let target = Target::Listed {
+            path: IDENTITIES_PATH,
+            id_fields: &["id"],
+            wrapper: Some("identities"),
+        };
+        Self {
+            warning: Some("This cannot be undone."),
+            ..Self::new(verb, id, action, target, format!("Aborted. Identity '{}' was not {done}.", sanitize_whole(id)))
+        }
+    }
+
+    /// The confirmation of an identity key rotation, which warns that the old
+    /// key stops working at once.
+    fn key_rotation(id: &'a str) -> Self {
+        Self {
+            warning: Some("The old key stops working at once, and this cannot be undone."),
+            aborted: format!("Aborted. The keys of identity '{}' were not rotated.", sanitize_whole(id)),
+            ..Self::identity(id, "rotate the keys of", "Rotate the signing keys of identity", "rotated")
+        }
+    }
+
+    /// This confirmation, with a revoke-user's grants counted from the grant
+    /// list: those whose `user_identity_hash` is the hash given. The count
+    /// stays unknown when the grant list can't be read, for example without
+    /// delegation_vault.view, or the answer is not a JSON array, and the
+    /// question then names every grant of the hash. Any other confirmation
+    /// comes back as it is.
+    async fn with_grant_count(
+        mut self,
+        client: &GatewayClient,
+    ) -> Self {
+        if let Target::UserGrants { count } = &mut self.target {
+            *count = count_user_grants(client, self.id).await;
+        }
+        self
+    }
+
+    /// This confirmation, naming `transfer` as the document of the identity
+    /// transfer it asks about, whose `new_controller` the question then names.
+    fn with_transfer(
+        mut self,
+        transfer: Option<&IdentityTransfer>,
+    ) -> Self {
+        self.new_controller = transfer.map(|transfer| sanitize_whole(&transfer.new_controller));
+        self
+    }
+
+    /// The question asked at the prompt, naming the target and the host, and
+    /// followed by the warning, if any. When the grant list shows no grant of
+    /// the user hash, the question still offers the revoke, since the revoke
+    /// itself decides what is removed.
+    async fn question(
+        &self,
+        client: &GatewayClient,
+    ) -> String {
+        let question = self
+            .bare_question(client)
+            .await;
+        match self.warning {
+            Some(warning) => format!("{question} {warning}"),
+            None => question,
+        }
+    }
+
+    async fn bare_question(
+        &self,
+        client: &GatewayClient,
+    ) -> String {
+        let host = sanitize_for_terminal(client.host());
+        let id = sanitize_whole(self.id);
+        let target = match &self.target {
+            Target::Entity(path) => describe_target(client, path, self.id).await,
+            Target::Listed { path, id_fields, wrapper } => {
+                describe_listed(client, path, id_fields, *wrapper, self.id).await
+            }
+            Target::Appliance => format!("on {host}"),
+            Target::UserGrants { count } => return self.grants_question(*count, &id, &host),
+        };
+        // Every target names where a transfer goes, so a question can't leave
+        // the destination out because of the target it reads the name from.
+        let to = self
+            .new_controller
+            .as_deref()
+            .map(|controller| format!(" to {controller}"))
+            .unwrap_or_default();
+        format!("{} {target}{to}?", self.action)
+    }
+
+    /// The question of a revoke-user: the user hash, and how many of its
+    /// grants the grant list shows when it could be read.
+    fn grants_question(
+        &self,
+        count: Option<usize>,
+        id: &str,
+        host: &str,
+    ) -> String {
+        match count {
+            Some(0) => {
+                format!("The grant list shows no grants of user hash {id} on {host}. Revoke anyway?")
+            }
+            Some(1) => format!("Revoke 1 grant of user hash {id} on {host}?"),
+            Some(count) => format!("Revoke {count} grants of user hash {id} on {host}?"),
+            None => format!("{} {id} on {host}?", self.action),
+        }
+    }
+}
+
+/// How many grants in the grant list carry `user_hash` as their
+/// `user_identity_hash`, or `None` when the list cannot be read or is not a
+/// JSON array.
+#[cfg(feature = "agent-stream")]
+async fn count_user_grants(
+    client: &GatewayClient,
+    user_hash: &str,
+) -> Option<usize> {
+    let grants = client
+        .request(Method::GET, DELEGATION_VAULT_PATH, None)
+        .await
+        .ok()?;
+    Some(
+        grants
+            .as_array()?
+            .iter()
+            .filter(|grant| string_field(grant, "user_identity_hash") == Some(user_hash))
+            .count(),
+    )
+}
+
+#[cfg(feature = "agent-stream")]
+impl SharedCommand {
+    /// What this command asks before it runs, or `None` when it runs at once:
+    /// a delete, revoke, deactivate, transfer, or key rotation with
+    /// `ask_first` set.
+    fn confirmation(&self) -> Option<Confirmation<'_>> {
+        match self {
+            Self::Policies {
+                command: PolicyCommand::Delete { policy_id },
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                policy_id,
+                "Delete policy",
+                "Policy",
+                entity_path("/v1/policy-definitions", policy_id),
+            )),
+            Self::Connections {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                id,
+                "Delete Trust Fabric connection",
+                "Trust Fabric connection",
+                entity_path("/v1/gateways", id),
+            )),
+            Self::Certificates {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => {
+                Some(Confirmation::delete(id, "Delete certificate", "Certificate", entity_path(CERTIFICATES_PATH, id)))
+            }
+            Self::CredentialProviders {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                id,
+                "Delete credential provider",
+                "Credential provider",
+                entity_path(CREDENTIAL_PROVIDERS_PATH, id),
+            )),
+            Self::JwtVerificationStrategies {
+                command: JwtStrategyCommand::Crud(CrudCommand::Delete { id }),
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                id,
+                "Delete JWT verification strategy",
+                "JWT verification strategy",
+                entity_path(JWT_STRATEGIES_PATH, id),
+            )),
+            Self::Integrations {
+                command: SharedIntegrationCommand::Crud(CrudCommand::Delete { id }),
+                ask_first: true,
+            } => {
+                Some(Confirmation::delete(id, "Delete integration", "Integration", entity_path(INTEGRATIONS_PATH, id)))
+            }
+            Self::DelegationVault {
+                command: DelegationVaultCommand::Revoke { id },
+                ask_first: true,
+            } => Some(Confirmation::new(
+                "revoke",
+                id,
+                "Revoke grant",
+                Target::Entity(encoded_path(DELEGATION_VAULT_PATH, id)),
+                format!("Aborted. Grant '{}' was not revoked.", sanitize_whole(id)),
+            )),
+            Self::DelegationVault {
+                command: DelegationVaultCommand::RevokeUser { user_hash },
+                ask_first: true,
+            } => Some(Confirmation::new(
+                "revoke",
+                user_hash,
+                "Revoke every grant of user hash",
+                Target::UserGrants { count: None },
+                format!("Aborted. The grants of user hash '{}' were not revoked.", sanitize_whole(user_hash)),
+            )),
+            Self::Secrets {
+                command: SecretCommand::Delete { secret },
+                ask_first: true,
+                ..
+            } => Some(Confirmation::delete_of(
+                secret,
+                "Delete secret",
+                "Secret",
+                Target::Listed {
+                    path: SECRETS_PATH,
+                    id_fields: &["id"],
+                    wrapper: None,
+                },
+            )),
+            Self::Users {
+                command: UserCommand::Delete { user_id },
+                ask_first: true,
+            } => Some(Confirmation::delete_of(
+                user_id,
+                "Delete user",
+                "User",
+                Target::Listed {
+                    path: USERS_PATH,
+                    id_fields: &["user_id", "id"],
+                    wrapper: None,
+                },
+            )),
+            Self::ConnectionPoints {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(
+                id,
+                "Delete connection point",
+                "Connection point",
+                entity_path(CONNECTION_POINTS_PATH, id),
+            )),
+            Self::Mediators {
+                command: CrudCommand::Delete { id },
+                ask_first: true,
+            } => Some(Confirmation::delete(id, "Delete mediator", "Mediator", entity_path(MEDIATORS_PATH, id))),
+            Self::Identities {
+                command: IdentityCommand::Deactivate { id },
+                ask_first: true,
+            } => Some(Confirmation::identity(id, "deactivate", "Deactivate identity", "deactivated")),
+            Self::Identities {
+                command: IdentityCommand::Transfer { id, .. },
+                ask_first: true,
+            } => Some(Confirmation::identity(id, "transfer", "Transfer identity", "transferred")),
+            Self::Identities {
+                command: IdentityCommand::RotateKeys { id, .. },
+                ask_first: true,
+            } => Some(Confirmation::key_rotation(id)),
+            Self::Terms {
+                command: TermsCommand::Deactivate,
+                ask_first: true,
+            } => Some(Confirmation::new(
+                "deactivate",
+                "customer Terms of Use",
+                "Deactivate the published customer Terms of Use",
+                Target::Appliance,
+                "Aborted. The customer Terms of Use were not deactivated.".to_owned(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The document of an `identities transfer` that asks first, read and
+    /// checked before the question so the question can name where the
+    /// identity goes, and a missing file or a document without a
+    /// `new_controller` is refused before anyone answers it. The document is
+    /// what is then sent, so `--file -` is read once. `None` for every other
+    /// command.
+    fn transfer_to_confirm(&self) -> Result<Option<IdentityTransfer>> {
+        let Self::Identities {
+            command: IdentityCommand::Transfer { id, file },
+            ask_first: true,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let document = read_json(file)?;
+        let Some(new_controller) = document
+            .get("new_controller")
+            .and_then(Value::as_str)
+            .filter(|controller| !controller.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            bail!("the --file document has no `new_controller`, the DID the identity is transferred to");
+        };
+        Ok(Some(IdentityTransfer {
+            id: id.clone(),
+            new_controller,
+            document,
+        }))
+    }
+
+    /// This command, with the secret of a `secrets delete` that asks first
+    /// given by the id [`resolve_id`] finds for the id, secret_id or name
+    /// typed, so the question names the secret that is deleted, and an unknown
+    /// or ambiguous reference is refused before anything is asked. Every other
+    /// command comes back as it is.
+    async fn with_resolved_secret(
+        self,
+        client: &GatewayClient,
+    ) -> Result<Self> {
+        match self {
+            Self::Secrets {
+                command: SecretCommand::Delete { secret },
+                reveal,
+                ask_first: true,
+            } => Ok(Self::Secrets {
+                command: SecretCommand::Delete {
+                    secret: resolve_id(client, &SECRET_LOOKUP, &secret).await?,
+                },
+                reveal,
+                ask_first: true,
+            }),
+            command => Ok(command),
+        }
+    }
+
+    /// This command, with a `certificates delete`'s certificate given by the
+    /// id [`resolve_id`] finds for the id or name typed, so the question names
+    /// the certificate that is deleted, and an unknown or ambiguous name is
+    /// refused before anything is asked. Every other command comes back as it
+    /// is.
+    async fn with_resolved_certificate(
+        self,
+        client: &GatewayClient,
+    ) -> Result<Self> {
+        match self {
+            Self::Certificates {
+                command: CrudCommand::Delete { id },
+                ask_first,
+            } => Ok(Self::Certificates {
+                command: CrudCommand::Delete {
+                    id: resolve_id(client, &CERTIFICATE_LOOKUP, &id).await?,
+                },
+                ask_first,
+            }),
+            command => Ok(command),
+        }
+    }
+
+    /// Fails, as [`refuse_without_terminal`] does, for a delete, revoke,
+    /// deactivate, transfer, or key rotation that would ask for a
+    /// confirmation nobody can give. Called before the host is asked which
+    /// product it is, so a refused command sends nothing at all.
+    pub(crate) fn refuse_unconfirmed_removal(&self) -> Result<()> {
+        match self.confirmation() {
+            Some(confirmation) => refuse_without_terminal(confirmation.verb, confirmation.id, false),
+            None => Ok(()),
+        }
+    }
+}
+
+/// An identity transfer whose document was read before its question: the
+/// identity, the `new_controller` the question names, and the document sent.
+#[cfg(feature = "agent-stream")]
+struct IdentityTransfer {
+    id: String,
+    new_controller: String,
+    document: Value,
+}
+
+#[cfg(feature = "agent-stream")]
+async fn run_shared_command(
+    client: &GatewayClient,
+    command: SharedCommand,
+    output: Output,
+    prompter: &mut impl Prompter,
+) -> Result<()> {
+    let command = command
+        .with_resolved_certificate(client)
+        .await?
+        .with_resolved_secret(client)
+        .await?;
+    let transfer = command.transfer_to_confirm()?;
+    if let Some(confirmation) = command.confirmation() {
+        let confirmation = confirmation
+            .with_grant_count(client)
+            .await
+            .with_transfer(transfer.as_ref());
+        if !prompter
+            .ask(confirmation.verb, confirmation.id, confirmation.question(client))
+            .await?
+        {
+            prompter.aborted(&confirmation.aborted);
+            return Ok(());
+        }
+    }
+    // The document was read before the question, so the transfer sends the
+    // document the question named.
+    if let Some(transfer) = transfer {
+        let value = transfer_identity(client, &transfer.id, transfer.document).await?;
+        return print_value(&value, output);
+    }
+    // The secret was resolved before the question was asked, so the delete
+    // goes to exactly the secret the question named.
+    if let SharedCommand::Secrets {
+        command: SecretCommand::Delete { secret },
+        ask_first: true,
+        ..
+    } = &command
+    {
+        return match delete_secret(client, secret, output).await? {
+            Some(value) => print_value(&value, output),
+            None => Ok(()),
+        };
+    }
+    let command = match command {
+        SharedCommand::TenantOwnership(change) => {
+            let value = run_ownership_change(client, change).await?;
+            return print_value(&value, output);
+        }
+        SharedCommand::Secrets { command, reveal, .. } => Command::Secrets { command, reveal },
+        SharedCommand::Users { command, .. } => Command::Users { command },
+        SharedCommand::Identities { command, .. } => Command::Identities { command },
+        SharedCommand::ApiKeys(command) => Command::ApiKeys { command },
+        SharedCommand::Policies { command, .. } => Command::Policies { command },
+        SharedCommand::Connections { command, .. } => Command::Connections { command },
+        SharedCommand::ConnectionPoints { command, .. } => Command::ConnectionPoints { command },
+        SharedCommand::Mediators { command, .. } => Command::Mediators { command },
+        SharedCommand::Settings(command) => Command::Settings { command },
+        SharedCommand::UserSettings(command) => Command::UserSettings { command },
+        SharedCommand::Terms { command, .. } => Command::Terms { command },
+        SharedCommand::Notifications(command) => Command::Notifications { command },
+        // The id was resolved before the question was asked, so the delete
+        // goes to exactly the certificate the question named.
+        SharedCommand::Certificates {
+            command: CrudCommand::Delete { id },
+            ..
+        } => {
+            return match delete_certificate(client, &id, output).await? {
+                Some(value) => print_value(&value, output),
+                None => Ok(()),
+            };
+        }
+        SharedCommand::Certificates { command, .. } => Command::Certificates { command, reveal: false },
+        SharedCommand::CredentialProviders { command, .. } => Command::CredentialProviders { command },
+        SharedCommand::JwtVerificationStrategies { command, .. } => Command::JwtVerificationStrategies { command },
+        SharedCommand::DelegationVault { command, .. } => Command::DelegationVault { command },
+        SharedCommand::Integrations { command, .. } => match command {
+            SharedIntegrationCommand::Crud(command) => Command::Integrations { command },
+            SharedIntegrationCommand::Config => {
+                let value = client
+                    .request(Method::GET, INTEGRATIONS_CONFIG_PATH, None)
+                    .await?;
+                return print_value(&value, output);
+            }
+            SharedIntegrationCommand::RuntimeVariables => {
+                let value = client
+                    .request(Method::GET, INTEGRATIONS_RUNTIME_VARIABLES_PATH, None)
+                    .await?;
+                return print_value(&value, output);
+            }
+        },
+        SharedCommand::Audit(command) => Command::Audit { command },
+        SharedCommand::Metrics(command) => Command::Metrics { command },
+        SharedCommand::Logs(command) => Command::Logs { command },
+    };
+    run_and_print(client, command, output).await
+}
+
+/// Runs a command that talks to the appliance behind `client` and prints the
+/// answer: the confirmation line of a delete or an update, the table of a
+/// list, the `Created` line of a create, or the shared printer's output.
+/// Groups that print their own output finish inside their runner.
+async fn run_and_print(
+    client: &GatewayClient,
+    command: Command,
+    output: Output,
+) -> Result<()> {
+    if let Command::AccessTokens { command } = command {
+        return run_access_tokens(client, command, output).await;
+    }
+    let command = match command {
+        Command::Surfaces { command } => Command::Surfaces {
+            command: resolve_surface_command(client, command).await?,
+        },
+        command => command,
+    };
+    if let Command::Surfaces {
+        command:
+            SurfaceCommand::ToolGatePreview(ToolGatePreviewArgs {
+                surface_id: Some(surface_id),
+                tools,
+                conditions,
+                ..
+            }),
+    } = &command
+    {
+        return preview_saved_surface(client, surface_id, tools, conditions, output).await;
+    }
+    let created = create_kind(&command);
+    let confirmation = delete_confirmation(&command).or_else(|| update_confirmation(&command));
+    let layout = list_layout(&command);
+    let scope = list_scope(&command);
+    let deleted_user = match &command {
+        Command::Users {
+            command: UserCommand::Delete { user_id },
+        } => Some(user_id.clone()),
+        _ => None,
+    };
+    let value = match command {
+        Command::Runtime { command } => run_runtime(client, command).await?,
+        Command::Settings { command } => run_settings(client, command).await?,
+        Command::UserSettings { command } => run_user_settings(client, command).await?,
+        Command::Terms { command } => match run_terms(client, command, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::Notifications { command } => match run_notifications(client, command, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::Surfaces { command } => match run_surfaces(client, command, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::Connections { command } => run_crud(client, "/v1/gateways", command).await?,
+        Command::ConnectionPoints { command } => run_crud(client, CONNECTION_POINTS_PATH, command).await?,
+        Command::Policies { command } => run_policies(client, command).await?,
+        Command::Issuers { command } => run_crud(client, "/v1/issuers", command).await?,
+        Command::Authorities { command } => run_crud(client, "/v1/authorities", command).await?,
+        Command::TrustRegistries { command } => run_crud(client, "/v1/trust-registries", command).await?,
+        Command::Mediators { command } => run_crud(client, MEDIATORS_PATH, command).await?,
+        Command::McpProxies { command } => run_crud(client, "/v1/mcp-proxies", command).await?,
+        Command::A2aProxies { command } => run_crud(client, "/v1/a2a-proxies", command).await?,
+        Command::StsClients { command } => run_crud(client, "/v1/sts/clients", command).await?,
+        // These four print their own output (the audit and payments
+        // tables, the metrics commands, and log files written to disk),
+        // so they finish here instead of returning a value to the
+        // shared printer.
+        Command::Audit { command } => return run_audit(client, command, output).await,
+        Command::Payments { command } => return run_payments(client, command, output).await,
+        Command::Metrics { command } => return run_metrics(client, command, output).await,
+        Command::Logs { command } => return run_logs(client, command, output).await,
+        Command::CredentialProviders { command } => run_crud(client, CREDENTIAL_PROVIDERS_PATH, command).await?,
+        Command::Certificates { command, reveal } => match run_certificates(client, command, reveal, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::Secrets { command, reveal } => match run_secrets(client, command, reveal, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::DelegationVault { command } => match run_delegation_vault(client, command, output).await? {
+            Some(value) => value,
+            None => return Ok(()),
+        },
+        Command::Integrations { command } => run_integrations(client, command, output).await?,
+        Command::Users { command } => run_users(client, command).await?,
+        Command::Identities { command } => run_identities(client, command).await?,
+        // API keys print themselves, since create and rotate answer with
+        // a secret shown once, which goes alone to standard output while
+        // the confirmation goes to standard error.
+        Command::ApiKeys { command } => return run_api_keys(client, command, output).await,
+        Command::TenantOwnership { command } => run_tenant_ownership(client, command).await?,
+        Command::JwtVerificationStrategies { command } => run_jwt_strategies(client, command).await?,
+        Command::Api(args) => run_api(client, args).await?,
+        Command::AccessTokens { .. }
+        | Command::Login(_)
+        | Command::Logout(_)
+        | Command::Config { .. }
+        | Command::Whoami
+        | Command::Shell => unreachable!(),
+    };
+    let confirmation = match deleted_user {
+        Some(user_id) => {
+            if let Some(note) = user_kept_note(client.product(), output, &value) {
+                eprintln!("{note}");
+            }
+            Some(user_delete_line(&user_id, &value))
+        }
+        None => confirmation,
+    };
+    match confirmation {
+        Some(confirmation) => print_outcome(&value, output, &confirmation),
+        None => match layout {
+            Some(layout) => print_list(&value, output, layout, scope),
+            None => print_created_or_value(&value, output, created),
+        },
     }
 }
 
 /// What a command may do about the host it sends a token to.
 #[derive(Clone, Copy, Default)]
-struct HostFlags {
-    allow_http: bool,
-    allow_host_override: bool,
+pub(crate) struct HostFlags {
+    pub(crate) allow_http: bool,
+    pub(crate) allow_host_override: bool,
 }
 
 /// The warnings already shown in this process, so the interactive shell, which
@@ -2210,7 +3138,7 @@ fn skips_the_credential_store(cli: &AgentGatewayArgs) -> bool {
 
 /// The host and token given for this run (`--host`/FABRIC_HOST and
 /// `--token`/FABRIC_TOKEN), when both were.
-fn given_host_and_token<'a>(
+pub(crate) fn given_host_and_token<'a>(
     host: Option<&'a str>,
     token: Option<&'a str>,
 ) -> Option<(&'a str, &'a str)> {
@@ -2226,24 +3154,25 @@ fn no_saved_connection_selected(
     connection.is_none() && config.current.is_none()
 }
 
-/// The gateway a command talks to and the token it sends there.
-struct CommandTarget {
+/// The appliance a command talks to and the token it sends there.
+pub(crate) struct CommandTarget {
     /// The saved connection used, or `None` when the run uses only the host
     /// and token it was given.
-    connection: Option<String>,
-    host: String,
-    token: Option<String>,
+    pub(crate) connection: Option<String>,
+    pub(crate) host: String,
+    pub(crate) token: Option<String>,
     /// Whether `token` was read from the credential store, rather than given
     /// with `--token`/FABRIC_TOKEN.
-    token_stored: bool,
+    pub(crate) token_stored: bool,
 }
 
 /// Works out where a command goes and with which token. With no saved
 /// connection selected and both a host and a token given, those two are used
 /// as they are and the credential store is never touched. Otherwise the
-/// selected saved connection supplies whatever was not given, and a saved
-/// token is only sent to the host it was saved for (see [`check_token_host`]).
-fn command_target(
+/// selected saved connection of the product whose connections `credentials`
+/// keeps supplies whatever was not given, and a saved token is only sent to
+/// the host it was saved for (see [`check_token_host`]).
+pub(crate) fn command_target(
     config: &Config,
     credentials: &impl CredentialStore,
     connection: Option<&str>,
@@ -2261,7 +3190,7 @@ fn command_target(
             token_stored: false,
         });
     }
-    let (name, saved) = config.resolve(connection)?;
+    let (name, saved) = config.resolve_for(credentials.product(), connection)?;
     let host = command_host(saved, host_override, flags.allow_http)?;
     let (token, token_stored) = match token_override {
         Some(token) => (Some(token.to_owned()), false),
@@ -2305,7 +3234,8 @@ fn command_host(
 /// the host beside the token; a connection saved before that falls back to the
 /// host in the configuration, and that host is recorded on its first use so a
 /// later edit of the configuration cannot move the token. `allow_host_override`
-/// lets the token go anyway, with a warning.
+/// lets the token go anyway, with a warning. The messages name the file and the
+/// `login` command of the product whose connections `credentials` keeps.
 fn check_token_host(
     credentials: &impl CredentialStore,
     name: &str,
@@ -2330,12 +3260,7 @@ fn check_token_host(
             if let Err(error) = credentials.set_bound_host(name, &bound)
                 && first_warning_for(format!("bound-host:{name}"))
             {
-                eprintln!(
-                    "warning: could not save the host for connection '{}' ({}); its token keeps following the \
-                     host in config.toml",
-                    sanitize_whole(name),
-                    sanitize_for_terminal(&error.to_string())
-                );
+                eprintln!("{}", bound_host_not_saved_warning(credentials.product(), name, &error));
             }
         }
         return Ok(());
@@ -2346,8 +3271,27 @@ fn check_token_host(
     }
     bail!(
         "the token saved for connection '{name}' belongs to {bound}, so it was not sent to {requested}; to log in \
-         there run `fabric agent-gateway login --connection {name} --host {requested}`, or pass \
-         --allow-host-override to send the saved token anyway"
+         there run `{} login --connection {name} --host {requested}`, or pass --allow-host-override to send the \
+         saved token anyway",
+        credentials
+            .product()
+            .command()
+    )
+}
+
+/// The warning for a connection of `product` called `name` whose bound host
+/// could not be recorded because of `error`: its token keeps following the
+/// host in that product's connections file.
+fn bound_host_not_saved_warning(
+    product: Product,
+    name: &str,
+    error: &anyhow::Error,
+) -> String {
+    format!(
+        "warning: could not save the host for connection '{}' ({}); its token keeps following the host in {}",
+        sanitize_whole(name),
+        sanitize_for_terminal(&error.to_string()),
+        product.config_file_name()
     )
 }
 
@@ -2375,15 +3319,15 @@ async fn login(
 /// In a binary built with the `agent-stream` Cargo feature, a login to an
 /// Agent Stream is refused too, before the token is sent and before anything
 /// is saved (see [`product::check_product`]). The host is asked which product
-/// it is before this function reads a token or opens the browser, unless the
-/// token in `args` already says so by its prefix. That token was given with
-/// `--token` or FABRIC_TOKEN, or, for `login --paste` in the interactive
-/// shell, typed at the shell's own prompt, which comes before this function
-/// and so before the host is asked. A `--pat` login is not asked, because it
-/// only accepts a token with the Agent Gateway prefix. A token read
-/// afterwards, from standard input, a prompt, or the browser, is refused when
-/// its prefix says Agent Stream issued it. A binary built without the
-/// feature, as every release is, does none of this.
+/// it is before this function reads a token or opens the browser, `--pat`
+/// logins and tokens with the Agent Gateway prefix included. A token in `args`
+/// with the Agent Stream prefix is refused without asking. That token was
+/// given with `--token` or FABRIC_TOKEN, or, for `login --paste` in the
+/// interactive shell, typed at the shell's own prompt, which comes before this
+/// function and so before the host is asked. A token read afterwards, from
+/// standard input, a prompt, or the browser, is refused when its prefix says
+/// Agent Stream issued it. A binary built without the feature
+/// (`--no-default-features`) does none of this.
 ///
 /// Returns a note to show the user when the login replaced a connection that
 /// already existed.
@@ -2395,13 +3339,7 @@ async fn login_and_save(
     allow_http: bool,
     config_path: &Path,
 ) -> Result<Option<String>> {
-    let connection = connection.trim();
-    if connection.is_empty() {
-        bail!("--connection must not be empty or only whitespace");
-    }
-    if connection.contains('#') {
-        bail!("--connection must not contain '#'");
-    }
+    let connection = checked_connection_name(connection)?;
     let host = normalize_user_host(
         &args
             .host
@@ -2409,12 +3347,19 @@ async fn login_and_save(
             .context("--host is required for login")?,
         allow_http,
     )?;
-    if args.pat.is_none() {
-        product::check_product(Product::AgentGateway, &host, args.token.as_deref(), true).await?;
-    }
+    product::check_product(
+        Product::AgentGateway,
+        &host,
+        args.token.as_deref(),
+        Given {
+            host: true,
+            token: args.token.is_some(),
+        },
+    )
+    .await?;
     let token = acquire_login_token(&host, &args).await?;
     // The host has answered by now, so only the token's prefix is left to check.
-    product::check_product(Product::AgentGateway, &host, Some(&token), false).await?;
+    product::check_product(Product::AgentGateway, &host, Some(&token), Given::default()).await?;
     let client = GatewayClient::new(&host, &token)?;
     if args.pat.is_some() {
         client
@@ -2427,22 +3372,53 @@ async fn login_and_save(
             .await
             .context("validate login")?;
     }
+    save_login(config, credentials, connection, &host, &token, config_path)
+}
+
+/// The name a login saves its connection under, trimmed. A name that is
+/// empty once trimmed, or that contains `#`, is refused, because the host a
+/// token is bound to is kept under `<name>#bound-host`.
+pub(crate) fn checked_connection_name(connection: &str) -> Result<&str> {
+    let connection = connection.trim();
+    if connection.is_empty() {
+        bail!("--connection must not be empty or only whitespace");
+    }
+    if connection.contains('#') {
+        bail!("--connection must not contain '#'");
+    }
+    Ok(connection)
+}
+
+/// Saves a checked login for either product: `token` and the `host` it is
+/// bound to go into `credentials`, and the connection, now current, into
+/// `config`, which is then written to the file at `config_path`. When either
+/// write fails, the token and bound host the connection had before are put
+/// back. Returns a note to show the user when the login replaced a connection
+/// that already existed.
+pub(crate) fn save_login(
+    config: &mut Config,
+    credentials: &impl CredentialStore,
+    connection: &str,
+    host: &str,
+    token: &str,
+    config_path: &Path,
+) -> Result<Option<String>> {
     let previous_token = credentials.get_token(connection)?;
     let previous_host = credentials.get_bound_host(connection)?;
-    credentials.set_token(connection, &token)?;
-    if let Err(error) = credentials.set_bound_host(connection, &host) {
+    credentials.set_token(connection, token)?;
+    if let Err(error) = credentials.set_bound_host(connection, host) {
         restore_credentials(credentials, connection, previous_token, previous_host)?;
         return Err(error);
     }
     let previous = config
         .connections
-        .insert(connection.to_owned(), Connection::new(host.clone()));
+        .insert(connection.to_owned(), Connection::new(host.to_owned()));
     config.current = Some(connection.to_owned());
     if let Err(error) = config.save_to(config_path) {
         restore_credentials(credentials, connection, previous_token, previous_host)?;
         return Err(error);
     }
-    Ok(previous.map(|previous| replaced_connection_note(connection, &previous.host, &host)))
+    Ok(previous.map(|previous| replaced_connection_note(connection, &previous.host, host)))
 }
 
 /// Puts back the token and bound host a failed login replaced, or removes
@@ -2487,21 +3463,21 @@ async fn acquire_login_token(
     args: &LoginArgs,
 ) -> Result<String> {
     if let Some(token) = &args.token {
-        return non_empty_token(token.clone());
+        return non_empty_token(token.clone(), &GATEWAY_SHELL_TEXT);
     }
     if args.pat.is_some() {
         return acquire_pat_token(args).await;
     }
     if args.token_stdin {
-        return read_stdin_token();
+        return read_stdin_token(&GATEWAY_SHELL_TEXT);
     }
     if args.paste {
-        return prompt_token();
+        return prompt_token(&GATEWAY_SHELL_TEXT);
     }
     if !io::stdin().is_terminal() {
         // Piped input without an explicit mode is treated as the token so
         // `printf %s "$TOKEN" | fabric agent-gateway login ...` keeps working in automation.
-        return read_stdin_token();
+        return read_stdin_token(&GATEWAY_SHELL_TEXT);
     }
     crate::browser_login::browser_login(host).await
 }
@@ -2516,18 +3492,18 @@ async fn acquire_pat_token(args: &LoginArgs) -> Result<String> {
         .as_deref()
         .filter(|token| !token.is_empty())
     {
-        non_empty_token(token.to_owned())?
+        non_empty_token(token.to_owned(), &GATEWAY_SHELL_TEXT)?
     } else if let Some(token) = std::env::var("FABRIC_PAT")
         .ok()
         .filter(|token| !token.is_empty())
     {
-        non_empty_token(token)?
+        non_empty_token(token, &GATEWAY_SHELL_TEXT)?
     } else if args.token_stdin || !io::stdin().is_terminal() {
-        read_stdin_token()?
+        read_stdin_token(&GATEWAY_SHELL_TEXT)?
     } else {
         rpassword::prompt_password("Personal access token: ")
             .context("read the personal access token from this terminal")
-            .and_then(non_empty_token)?
+            .and_then(|token| non_empty_token(token, &GATEWAY_SHELL_TEXT))?
     };
     if !token.starts_with(PAT_TOKEN_PREFIX) {
         bail!("personal access token must start with '{PAT_TOKEN_PREFIX}'");
@@ -2535,28 +3511,39 @@ async fn acquire_pat_token(args: &LoginArgs) -> Result<String> {
     Ok(token)
 }
 
-fn read_stdin_token() -> Result<String> {
+/// Reads a token from standard input for a `login` of the appliance `text`
+/// belongs to, whose messages call it by [`ShellText::token_name`].
+pub(crate) fn read_stdin_token(text: &ShellText) -> Result<String> {
     let mut value = String::new();
     io::stdin()
         .read_to_string(&mut value)
-        .context("read bearer token from standard input")?;
-    non_empty_token(value)
+        .with_context(|| format!("read {} from standard input", text.token_name))?;
+    non_empty_token(value, text)
 }
 
-fn prompt_token() -> Result<String> {
-    let token = rpassword::prompt_password("Gateway bearer token: ").map_err(|error| {
+/// Asks for a token on the terminal, without echo, at the paste prompt of
+/// `text`, for a `login` of the appliance `text` belongs to.
+pub(crate) fn prompt_token(text: &ShellText) -> Result<String> {
+    let token = rpassword::prompt_password(text.paste_prompt).map_err(|error| {
         anyhow::anyhow!(
-            "could not read the bearer token from this terminal ({error}). Run `fabric agent-gateway \
-             shell` for the interactive shell, pipe the token with --token-stdin, or set FABRIC_TOKEN."
+            "could not read the {} from this terminal ({error}). Run `{} shell` for the interactive shell, pipe the \
+             token with --token-stdin, or set FABRIC_TOKEN.",
+            text.token_name,
+            text.product.command()
         )
     })?;
-    non_empty_token(token)
+    non_empty_token(token, text)
 }
 
-fn non_empty_token(token: String) -> Result<String> {
+/// `token` without the whitespace around it, refused when nothing is left,
+/// in words that call it what the appliance `text` belongs to calls it.
+pub(crate) fn non_empty_token(
+    token: String,
+    text: &ShellText,
+) -> Result<String> {
     let token = token.trim().to_owned();
     if token.is_empty() {
-        bail!("bearer token must not be empty");
+        bail!("{} must not be empty", text.token_name);
     }
     Ok(token)
 }
@@ -2614,7 +3601,16 @@ async fn whoami_info(
         token,
         token_stored,
     } = command_target(config, credentials, connection, host_override, flags, token_override)?;
-    product::check_product(Product::AgentGateway, &host, token.as_deref(), host_override.is_some()).await?;
+    product::check_product(
+        Product::AgentGateway,
+        &host,
+        token.as_deref(),
+        Given {
+            host: host_override.is_some(),
+            token: token_override.is_some(),
+        },
+    )
+    .await?;
 
     let mut info = json!({
         "connection": name,
@@ -2794,8 +3790,9 @@ async fn insert_token_details(
     }
 }
 
-/// What the `whoami` table shows when the gateway did not give its version.
-const UNKNOWN_GATEWAY_VERSION: &str = "unknown";
+/// What the `whoami` table of either product shows when the appliance did not
+/// give its version.
+const UNKNOWN_VERSION: &str = "unknown";
 
 fn print_info_table(value: &Value) {
     for line in info_table_lines(value) {
@@ -2807,28 +3804,43 @@ fn print_info_table(value: &Value) {
 /// the user typed, so each is stripped of control characters first. A
 /// `gateway_version` of `null` shows as `unknown`.
 fn info_table_lines(value: &Value) -> Vec<String> {
-    const ORDER: &[&str] = &[
-        "connection",
-        "host",
-        "gateway_version",
-        "token_stored",
-        "authenticated",
-        "username",
-        "role",
-        "email",
-        "user_id",
-        "token_id",
-        "token_name",
-        "first_name",
-        "last_name",
-        "scopes",
-        "error",
-    ];
+    whoami_table_lines(value, GATEWAY_WHOAMI_ORDER, "gateway_version")
+}
+
+/// The fields of the Agent Gateway `whoami` table, in the order it shows them.
+const GATEWAY_WHOAMI_ORDER: &[&str] = &[
+    "connection",
+    "host",
+    "gateway_version",
+    "token_stored",
+    "authenticated",
+    "username",
+    "role",
+    "email",
+    "user_id",
+    "token_id",
+    "token_name",
+    "first_name",
+    "last_name",
+    "scopes",
+    "error",
+];
+
+/// A `whoami` table as lines, for either product: one `key: value` line for
+/// each key of `order` that `value` has, in that order. Every value came from
+/// the appliance or from what the user typed, so each is stripped of control
+/// characters first. A `connection` of `null` is left out, and a
+/// `version_key` of `null` shows as `unknown`.
+pub(crate) fn whoami_table_lines(
+    value: &Value,
+    order: &[&str],
+    version_key: &str,
+) -> Vec<String> {
     let Some(object) = value.as_object() else {
         return vec![value.to_string()];
     };
     let mut lines = Vec::new();
-    for key in ORDER {
+    for key in order {
         if let Some(field) = object
             .get(*key)
             .filter(|field| *key != "connection" || !field.is_null())
@@ -2841,7 +3853,7 @@ fn info_table_lines(value: &Value) -> Vec<String> {
                     .map(tables::flatten_capped)
                     .collect::<Vec<_>>()
                     .join(", "),
-                Value::Null if *key == "gateway_version" => UNKNOWN_GATEWAY_VERSION.to_owned(),
+                Value::Null if *key == version_key => UNKNOWN_VERSION.to_owned(),
                 other => other.to_string(),
             };
             lines.push(format!("{key}: {}", sanitize_for_terminal(&rendered)));
@@ -2865,7 +3877,7 @@ async fn logout(
 ) -> Result<()> {
     let name = requested
         .or(config.current.as_deref())
-        .context("no gateway connection selected")?
+        .context("no Agent Gateway connection selected")?
         .to_owned();
     let remote_note = match config.connections.get(&name) {
         Some(connection) => {
@@ -2964,7 +3976,15 @@ async fn end_remote_credential(
             },
         );
     }
-    Some(match client.end_session().await {
+    Some(end_session_note(&client).await)
+}
+
+/// Ends the session behind the session token of `client` on its host, and
+/// returns the line to show about it. Best effort: a host that cannot be
+/// reached or will not end the session gets a warning, never an error.
+pub(crate) async fn end_session_note(client: &GatewayClient) -> String {
+    let host = client.host();
+    match client.end_session().await {
         Ok(()) => format!("note: ended the session on {host}"),
         Err(error) if response_status(&error).is_none() => {
             format!("warning: could not reach {host} to end the session, so it stays valid there until it expires")
@@ -2973,7 +3993,7 @@ async fn end_remote_credential(
             "warning: {host} would not end the session ({}), so it stays valid there until it expires",
             sanitize_for_terminal(&error.to_string())
         ),
-    })
+    }
 }
 
 /// What to tell a user who logged out of a connection whose saved token was
@@ -3027,8 +4047,13 @@ fn pat_still_valid_note(
     }
 }
 
-/// Removes a connection and its token from this machine only.
-fn remove_connection(
+/// Removes a connection and its token from this machine only, for either
+/// product: `config` holds the connections saved in the file at
+/// `config_path`, and `credentials` is the same product's store, whose product
+/// the error for an unknown name is worded for. The keyring entries go first,
+/// so an entry left behind by a connection that is already gone from the file
+/// is cleaned up too.
+pub(crate) fn remove_connection(
     config: &mut Config,
     credentials: &impl CredentialStore,
     name: &str,
@@ -3041,7 +4066,12 @@ fn remove_connection(
         .remove(name)
         .is_none()
     {
-        bail!("gateway connection '{name}' does not exist");
+        bail!(
+            "{} '{name}' does not exist",
+            credentials
+                .product()
+                .connection_noun()
+        );
     }
     if config.current.as_deref() == Some(name) {
         config.current = config
@@ -3055,30 +4085,41 @@ fn remove_connection(
     Ok(())
 }
 
-fn run_config(
+/// Runs one `config` command, for either product, on `config`, the
+/// connections saved in the file at `config_path`. `credentials` is the same
+/// product's store, and its product decides how `config list` shows the
+/// connections (see [`tables::connections`]) and how the error for an unknown
+/// name is worded. These commands never contact an appliance.
+pub(crate) fn run_config(
     config: &mut Config,
     credentials: &impl CredentialStore,
     command: ConfigCommand,
+    config_path: &Path,
     output: Output,
 ) -> Result<()> {
     match command {
         ConfigCommand::List => {
             let rows: Vec<Value> = config.connections.iter().map(|(name, connection)| json!({"name": name, "host": connection.host, "current": config.current.as_deref() == Some(name)})).collect();
-            print_list(&Value::Array(rows), output, &tables::CONNECTION_SETTINGS, Scope::All)
+            print_list(&Value::Array(rows), output, tables::connections(credentials.product()), Scope::All)
         }
         ConfigCommand::Use { name } => {
             if !config
                 .connections
                 .contains_key(&name)
             {
-                bail!("gateway connection '{name}' does not exist");
+                bail!(
+                    "{} '{name}' does not exist",
+                    credentials
+                        .product()
+                        .connection_noun()
+                );
             }
             config.current = Some(name.clone());
-            config.save()?;
+            config.save_to(config_path)?;
             println!("Using '{name}'");
             Ok(())
         }
-        ConfigCommand::Remove { name } => remove_connection(config, credentials, &name, &crate::config::config_path()?),
+        ConfigCommand::Remove { name } => remove_connection(config, credentials, &name, config_path),
     }
 }
 
@@ -3159,6 +4200,7 @@ async fn run_settings(
     client: &GatewayClient,
     command: SettingsCommand,
 ) -> Result<Value> {
+    command.refuse_unforced_reset(client.product())?;
     match command {
         SettingsCommand::Show => {
             client
@@ -3167,17 +4209,19 @@ async fn run_settings(
         }
         SettingsCommand::Set(args) => {
             let body = read_json(&args.file)?;
-            reject_runtime_terms_flag(&body, "settings show")?;
-            warn_each(settings_write_warnings(&body));
+            let product = client.product();
+            // Only Agent Gateway fills `feature_flags.terms` in on every read;
+            // Agent Stream stores that flag like any other.
+            if product == Product::AgentGateway {
+                reject_runtime_terms_flag(&body, "settings show")?;
+            }
+            warn_each(settings_write_warnings(product, &body));
             client
                 .request(Method::POST, "/v1/settings", Some(body))
                 .await?;
             read_back_settings(client, "saved").await
         }
-        SettingsCommand::Reset { force } => {
-            if !force {
-                reject_settings_reset()?;
-            }
+        SettingsCommand::Reset { .. } => {
             client
                 .request(Method::DELETE, "/v1/settings", None)
                 .await?;
@@ -3186,10 +4230,10 @@ async fn run_settings(
     }
 }
 
-/// Reads the appliance settings back after a write. The write routes answer
-/// with the stored document, which lacks the `feature_flags.terms` every read
-/// adds from the gateway's `network.terms` configuration, so printing that
-/// answer would disagree with the next `settings show`.
+/// Reads the appliance settings back after a write, so what is printed is what
+/// the next `settings show` prints. Agent Gateway's write routes answer with
+/// the stored document, which lacks the `feature_flags.terms` every read adds
+/// from the gateway's `network.terms` configuration.
 async fn read_back_settings(
     client: &GatewayClient,
     done: &str,
@@ -3200,27 +4244,77 @@ async fn read_back_settings(
         .with_context(|| format!("the appliance settings were {done}, but reading them back failed"))
 }
 
-/// Refuses an unforced `settings reset`. The route writes the built-in defaults
-/// over the whole document rather than restoring the fields nobody set, so it
-/// silently switches off two security controls, and the Prometheus password it
-/// erases cannot be put back from a `settings show` backup: the hash is blanked
-/// on every read, and re-enabling authentication without a plaintext password
-/// is rejected.
-fn reject_settings_reset() -> Result<()> {
-    bail!(
-        "`settings reset` overwrites the whole appliance settings document with the built-in defaults. It clears: 'prometheus_auth_enabled', so /v1/metrics/prometheus stops checking credentials; 'prometheus_auth_username' and the stored password hash; 'audit_enabled' and 'audit_categories', so audit logging stops; every entry in 'feature_flags'; and every window, interval and threshold. A `fabric agent-gateway settings show` backup does not undo it — the password hash is blanked on read, and re-enabling Prometheus authentication without a plaintext 'prometheus_auth_password' is refused with 400. Keep that password elsewhere, or re-run with --force"
-    )
+impl SettingsCommand {
+    /// Fails, as [`reject_settings_reset`] does, for a `reset` on `product`
+    /// without --force. `run_settings` checks it on both products, and an
+    /// Agent Stream command also checks it before the host is asked which
+    /// product it is, so a refused reset sends nothing at all there.
+    pub(crate) fn refuse_unforced_reset(
+        &self,
+        product: Product,
+    ) -> Result<()> {
+        match self {
+            Self::Reset { force: false } => reject_settings_reset(product),
+            Self::Show | Self::Set(_) | Self::Reset { force: true } => Ok(()),
+        }
+    }
 }
 
-/// Names the parts of an appliance settings document the gateway will not store
+/// Refuses an unforced `settings reset` on `product`. The route writes the
+/// built-in defaults over the whole document rather than restoring the fields
+/// nobody set, so it silently switches off two security controls and clears
+/// `appliance_id` on both products, and the Prometheus password it erases
+/// cannot be put back from a `settings show` backup: the hash is blanked on
+/// every read, and re-enabling authentication without a plaintext password is
+/// rejected. Each product has its own complete message. The Agent Gateway one
+/// keeps its earlier wording, dash included. The Agent Stream one also names
+/// `appliance_id`, and says the audit settings there gate only the recording
+/// of policy decisions.
+fn reject_settings_reset(product: Product) -> Result<()> {
+    match product {
+        Product::AgentGateway => bail!(
+            "`settings reset` overwrites the whole appliance settings document with the built-in defaults. It \
+             clears: 'prometheus_auth_enabled', so /v1/metrics/prometheus stops checking credentials; \
+             'prometheus_auth_username' and the stored password hash; 'audit_enabled' and 'audit_categories', so \
+             audit logging stops; every entry in 'feature_flags'; and every window, interval and threshold. A \
+             `fabric agent-gateway settings show` backup does not undo it \u{2014} the password hash is blanked on \
+             read, and re-enabling Prometheus authentication without a plaintext 'prometheus_auth_password' is \
+             refused with 400. Keep that password elsewhere, or re-run with --force"
+        ),
+        Product::AgentStream => bail!(
+            "`settings reset` overwrites the whole appliance settings document with the built-in defaults. It \
+             clears: 'prometheus_auth_enabled', so /v1/metrics/prometheus stops checking credentials; \
+             'prometheus_auth_username' and the stored password hash; 'audit_enabled' and 'audit_categories', so \
+             policy decisions are no longer recorded in the audit log; 'appliance_id'; every entry in \
+             'feature_flags'; and every window, interval and threshold. A `fabric agent-stream settings show` \
+             backup does not undo it: the password hash is blanked on read, and re-enabling Prometheus \
+             authentication without a plaintext 'prometheus_auth_password' is refused with 400. Keep that password \
+             elsewhere, or re-run with --force"
+        ),
+    }
+}
+
+/// Names the parts of an appliance settings document `product` will not store
 /// as sent, so a document round-tripped through `settings show` does not look
-/// like it applied more than it did.
-fn settings_write_warnings(body: &Value) -> Vec<String> {
+/// like it applied more than it did. On Agent Stream that includes
+/// `audit_events`, the Agent Gateway field it has no use for, and
+/// `audit_categories`, which replaces the stored categories whole.
+fn settings_write_warnings(
+    product: Product,
+    body: &Value,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     if carries_value(body, "/payments_min_display") {
-        warnings.push(
-            "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user with `fabric agent-gateway user-settings set`".to_owned(),
-        );
+        let (per_user, refusal) = match product {
+            Product::AgentGateway => ("user-settings set", ""),
+            Product::AgentStream => {
+                ("api post /v1/user-settings --file <file>", ", which refuses an access token with explicit scopes")
+            }
+        };
+        warnings.push(format!(
+            "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user with `{} {per_user}`{refusal}",
+            product.command()
+        ));
     }
     if carries_value(body, "/prometheus_auth_password_hash") {
         warnings.push(
@@ -3230,6 +4324,18 @@ fn settings_write_warnings(body: &Value) -> Vec<String> {
     if carries_value(body, "/feature_flags") {
         warnings
             .push("'feature_flags' replaces the stored map; any flag missing from this document is removed".to_owned());
+    }
+    if product == Product::AgentStream {
+        if carries_value(body, "/audit_categories") {
+            warnings.push(
+                "'audit_categories' replaces the stored categories; any category missing from this document is switched off".to_owned(),
+            );
+        }
+        if carries_value(body, "/audit_events") {
+            warnings.push(
+                "'audit_events' is an Agent Gateway setting and is ignored; Agent Stream chooses what to audit with 'audit_categories'".to_owned(),
+            );
+        }
     }
     warnings
 }
@@ -3285,13 +4391,18 @@ async fn run_user_settings(
         }
         UserSettingsCommand::Set(args) => {
             let body = read_json(&args.file)?;
+            let product = client.product();
             // First, because a merged `show` document carries the flag and the
             // merged-document refusal points at --force, which cannot help here.
-            reject_runtime_terms_flag(&body, "user-settings show")?;
-            if !args.force {
-                reject_unknown_user_settings(&body)?;
+            // Only Agent Gateway fills `feature_flags.terms` in on every read;
+            // Agent Stream stores that flag like any other.
+            if product == Product::AgentGateway {
+                reject_runtime_terms_flag(&body, "user-settings show")?;
             }
-            warn_each(user_settings_write_warnings(&body));
+            if !args.force {
+                reject_unknown_user_settings(product, &body)?;
+            }
+            warn_each(user_settings_write_warnings(product, &body));
             client
                 .request(Method::POST, "/v1/user-settings", Some(body))
                 .await
@@ -3320,13 +4431,17 @@ fn without_password_hash(mut value: Value) -> Value {
 /// document came from `user-settings show` without `--overrides`, which merges
 /// in appliance defaults, so sending it persists each of those defaults as a
 /// personal override that only `reset` can clear.
-fn reject_unknown_user_settings(body: &Value) -> Result<()> {
+fn reject_unknown_user_settings(
+    product: Product,
+    body: &Value,
+) -> Result<()> {
     let unknown = unknown_user_settings_fields(body);
     if unknown.is_empty() {
         return Ok(());
     }
+    let command = product.command();
     bail!(
-        "this document carries {} field(s) a per-user update cannot store: {}. It came from `fabric agent-gateway user-settings show` without --overrides, which merges in appliance defaults, so sending it would persist those defaults as personal overrides. Start from `fabric agent-gateway user-settings show --overrides`, or re-run with --force",
+        "this document carries {} field(s) a per-user update cannot store: {}. It came from `{command} user-settings show` without --overrides, which merges in appliance defaults, so sending it would persist those defaults as personal overrides. Start from `{command} user-settings show --overrides`, or re-run with --force",
         unknown.len(),
         unknown.join(", ")
     )
@@ -3356,17 +4471,25 @@ const USER_SETTINGS_FIELDS: &[&str] = &[
     "feature_flags",
 ];
 
-fn user_settings_write_warnings(body: &Value) -> Vec<String> {
+fn user_settings_write_warnings(
+    product: Product,
+    body: &Value,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     if !body.is_object() {
         return warnings;
     }
     let ignored = unknown_user_settings_fields(body);
     if !ignored.is_empty() {
-        warnings.push(format!(
-            "ignored by the gateway: {}. A document carrying these came from `user-settings show` without --overrides, which merges in appliance defaults — every remaining field becomes a personal override",
-            ignored.join(", ")
-        ));
+        let ignored = ignored.join(", ");
+        warnings.push(match product {
+            Product::AgentGateway => format!(
+                "ignored by the gateway: {ignored}. A document carrying these came from `user-settings show` without --overrides, which merges in appliance defaults — every remaining field becomes a personal override"
+            ),
+            Product::AgentStream => format!(
+                "ignored by Agent Stream: {ignored}. A document carrying these came from `user-settings show` without --overrides, which merges in appliance defaults, so every remaining field becomes a personal override"
+            ),
+        });
     }
     if carries_value(body, "/feature_flags") {
         warnings.push(
@@ -3421,11 +4544,28 @@ async fn run_terms(
 }
 
 /// Terms failures carry a machine `code` and no message, so the raw body
-/// reaches the user unexplained. Say what each code means. The whole chain is
-/// searched, because a command may have added context above the gateway's
-/// answer.
-fn add_terms_hint(error: anyhow::Error) -> anyhow::Error {
-    let text = format!("{error:#}");
+/// reaches the user unexplained. Say what each code means on `product`. On
+/// Agent Gateway the whole chain is searched for the code, because a command
+/// may have added context above the gateway's answer. On Agent Stream the code
+/// is read off the answer's body, and `TERMS_ACCEPTANCE_REQUIRED` gets no hint,
+/// because the client already explains that refusal, or Agent Stream sends its
+/// own message.
+pub(crate) fn add_terms_hint(
+    product: Product,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let hint = match product {
+        Product::AgentGateway => gateway_terms_hint(&format!("{error:#}")),
+        Product::AgentStream => response_code(&error).and_then(agent_stream_terms_hint),
+    };
+    match hint {
+        Some(hint) => error.context(hint),
+        None => error,
+    }
+}
+
+/// What the Terms code in Agent Gateway's error `text` means.
+fn gateway_terms_hint(text: &str) -> Option<&'static str> {
     let hint = if text.contains("TERMS_ACCEPTANCE_REQUIRED") {
         "this user has not accepted the gateway's Terms and Conditions yet, so the gateway refuses every call except the Terms of Use status routes: accept them in the Agent Gateway dashboard, or with `fabric agent-gateway api post /v1/terms/acceptances --file <json>` (see `fabric agent-gateway terms --help`), then retry; `fabric agent-gateway terms status` lists what is required"
     } else if text.contains("TERMS_DISABLED") {
@@ -3437,9 +4577,28 @@ fn add_terms_hint(error: anyhow::Error) -> anyhow::Error {
     } else if text.contains("TERMS_OPERATIONAL_FAILURE") {
         "the upstream terms provider is unavailable; check `fabric agent-gateway terms provider-health`"
     } else {
-        return error;
+        return None;
     };
-    error.context(hint)
+    Some(hint)
+}
+
+/// What the Terms `code` of an Agent Stream answer means.
+fn agent_stream_terms_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "TERMS_DISABLED" => Some(
+            "this 404 means the Terms of Use feature is switched off on this Agent Stream, not that the route is missing",
+        ),
+        "TERMS_VERSION_STALE" => Some(
+            "the published terms changed while this request was in flight; re-read `fabric agent-stream terms show` and retry",
+        ),
+        "TERMS_DRAFT_REQUIRED" => Some(
+            "there is no saved draft to publish; save one with `fabric agent-stream terms draft --file <json>` first",
+        ),
+        "TERMS_OPERATIONAL_FAILURE" => {
+            Some("the upstream terms provider is unavailable; check `fabric agent-stream terms provider-health`")
+        }
+        _ => None,
+    }
 }
 
 async fn run_notifications(
@@ -3482,28 +4641,43 @@ async fn unverified_recipient_warning(
     user_id: &str,
 ) -> Result<Vec<String>> {
     let Err(error) = client
-        .request(Method::GET, &entity_path("/v1/users", user_id), None)
+        .request(Method::GET, &entity_path(USERS_PATH, user_id), None)
         .await
     else {
         return Ok(Vec::new());
     };
     match response_status(&error) {
-        Some(StatusCode::NOT_FOUND) => bail!(
-            "user '{user_id}' not found: no gateway user has that id, so the notification would reach nobody. Nothing was sent; `fabric agent-gateway api get /v1/users` lists user ids"
-        ),
+        Some(StatusCode::NOT_FOUND) => match client.product() {
+            Product::AgentGateway => bail!(
+                "user '{user_id}' not found: no gateway user has that id, so the notification would reach nobody. Nothing was sent; `fabric agent-gateway api get /v1/users` lists user ids"
+            ),
+            Product::AgentStream => bail!(
+                "user '{user_id}' not found: no Agent Stream user has that id, so the notification would reach nobody. Nothing was sent; `fabric agent-stream users list` lists user ids"
+            ),
+        },
         // The Terms gate refuses the send as well, so warning and sending
         // would only add a misleading permission warning to the same refusal.
-        Some(StatusCode::FORBIDDEN)
-            if error
-                .to_string()
-                .contains("TERMS_ACCEPTANCE_REQUIRED") =>
-        {
-            Err(error)
-        }
+        Some(StatusCode::FORBIDDEN) if refused_for_terms(client.product(), &error) => Err(error),
         Some(StatusCode::FORBIDDEN) => Ok(vec![format!(
             "could not verify that user '{user_id}' exists ({error}); reading another user needs the 'users.view' permission, which sending does not. Sending anyway: if the id is wrong, the notification reaches nobody"
         )]),
         _ => Err(error.context(format!("could not look up user '{user_id}' before sending; nothing was sent"))),
+    }
+}
+
+/// Whether `error` is the Terms gate refusing a request because the signed-in
+/// user has not accepted the Terms and Conditions. Agent Gateway's refusal
+/// prints its bare `code`. Agent Stream's prints a message without the code,
+/// so the code is read off the answer's body instead.
+fn refused_for_terms(
+    product: Product,
+    error: &anyhow::Error,
+) -> bool {
+    match product {
+        Product::AgentGateway => error
+            .to_string()
+            .contains(TERMS_ACCEPTANCE_REQUIRED),
+        Product::AgentStream => response_code(error) == Some(TERMS_ACCEPTANCE_REQUIRED),
     }
 }
 
@@ -3867,13 +5041,106 @@ mod gateway_config_tests {
             .expect_err("send-welcome without --title and --message should be rejected");
     }
 
+    #[tokio::test]
+    async fn the_gateway_settings_refusals_and_warnings_keep_their_exact_wording() {
+        let client = GatewayClient::new("http://127.0.0.1:1", "agpat_valid").expect("client");
+        let terms = json_file(r#"{"feature_flags":{"terms":true}}"#);
+
+        let reset = run_settings(&client, SettingsCommand::Reset { force: false })
+            .await
+            .expect_err("an unforced reset");
+        let terms = run_settings(
+            &client,
+            SettingsCommand::Set(JsonFileArgs {
+                file: terms.path().to_path_buf(),
+            }),
+        )
+        .await
+        .expect_err("a terms flag");
+        let warnings = settings_write_warnings(
+            Product::AgentGateway,
+            &json!({
+                "payments_min_display": 10,
+                "prometheus_auth_password_hash": "",
+                "feature_flags": {"ap2_experimental": false}
+            }),
+        );
+
+        assert_eq!(
+            reset.to_string(),
+            "`settings reset` overwrites the whole appliance settings document with the built-in defaults. It \
+             clears: 'prometheus_auth_enabled', so /v1/metrics/prometheus stops checking credentials; \
+             'prometheus_auth_username' and the stored password hash; 'audit_enabled' and 'audit_categories', so \
+             audit logging stops; every entry in 'feature_flags'; and every window, interval and threshold. A \
+             `fabric agent-gateway settings show` backup does not undo it \u{2014} the password hash is blanked on \
+             read, and re-enabling Prometheus authentication without a plaintext 'prometheus_auth_password' is \
+             refused with 400. Keep that password elsewhere, or re-run with --force"
+        );
+        assert_eq!(
+            terms.to_string(),
+            "'feature_flags.terms' cannot be written: the gateway reports it from its `network.terms` configuration \
+             on every read and ignores a stored value, so this write could never take effect. Delete \"terms\" from \
+             \"feature_flags\" (a `fabric agent-gateway settings show` document always carries it) and re-run. \
+             Terms of Use are switched on or off in the gateway's `network.terms` configuration, not here"
+        );
+        assert_eq!(
+            warnings,
+            [
+                "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user \
+                 with `fabric agent-gateway user-settings set`",
+                "'prometheus_auth_password_hash' is blanked on every read and is ignored on write; send \
+                 'prometheus_auth_password' to change the password",
+                "'feature_flags' replaces the stored map; any flag missing from this document is removed",
+            ]
+        );
+    }
+
     #[test]
-    fn settings_warnings_name_every_field_the_gateway_drops_or_replaces() {
-        let warnings = settings_write_warnings(&json!({
+    fn the_agent_stream_settings_warnings_check_its_own_audit_field() {
+        let document = json!({
             "payments_min_display": 10,
             "prometheus_auth_password_hash": "",
-            "feature_flags": {"ap2_experimental": false}
-        }));
+            "feature_flags": {"beta": true},
+            "audit_categories": {"policies": true},
+            "audit_events": ["policy_decision"]
+        });
+
+        assert_eq!(
+            settings_write_warnings(Product::AgentStream, &document),
+            [
+                "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user \
+                 with `fabric agent-stream api post /v1/user-settings --file <file>`, which refuses an access token \
+                 with explicit scopes",
+                "'prometheus_auth_password_hash' is blanked on every read and is ignored on write; send \
+                 'prometheus_auth_password' to change the password",
+                "'feature_flags' replaces the stored map; any flag missing from this document is removed",
+                "'audit_categories' replaces the stored categories; any category missing from this document is \
+                 switched off",
+                "'audit_events' is an Agent Gateway setting and is ignored; Agent Stream chooses what to audit with \
+                 'audit_categories'",
+            ]
+        );
+        assert_eq!(
+            settings_write_warnings(Product::AgentGateway, &document).len(),
+            3,
+            "Agent Gateway's checks stay as they were"
+        );
+        assert!(
+            settings_write_warnings(Product::AgentStream, &json!({"audit_categories": null, "audit_events": null}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_warnings_name_every_field_the_gateway_drops_or_replaces() {
+        let warnings = settings_write_warnings(
+            Product::AgentGateway,
+            &json!({
+                "payments_min_display": 10,
+                "prometheus_auth_password_hash": "",
+                "feature_flags": {"ap2_experimental": false}
+            }),
+        );
         assert_eq!(warnings.len(), 3);
         assert!(
             warnings
@@ -3891,34 +5158,76 @@ mod gateway_config_tests {
                 .any(|warning| warning.contains("replaces the stored map"))
         );
 
-        assert!(settings_write_warnings(&json!({"refresh_interval_seconds": 30})).is_empty());
+        assert!(settings_write_warnings(Product::AgentGateway, &json!({"refresh_interval_seconds": 30})).is_empty());
 
         // An explicit null deserialises to None on every settings field, so the
         // gateway leaves the stored value alone and there is nothing to warn
         // about.
         assert!(
-            settings_write_warnings(&json!({
-                "feature_flags": null,
-                "payments_min_display": null,
-                "prometheus_auth_password_hash": null
-            }))
+            settings_write_warnings(
+                Product::AgentGateway,
+                &json!({
+                    "feature_flags": null,
+                    "payments_min_display": null,
+                    "prometheus_auth_password_hash": null
+                })
+            )
             .is_empty()
         );
     }
 
     #[test]
     fn user_settings_warnings_detect_a_merged_document() {
-        let warnings = user_settings_write_warnings(&json!({
-            "refresh_interval_seconds": 30,
-            "metrics_retention_minutes": 60,
-            "audit_enabled": true
-        }));
+        let warnings = user_settings_write_warnings(
+            Product::AgentGateway,
+            &json!({
+                "refresh_interval_seconds": 30,
+                "metrics_retention_minutes": 60,
+                "audit_enabled": true
+            }),
+        );
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("metrics_retention_minutes"));
         assert!(warnings[0].contains("audit_enabled"));
         assert!(!warnings[0].contains("refresh_interval_seconds"));
 
-        assert!(user_settings_write_warnings(&json!({"bucket_seconds": 5})).is_empty());
+        assert!(user_settings_write_warnings(Product::AgentGateway, &json!({"bucket_seconds": 5})).is_empty());
+    }
+
+    #[test]
+    fn user_settings_merged_document_messages_name_the_product() {
+        let merged = json!({"bucket_seconds": 5, "audit_enabled": true});
+
+        assert_eq!(
+            user_settings_write_warnings(Product::AgentGateway, &merged),
+            ["ignored by the gateway: audit_enabled. A document carrying these came from `user-settings show` \
+                 without --overrides, which merges in appliance defaults — every remaining field becomes a personal \
+                 override"]
+        );
+        assert_eq!(
+            user_settings_write_warnings(Product::AgentStream, &merged),
+            ["ignored by Agent Stream: audit_enabled. A document carrying these came from `user-settings show` \
+                 without --overrides, which merges in appliance defaults, so every remaining field becomes a \
+                 personal override"]
+        );
+        assert_eq!(
+            reject_unknown_user_settings(Product::AgentGateway, &merged)
+                .expect_err("a merged document")
+                .to_string(),
+            "this document carries 1 field(s) a per-user update cannot store: audit_enabled. It came from `fabric \
+             agent-gateway user-settings show` without --overrides, which merges in appliance defaults, so sending \
+             it would persist those defaults as personal overrides. Start from `fabric agent-gateway user-settings \
+             show --overrides`, or re-run with --force"
+        );
+        assert_eq!(
+            reject_unknown_user_settings(Product::AgentStream, &merged)
+                .expect_err("a merged document")
+                .to_string(),
+            "this document carries 1 field(s) a per-user update cannot store: audit_enabled. It came from `fabric \
+             agent-stream user-settings show` without --overrides, which merges in appliance defaults, so sending \
+             it would persist those defaults as personal overrides. Start from `fabric agent-stream user-settings \
+             show --overrides`, or re-run with --force"
+        );
     }
 
     #[tokio::test]
@@ -3971,7 +5280,8 @@ mod gateway_config_tests {
         // persisted, so the refusal has to happen before the request.
         assert_no_request(request, "`user-settings set`");
 
-        reject_unknown_user_settings(&json!({"bucket_seconds": 5})).expect("a genuine override document is accepted");
+        reject_unknown_user_settings(Product::AgentGateway, &json!({"bucket_seconds": 5}))
+            .expect("a genuine override document is accepted");
     }
 
     #[tokio::test]
@@ -4158,10 +5468,14 @@ mod gateway_config_tests {
 
     #[test]
     fn user_settings_warnings_name_a_replaced_flag_map() {
-        assert_eq!(user_settings_write_warnings(&json!({"feature_flags": {"ap2_experimental": true}})).len(), 1);
+        assert_eq!(
+            user_settings_write_warnings(Product::AgentGateway, &json!({"feature_flags": {"ap2_experimental": true}}))
+                .len(),
+            1
+        );
         // `feature_flags` is Option-typed here too, so a null leaves the stored
         // map alone and must not claim it was replaced.
-        assert!(user_settings_write_warnings(&json!({"feature_flags": null})).is_empty());
+        assert!(user_settings_write_warnings(Product::AgentGateway, &json!({"feature_flags": null})).is_empty());
     }
 
     #[tokio::test]
@@ -7125,7 +8439,14 @@ mod gateway_config_tests {
         let mut texts = Vec::new();
         help_texts(&cli, "", &mut texts);
 
+        // Every product the build has, by the prefix its examples start with.
+        let prefixes = [
+            "fabric agent-gateway",
+            #[cfg(feature = "agent-stream")]
+            "fabric agent-stream",
+        ];
         let mut checked = 0;
+        let mut stream_checked = 0;
         for (path, text) in texts {
             let mut lines: Vec<String> = Vec::new();
             for line in text.lines() {
@@ -7142,7 +8463,14 @@ mod gateway_config_tests {
                 .iter()
                 .filter(|line| line.starts_with("  "))
             {
-                let Some(start) = line.find("fabric agent-gateway") else {
+                let Some((start, prefix)) = prefixes
+                    .iter()
+                    .filter_map(|prefix| {
+                        line.find(prefix)
+                            .map(|start| (start, *prefix))
+                    })
+                    .min_by_key(|(start, _)| *start)
+                else {
                     continue;
                 };
                 let mut example = &line[start..];
@@ -7153,13 +8481,16 @@ mod gateway_config_tests {
                         .unwrap_or(example);
                 }
                 // A line of an interactive shell session shows the prompt; what
-                // follows it is an Agent Gateway command typed without the prefix.
+                // follows it is a command of that product typed without the prefix.
                 let shell_line;
-                if let Some(typed) = example.strip_prefix("fabric agent-gateway>") {
+                if let Some(typed) = example
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix('>'))
+                {
                     if matches!(typed.trim(), "" | "exit" | "quit") {
                         continue;
                     }
-                    shell_line = format!("fabric agent-gateway {}", typed.trim());
+                    shell_line = format!("{prefix} {}", typed.trim());
                     example = &shell_line;
                 }
                 let words: Vec<String> = shell_words::split(example)
@@ -7175,9 +8506,15 @@ mod gateway_config_tests {
                     panic!("{path}: example does not parse: {example}\n{error}");
                 }
                 checked += 1;
+                if prefix == "fabric agent-stream" {
+                    stream_checked += 1;
+                }
             }
         }
         assert!(checked > 50, "only {checked} examples were found");
+        if cfg!(feature = "agent-stream") {
+            assert!(stream_checked > 10, "only {stream_checked} Agent Stream examples were found");
+        }
     }
 
     #[test]
@@ -7535,6 +8872,10 @@ mod gateway_config_tests {
     struct NoCredentials;
 
     impl CredentialStore for NoCredentials {
+        fn product(&self) -> Product {
+            Product::AgentGateway
+        }
+
         fn get_token(
             &self,
             _connection: &str,
@@ -7886,8 +9227,11 @@ mod gateway_config_tests {
             .expect_err("a notification for no user should not be sent");
 
         let text = error.to_string();
-        assert!(text.contains("'nobody' not found"), "got: {text}");
-        assert!(text.contains("Nothing was sent"), "got: {text}");
+        assert_eq!(
+            text,
+            "user 'nobody' not found: no gateway user has that id, so the notification would reach nobody. Nothing \
+             was sent; `fabric agent-gateway api get /v1/users` lists user ids"
+        );
         assert_eq!(request_lines(requests), ["GET /api/v1/users/nobody HTTP/1.1"]);
     }
 
@@ -8000,7 +9344,7 @@ mod gateway_config_tests {
         // not add their own and print it twice.
         assert_eq!(error.to_string(), r#"{"code":"TERMS_DISABLED"}"#);
 
-        let printed = format!("{:#}", add_terms_hint(error));
+        let printed = format!("{:#}", add_terms_hint(Product::AgentGateway, error));
         assert_eq!(
             printed
                 .matches("switched off")
@@ -8023,7 +9367,7 @@ mod gateway_config_tests {
             .await
             .expect_err("the Terms gate should refuse the call");
 
-        let printed = format!("{:#}", add_terms_hint(error));
+        let printed = format!("{:#}", add_terms_hint(Product::AgentGateway, error));
         for expected in [
             "has not accepted the gateway's Terms and Conditions",
             "dashboard",
@@ -8051,9 +9395,45 @@ mod gateway_config_tests {
             ("TERMS_OPERATIONAL_FAILURE", "`fabric agent-gateway terms provider-health`"),
         ] {
             let body = format!(r#"{{"code":"{code}"}}"#);
-            let hinted = format!("{:#}", add_terms_hint(anyhow::anyhow!("{body}")));
+            let hinted = format!("{:#}", add_terms_hint(Product::AgentGateway, anyhow::anyhow!("{body}")));
             assert!(hinted.contains(expected), "{code} should be explained with {expected}, got: {hinted}");
             assert!(hinted.ends_with(&body), "{code}: the gateway's answer should follow the hint, got: {hinted}");
+        }
+    }
+
+    #[test]
+    fn gateway_terms_hints_read_word_for_word() {
+        for (code, hint) in [
+            (
+                "TERMS_ACCEPTANCE_REQUIRED",
+                "this user has not accepted the gateway's Terms and Conditions yet, so the gateway refuses every \
+                 call except the Terms of Use status routes: accept them in the Agent Gateway dashboard, or with \
+                 `fabric agent-gateway api post /v1/terms/acceptances --file <json>` (see `fabric agent-gateway \
+                 terms --help`), then retry; `fabric agent-gateway terms status` lists what is required",
+            ),
+            (
+                "TERMS_DISABLED",
+                "this 404 means the Terms of Use feature is switched off on this gateway, not that the route is \
+                 missing",
+            ),
+            (
+                "TERMS_VERSION_STALE",
+                "the published terms changed while this request was in flight; re-read `fabric agent-gateway terms \
+                 show` and retry",
+            ),
+            (
+                "TERMS_DRAFT_REQUIRED",
+                "there is no saved draft to publish; save one with `fabric agent-gateway terms draft --file <json>` \
+                 first",
+            ),
+            (
+                "TERMS_OPERATIONAL_FAILURE",
+                "the upstream terms provider is unavailable; check `fabric agent-gateway terms provider-health`",
+            ),
+        ] {
+            let body = format!(r#"{{"code":"{code}"}}"#);
+            let hinted = format!("{:#}", add_terms_hint(Product::AgentGateway, anyhow::anyhow!("{body}")));
+            assert_eq!(hinted, format!("{hint}: {body}"));
         }
     }
 
@@ -8061,13 +9441,14 @@ mod gateway_config_tests {
     fn a_terms_code_under_added_context_still_gets_its_hint() {
         let error = anyhow::Error::msg(r#"{"code":"TERMS_ACCEPTANCE_REQUIRED"}"#)
             .context("the appliance settings were saved, but reading them back failed");
-        let hinted = format!("{:#}", add_terms_hint(error));
+        let hinted = format!("{:#}", add_terms_hint(Product::AgentGateway, error));
         assert!(hinted.starts_with("this user has not accepted"), "got: {hinted}");
     }
 
     #[test]
     fn an_unrelated_error_is_left_unchanged() {
-        let hinted = add_terms_hint(anyhow::anyhow!("gateway returned 500 Internal Server Error: boom"));
+        let hinted =
+            add_terms_hint(Product::AgentGateway, anyhow::anyhow!("gateway returned 500 Internal Server Error: boom"));
         assert_eq!(format!("{hinted:#}"), "gateway returned 500 Internal Server Error: boom");
         assert_eq!(hinted.chain().count(), 1);
     }
@@ -8124,7 +9505,7 @@ async fn run_crud(
 }
 
 #[derive(Debug, Subcommand)]
-enum SecretCommand {
+pub(crate) enum SecretCommand {
     /// List secrets. List responses never carry secret values.
     List {
         /// Only list secrets carrying this tag.
@@ -8215,40 +9596,40 @@ const SECRETS_DELETE_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway secrets delete "Stripe live""#;
 
 #[derive(Debug, Args)]
-struct SecretCreateArgs {
+pub(crate) struct SecretCreateArgs {
     /// Human-readable name.
     #[arg(long, required_unless_present = "file")]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     /// Machine-readable identifier used by $SECRET:<secret-id> references.
     #[arg(long, required_unless_present = "file")]
-    secret_id: Option<String>,
+    pub(crate) secret_id: Option<String>,
     /// Secret value, stored exactly as given including any whitespace. It
     /// stays in shell history; prefer --value-stdin.
     #[arg(long, conflicts_with = "value_stdin")]
-    value: Option<String>,
+    pub(crate) value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
     /// is removed; use --file when a final newline matters, as in a PEM block.
     #[arg(long)]
-    value_stdin: bool,
+    pub(crate) value_stdin: bool,
     /// What the secret is for.
     #[arg(long)]
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     /// Secret type, as configured on the gateway. Omit for the gateway
     /// default, General.
     #[arg(long = "type")]
-    secret_type: Option<String>,
+    pub(crate) secret_type: Option<String>,
     /// Tag to attach. Repeat for multiple tags.
     #[arg(long = "tag")]
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     /// Complete JSON document with name, secret_id, value, description,
     /// secret_type and tags. Use '-' to read from standard input. Other
     /// creation flags are ignored when set.
     #[arg(short, long)]
-    file: Option<PathBuf>,
+    pub(crate) file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
-enum DelegationVaultCommand {
+pub(crate) enum DelegationVaultCommand {
     /// List delegated credential grants.
     List,
     /// Get a grant by ID.
@@ -8301,21 +9682,79 @@ const DELEGATION_VAULT_REVOKE_USER_EXAMPLES: &str = r#"Examples:
 
 const CERTIFICATES_PATH: &str = "/v1/certificates";
 const SECRETS_PATH: &str = "/v1/secrets";
+const USERS_PATH: &str = "/v1/users";
+const IDENTITIES_PATH: &str = "/v1/identities";
+const CONNECTION_POINTS_PATH: &str = "/v1/connection-points";
+const MEDIATORS_PATH: &str = "/v1/mediators";
 const SURFACES_PATH: &str = "/v1/surfaces";
 const DELEGATION_VAULT_PATH: &str = "/v1/delegation-vault";
+const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/credential-providers";
+const JWT_STRATEGIES_PATH: &str = "/v1/jwt-verification-strategies";
+const INTEGRATIONS_PATH: &str = "/v1/integrations";
+#[cfg(feature = "agent-stream")]
+const INTEGRATIONS_CONFIG_PATH: &str = "/v1/integrations/config";
+#[cfg(feature = "agent-stream")]
+const INTEGRATIONS_RUNTIME_VARIABLES_PATH: &str = "/v1/integrations/runtime-variables";
 
 /// Stand-in printed in place of a credential the caller did not ask to see.
-const MASKED_VALUE: &str = "<hidden; pass --reveal to show>";
+pub(crate) const MASKED_VALUE: &str = "<hidden; pass --reveal to show>";
+
+/// Stand-in printed in place of a credential in an Agent Stream integration's
+/// `configuration` that Agent Stream would not keep if an update left it out,
+/// such as one nested below the top level, so it must be put back by hand
+/// before the document is sent again.
+pub(crate) const INTEGRATION_CREDENTIAL_PLACEHOLDER: &str = "<hidden; put the real value back before sending>";
+
+/// How to read the value an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] stands
+/// for when it is [`ReadBack::Returned`]: `integrations` has no --reveal, but
+/// Agent Stream answers a value it does not keep on update as it is stored,
+/// and `api` prints the answer unchanged.
+const INTEGRATION_STORED_VALUE_HINT: &str =
+    "`fabric agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it";
+
+/// What to do about a placeholder that is [`ReadBack::EnterAgain`].
+const INTEGRATION_ENTER_AGAIN_HINT: &str = "Agent Stream does not return the stored value there, so enter it again";
+
+/// What to do about a placeholder that is [`ReadBack::InSecrets`].
+const INTEGRATION_IN_SECRETS_HINT: &str = "Agent Stream does not return a credential header there and will not take \
+     one inline, so store the value in Secrets and reference it in `headers_secret_id`, as {\"<header>\": \"<secret \
+     ID>\"}, instead; the webhook sends only a lowercase `headers`";
+
+/// How the value behind an [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] can be had
+/// again on Agent Stream, which [`agent_stream_read_back`] decides by path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadBack {
+    /// Agent Stream answers it as stored, so `api get` reads it.
+    Returned,
+    /// Agent Stream leaves it out of its answers but takes it inline, so it
+    /// is entered again.
+    EnterAgain,
+    /// Agent Stream leaves it out of its answers and refuses it inline, as a
+    /// credential header, so it goes in Secrets behind `headers_secret_id`.
+    InSecrets,
+}
+
+impl ReadBack {
+    /// What the put-back note and the Agent Stream refusal say about it.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Returned => INTEGRATION_STORED_VALUE_HINT,
+            Self::EnterAgain => INTEGRATION_ENTER_AGAIN_HINT,
+            Self::InSecrets => INTEGRATION_IN_SECRETS_HINT,
+        }
+    }
+}
 
 /// Where the CLI looks up an entity the caller named by its `id` (the field
 /// called `id_field`) or by any of `names`, for a collection whose entity
 /// routes accept only the ID. `view` is the permission the list needs and
-/// `list_command` is what to run to see the entities.
+/// `list_subcommand` is what to run after the product's command group, such as
+/// `secrets list`, to see the entities.
 struct Lookup {
     base: &'static str,
     noun: &'static str,
     id_field: &'static str,
-    list_command: &'static str,
+    list_subcommand: &'static str,
     names: &'static [&'static str],
     view: &'static str,
 }
@@ -8324,7 +9763,7 @@ const SECRET_LOOKUP: Lookup = Lookup {
     base: SECRETS_PATH,
     noun: "secret",
     id_field: "id",
-    list_command: "fabric agent-gateway secrets list",
+    list_subcommand: "secrets list",
     names: &["secret_id", "name"],
     view: "secrets.view",
 };
@@ -8335,7 +9774,7 @@ const CERTIFICATE_LOOKUP: Lookup = Lookup {
     base: CERTIFICATES_PATH,
     noun: "certificate",
     id_field: "id",
-    list_command: "fabric agent-gateway certificates list",
+    list_subcommand: "certificates list",
     names: &["name"],
     view: "certificates.view",
 };
@@ -8344,7 +9783,7 @@ const SURFACE_LOOKUP: Lookup = Lookup {
     base: SURFACES_PATH,
     noun: "surface",
     id_field: "surface_id",
-    list_command: "fabric agent-gateway surfaces list",
+    list_subcommand: "surfaces list",
     names: &["name"],
     view: "surfaces.view",
 };
@@ -8438,10 +9877,14 @@ enum CrudUpdate {
 
 /// Runs the certificates commands through the shared CRUD flow, except
 /// `update`, which sends its own `PUT` so its document is checked before the
-/// lookup. It then hides the stored private key, which `GET {id}`, `POST` and
-/// `PUT` all return in full. `get`, `update` and `delete` first resolve the
-/// caller's id or name to the `id` the entity routes take. `None` means the
-/// outcome has already been reported and there is nothing left for the shared
+/// lookup, and `delete`, which [`delete_certificate`] sends. `get`, `update`
+/// and `delete` first resolve the caller's id or name to the `id` the entity
+/// routes take. Agent Gateway's `GET {id}`, `POST` and
+/// `PUT` return the stored private key in full, so its `private_key_pem` is
+/// masked unless `reveal` is set. Agent Stream never returns a private key and
+/// its commands have no --reveal, so a `private_key_pem` that appears anyway
+/// is removed and a note on standard error says so. `None` means the outcome
+/// has already been reported and there is nothing left for the shared
 /// printer.
 async fn run_certificates(
     client: &GatewayClient,
@@ -8453,14 +9896,11 @@ async fn run_certificates(
         CrudCommand::Get { id } => CrudCommand::Get {
             id: resolve_id(client, &CERTIFICATE_LOOKUP, &id).await?,
         },
-        CrudCommand::Delete { id } => CrudCommand::Delete {
-            id: resolve_id(client, &CERTIFICATE_LOOKUP, &id).await?,
-        },
+        CrudCommand::Delete { id } => {
+            let id = resolve_id(client, &CERTIFICATE_LOOKUP, &id).await?;
+            return delete_certificate(client, &id, output).await;
+        }
         command => command,
-    };
-    let deleted = match &command {
-        CrudCommand::Delete { id } => Some(id.clone()),
-        _ => None,
     };
     let mut updated = None;
     let mut value = match command {
@@ -8476,16 +9916,47 @@ async fn run_certificates(
         }
         command => run_crud(client, CERTIFICATES_PATH, command).await?,
     };
-    if let Some(id) = deleted {
-        return Ok(confirm_empty(value, &confirmation_line("Deleted", "certificate", &id), output));
-    }
-    if !reveal {
-        mask_keys(&mut value, &["private_key_pem"]);
+    match client.product() {
+        Product::AgentGateway => {
+            if !reveal {
+                mask_keys(&mut value, &["private_key_pem"]);
+            }
+        }
+        // Agent Stream never returns a private key and its command has no
+        // --reveal, so a key that appears anyway is removed rather than
+        // masked with a placeholder that names the flag.
+        Product::AgentStream => note_hidden_fields(&drop_keys(&mut value, &["private_key_pem"])),
     }
     if let Some(id) = updated {
         return Ok(report_update(value, confirmation_line("Updated", "certificate", &id), output));
     }
     Ok(Some(value))
+}
+
+/// Deletes the certificate whose `id` has already been resolved. `None` means
+/// the confirmation line has already been printed.
+async fn delete_certificate(
+    client: &GatewayClient,
+    id: &str,
+    output: Output,
+) -> Result<Option<Value>> {
+    let value = client
+        .request(Method::DELETE, &entity_path(CERTIFICATES_PATH, id), None)
+        .await?;
+    Ok(confirm_empty(value, &confirmation_line("Deleted", "certificate", id), output))
+}
+
+/// Deletes the secret whose `id` has already been resolved. `None` means the
+/// confirmation line has already been printed.
+async fn delete_secret(
+    client: &GatewayClient,
+    id: &str,
+    output: Output,
+) -> Result<Option<Value>> {
+    let value = client
+        .request(Method::DELETE, &encoded_path(SECRETS_PATH, id), None)
+        .await?;
+    Ok(confirm_empty(value, &confirmation_line("Deleted", "secret", id), output))
 }
 
 /// Creation posts to `/v1/secrets/new` rather than the collection, and the
@@ -8513,9 +9984,13 @@ async fn run_secrets(
         }
         SecretCommand::Get { secret } => {
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
-            client
+            let value = client
                 .request(Method::GET, &encoded_path(SECRETS_PATH, &id), None)
-                .await?
+                .await?;
+            if reveal && client.product() == Product::AgentStream && value.get("value").is_none() {
+                eprintln!("{SECRET_VALUE_WITHHELD_NOTE}");
+            }
+            value
         }
         SecretCommand::Create(args) => {
             let body = if let Some(file) = args.file {
@@ -8529,7 +10004,7 @@ async fn run_secrets(
         }
         SecretCommand::Update { secret, file } => {
             let body = read_json(&file)?;
-            check_secret_update(&body)?;
+            check_secret_update(client.product(), &body)?;
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
             updated = Some(id.clone());
             client
@@ -8538,10 +10013,7 @@ async fn run_secrets(
         }
         SecretCommand::Delete { secret } => {
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
-            let value = client
-                .request(Method::DELETE, &encoded_path(SECRETS_PATH, &id), None)
-                .await?;
-            return Ok(confirm_empty(value, &confirmation_line("Deleted", "secret", &id), output));
+            return delete_secret(client, &id, output).await;
         }
     };
     if !reveal {
@@ -8553,22 +10025,30 @@ async fn run_secrets(
     Ok(Some(value))
 }
 
+/// What `secrets get --reveal` adds on standard error when Agent Stream
+/// answers without the value, which it does while `secrets.reveal_values` is
+/// off in its agent-stream.json configuration file.
+const SECRET_VALUE_WITHHELD_NOTE: &str =
+    "note: Agent Stream sent no value, because secrets.reveal_values is off in its agent-stream.json";
+
 /// Grants are minted only by a user completing the provider's OAuth flow in a
-/// browser, so this resource has no create and no update: the gateway offers
-/// reads and the two revoke routes only. `None` means the outcome has already
-/// been reported and there is nothing left for the shared printer.
+/// browser, so this resource has no create and no update: both products offer
+/// reads and the two revoke routes only. Agent Stream answers a read with a
+/// grant's metadata only; should a grant's `access_token` or `refresh_token`
+/// appear anyway, `list` and `get` remove it and a note on standard error says
+/// so. Agent Gateway's answers are printed as they come. `None` means the
+/// outcome has already been reported and there is nothing left for the shared
+/// printer.
 async fn run_delegation_vault(
     client: &GatewayClient,
     command: DelegationVaultCommand,
     output: Output,
 ) -> Result<Option<Value>> {
     match command {
-        DelegationVaultCommand::List => client
-            .request(Method::GET, DELEGATION_VAULT_PATH, None)
+        DelegationVaultCommand::List => read_grants(client, DELEGATION_VAULT_PATH)
             .await
             .map(Some),
-        DelegationVaultCommand::Get { id } => client
-            .request(Method::GET, &encoded_path(DELEGATION_VAULT_PATH, &id), None)
+        DelegationVaultCommand::Get { id } => read_grants(client, &encoded_path(DELEGATION_VAULT_PATH, &id))
             .await
             .map(Some),
         DelegationVaultCommand::Revoke { id } => {
@@ -8591,6 +10071,20 @@ async fn run_delegation_vault(
             Ok(Some(value))
         }
     }
+}
+
+/// Reads the grant or grants at `path`, removing any token Agent Stream sent.
+async fn read_grants(
+    client: &GatewayClient,
+    path: &str,
+) -> Result<Value> {
+    let mut value = client
+        .request(Method::GET, path, None)
+        .await?;
+    if client.product() == Product::AgentStream {
+        note_hidden_fields(&drop_keys(&mut value, &["access_token", "refresh_token"]));
+    }
+    Ok(value)
 }
 
 /// `Revoked 2 grants for user '<hash>'`, with the count from the gateway's
@@ -8638,46 +10132,175 @@ fn secret_create_body(args: SecretCreateArgs) -> Result<Value> {
     Ok(body)
 }
 
-/// The gateway ignores an update's `value` unless `update_value` is true, so
-/// a document that sets one without the other reports success while leaving
-/// the stored secret untouched. Supplying the flag automatically would turn
-/// that safe no-op into a write the caller never asked for, so an ambiguous
-/// document is rejected instead.
-fn check_secret_update(body: &Value) -> Result<()> {
+/// Refuses a secret update document that sets `value` without an
+/// `update_value` key. Agent Gateway and Agent Stream both ignore an update's
+/// `value` unless `update_value` is true, so such a document reports success
+/// while leaving the stored secret untouched. Supplying the flag automatically
+/// would turn that harmless update into a write the caller never asked for,
+/// so the ambiguous document is refused instead, naming `product`.
+fn check_secret_update(
+    product: Product,
+    body: &Value,
+) -> Result<()> {
     if let Some(object) = body.as_object()
         && object.contains_key("value")
         && !object.contains_key("update_value")
     {
         bail!(
-            "the document sets \"value\" without \"update_value\": true, and the gateway would keep the stored secret; add \"update_value\": true to replace it, or drop \"value\" to leave it alone"
+            "the document sets \"value\" without \"update_value\": true, and {} would keep the stored secret; add \"update_value\": true to replace it, or drop \"value\" to leave it alone",
+            product.message_subject()
         );
     }
     Ok(())
 }
 
-/// Refuses a request body carrying [`MASKED_VALUE`]. A document captured from
-/// `get` and replayed through `create` or `update` would otherwise store the
+/// Refuses a request body carrying [`MASKED_VALUE`] with a
+/// [`MaskedPlaceholderError`], and one carrying
+/// [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] with an
+/// [`IntegrationPlaceholderError`] naming the path of the first one, since
+/// removing that field deletes it. A document captured from `get` and
+/// replayed through `create` or `update` would otherwise store the
 /// placeholder as the credential itself, and the masked response would look
 /// exactly as it did before.
 fn reject_masked_values(value: &Value) -> Result<()> {
-    if contains_masked_value(value) {
-        bail!(
-            "the request body still carries the masked placeholder {MASKED_VALUE}; re-read the entity with --reveal, or remove the masked field to leave the stored credential untouched"
-        );
+    if placeholder_segments(value, MASKED_VALUE).is_some() {
+        return Err(MaskedPlaceholderError.into());
+    }
+    if let Some(segments) = placeholder_segments(value, INTEGRATION_CREDENTIAL_PLACEHOLDER) {
+        return Err(IntegrationPlaceholderError {
+            path: sanitize_for_terminal(&segments.join(".")),
+            read_back: agent_stream_read_back(&segments),
+            names_stored_value: false,
+        }
+        .into());
     }
     Ok(())
 }
 
-fn contains_masked_value(value: &Value) -> bool {
+/// How the value at `segments` of an integration document can be had again
+/// on Agent Stream. It leaves out of its answers a `configuration.headers`,
+/// in any letter case, that is not an object, which it still takes inline,
+/// and the credential-named entries of one that is, which it refuses inline
+/// in any letter case. It answers every other value as it is stored.
+pub(crate) fn agent_stream_read_back(segments: &[&str]) -> ReadBack {
+    match segments {
+        ["configuration", headers] if headers.eq_ignore_ascii_case(HEADERS) => ReadBack::EnterAgain,
+        ["configuration", headers, name]
+            if headers.eq_ignore_ascii_case(HEADERS) && is_integration_credential_header(name) =>
+        {
+            ReadBack::InSecrets
+        }
+        _ => ReadBack::Returned,
+    }
+}
+
+/// A request body still carries [`INTEGRATION_CREDENTIAL_PLACEHOLDER`] at
+/// `path`. The refusal names no product, since every request body is checked
+/// on both; [`with_stored_value_hint`] adds, on Agent Stream, the only product
+/// that prints the placeholder, the hint of its [`ReadBack`].
+#[derive(Debug)]
+struct IntegrationPlaceholderError {
+    path: String,
+    read_back: ReadBack,
+    names_stored_value: bool,
+}
+
+impl std::fmt::Display for IntegrationPlaceholderError {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the request body still carries the placeholder {INTEGRATION_CREDENTIAL_PLACEHOLDER} at '{}'; put the real value back in its place, because removing the field deletes it from the integration.",
+            self.path
+        )?;
+        if self.names_stored_value {
+            write!(formatter, " {}.", self.read_back.hint())?;
+        }
+        write!(formatter, " Neither the token nor the request was sent")
+    }
+}
+
+impl std::error::Error for IntegrationPlaceholderError {}
+
+/// Adds to an [`IntegrationPlaceholderError`] the hint of its [`ReadBack`]:
+/// how Agent Stream's `api` reads the stored value, or, when Agent Stream does
+/// not return it, to enter it again or store it in Secrets. Any other error is
+/// returned as it is.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn with_stored_value_hint(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<IntegrationPlaceholderError>() {
+        Some(refusal) if !refusal.names_stored_value => IntegrationPlaceholderError {
+            path: refusal.path.clone(),
+            read_back: refusal.read_back,
+            names_stored_value: true,
+        }
+        .into(),
+        _ => error,
+    }
+}
+
+/// A request body still carries [`MASKED_VALUE`]. It reads as the refusal of
+/// a command that offers --reveal; [`without_reveal_hint`] rewords it for one
+/// that does not.
+#[derive(Debug)]
+struct MaskedPlaceholderError;
+
+impl std::fmt::Display for MaskedPlaceholderError {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the request body still carries the masked placeholder {MASKED_VALUE}; re-read the entity with --reveal, or remove the masked field to leave the stored credential untouched"
+        )
+    }
+}
+
+impl std::error::Error for MaskedPlaceholderError {}
+
+/// Rewords a [`MaskedPlaceholderError`] for a command with no --reveal, such
+/// as Agent Stream's `certificates` or `api`, so the refusal does not send the
+/// caller to a flag the command rejects. Any other error is returned as it
+/// is.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn without_reveal_hint(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<MaskedPlaceholderError>()
+        .is_none()
+    {
+        return error;
+    }
+    anyhow::anyhow!(
+        "the request body still carries the masked placeholder {MASKED_VALUE}; this command has no --reveal, so remove the masked field to leave the stored credential untouched, or put the real value in its place"
+    )
+}
+
+/// The object keys leading to the first string `placeholder` in `value`, at
+/// any depth, such as `configuration`, `auth`, `api_key`, or `None` when
+/// there is none. An array adds nothing to the path, the way the `note: hid`
+/// lines name a value, and a placeholder that is the whole body has no keys.
+fn placeholder_segments<'a>(
+    value: &'a Value,
+    placeholder: &str,
+) -> Option<Vec<&'a str>> {
     match value {
-        Value::String(text) => text == MASKED_VALUE,
+        Value::String(text) => (text == placeholder).then(Vec::new),
         Value::Object(object) => object
-            .values()
-            .any(contains_masked_value),
+            .iter()
+            .find_map(|(key, child)| {
+                placeholder_segments(child, placeholder).map(|rest| {
+                    let mut segments = vec![key.as_str()];
+                    segments.extend(rest);
+                    segments
+                })
+            }),
         Value::Array(items) => items
             .iter()
-            .any(contains_masked_value),
-        _ => false,
+            .find_map(|child| placeholder_segments(child, placeholder)),
+        _ => None,
     }
 }
 
@@ -8734,10 +10357,12 @@ async fn resolve_id(
         base,
         noun,
         id_field,
-        list_command,
+        list_subcommand,
         names,
         view,
     } = lookup;
+    let product = client.product();
+    let subject = product.message_subject();
     let shown = tables::flatten_capped(reference);
     let response = client
         .request(Method::GET, base, None)
@@ -8762,7 +10387,7 @@ async fn resolve_id(
     };
     let entities = listed
         .as_array()
-        .with_context(|| format!("the gateway's {noun} list is not a JSON array"))?;
+        .with_context(|| format!("{subject}'s {noun} list is not a JSON array"))?;
     if entities
         .iter()
         .any(|entity| string_field(entity, id_field) == Some(reference))
@@ -8793,7 +10418,7 @@ async fn resolve_id(
     // match: using another row of the same name could act on the wrong entity.
     if without_id > 0 {
         bail!(
-            "the gateway listed a {noun} named '{shown}' without its {id_field}, so the CLI can't tell which one you mean; pass the {noun}'s id instead"
+            "{subject} listed a {noun} named '{shown}' without its {id_field}, so the CLI can't tell which one you mean; pass the {noun}'s id instead"
         );
     }
     match matches.as_slice() {
@@ -8808,7 +10433,10 @@ async fn resolve_id(
             } else {
                 ""
             };
-            bail!("{noun} not found: no {noun} has the {described} '{shown}'{hint}; run `{list_command}` to see them")
+            bail!(
+                "{noun} not found: no {noun} has the {described} '{shown}'{hint}; run `{} {list_subcommand}` to see them",
+                product.command()
+            )
         }
         [(id, _)] => Ok((*id).to_owned()),
         _ => {
@@ -8894,6 +10522,330 @@ fn mask_keys(
     }
 }
 
+/// Removes every field named in `keys`, at any depth, from `value`. Returns
+/// the names, in the order of `keys`, of those that held a value other than
+/// null somewhere, so a caller can say what it hid.
+fn drop_keys<'k>(
+    value: &mut Value,
+    keys: &[&'k str],
+) -> Vec<&'k str> {
+    let mut held = vec![false; keys.len()];
+    drop_keys_marking(value, keys, &mut held);
+    keys.iter()
+        .zip(held)
+        .filter_map(|(key, held)| held.then_some(*key))
+        .collect()
+}
+
+fn drop_keys_marking(
+    value: &mut Value,
+    keys: &[&str],
+    held: &mut [bool],
+) {
+    match value {
+        Value::Object(object) => {
+            for (key, held) in keys
+                .iter()
+                .zip(held.iter_mut())
+            {
+                if object
+                    .remove(*key)
+                    .is_some_and(|removed| !removed.is_null())
+                {
+                    *held = true;
+                }
+            }
+            for child in object.values_mut() {
+                drop_keys_marking(child, keys, held);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                drop_keys_marking(item, keys, held);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Prints `note: hid 'a', 'b'.` on standard error for the `fields` an
+/// answer had removed, the way Agent Stream's `identities get` notes a
+/// hidden `key_pair`, and nothing when none was. It names no flag, because
+/// the Agent Stream commands that remove fields offer none to keep them.
+fn note_hidden_fields(fields: &[&str]) {
+    if let Some(note) = hidden_fields_note(fields) {
+        eprintln!("{note}");
+    }
+}
+
+pub(crate) fn hidden_fields_note(fields: &[&str]) -> Option<String> {
+    if fields.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = fields
+        .iter()
+        .map(|field| format!("'{field}'"))
+        .collect();
+    Some(format!("note: hid {}.", named.join(", ")))
+}
+
+/// Runs the integrations commands through the shared CRUD flow. Agent Stream
+/// leaves stored credentials out of its integration answers, and the CLI also
+/// hides any secret-looking `configuration` value that appears anyway,
+/// through [`hide_integration_credentials`], with a note on standard error
+/// naming each one. When the answer's configuration is printed, which `get`
+/// and any `--output json` do, a value replaced with the placeholder gets a
+/// second note, since it must be put back by hand before the answer is sent
+/// again. Agent Gateway's answers are printed as they come.
+async fn run_integrations(
+    client: &GatewayClient,
+    command: CrudCommand,
+    output: Output,
+) -> Result<Value> {
+    let prints_configuration = matches!(output, Output::Json) || matches!(command, CrudCommand::Get { .. });
+    let mut value = run_crud(client, INTEGRATIONS_PATH, command).await?;
+    if client.product() == Product::AgentStream {
+        let hidden = hide_integration_credentials(&mut value);
+        note_hidden_fields(&hidden.names());
+        if let Some(note) = hidden
+            .put_back_note()
+            .filter(|_| prints_configuration)
+        {
+            eprintln!("{note}");
+        }
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod integrations_tests {
+    use clap::CommandFactory;
+
+    use super::secrets_certs_tests::scripted_server;
+    use super::*;
+    use crate::integration_masking::tests::PUT_BACK;
+
+    #[test]
+    fn the_placeholder_is_refused_naming_no_flag_and_no_product() {
+        let document = json!({"configuration": {"region": "eu", "auth": [{"provider": {"API_KEY": PUT_BACK}}]}});
+
+        let refusal = checked_body(document).expect_err("the placeholder is refused");
+
+        assert_eq!(
+            refusal.to_string(),
+            "the request body still carries the placeholder <hidden; put the real value back before sending> at \
+             'configuration.auth.provider.API_KEY'; put the real value back in its place, because removing the \
+             field deletes it from the integration. Neither the token nor the request was sent"
+        );
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn on_agent_stream_the_placeholder_refusal_says_how_to_read_the_stored_value() {
+        let refusal = reject_masked_values(&json!({"configuration": {"auth": {"API_KEY": PUT_BACK}}}))
+            .expect_err("the placeholder is refused");
+
+        let hinted = with_stored_value_hint(without_reveal_hint(refusal));
+
+        let expected = "the request body still carries the placeholder <hidden; put the real value back before \
+                        sending> at 'configuration.auth.API_KEY'; put the real value back in its place, because \
+                        removing the field deletes it from the integration. `fabric agent-stream api get \
+                        /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Neither \
+                        the token nor the request was sent";
+        assert_eq!(hinted.to_string(), expected);
+        assert_eq!(with_stored_value_hint(hinted).to_string(), expected);
+        let other = with_stored_value_hint(anyhow::anyhow!("unrelated"));
+        assert_eq!(other.to_string(), "unrelated");
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn on_agent_stream_the_refusal_of_a_value_it_does_not_return_gives_its_own_hint_instead_of_api_get() {
+        let enter_again = "removing the field deletes it from the integration. Agent Stream does not return the stored \
+                           value there, so enter it again. Neither the token nor the request was sent";
+        let in_secrets = "removing the field deletes it from the integration. Agent Stream does not return a \
+                          credential header there and will not take one inline, so store the value in Secrets and \
+                          reference it in `headers_secret_id`, as {\"<header>\": \"<secret ID>\"}, instead; the \
+                          webhook sends only a lowercase `headers`. Neither the token nor the request was sent";
+        for (document, ending) in [
+            (json!({"configuration": {"headers": PUT_BACK}}), enter_again),
+            (json!([{"configuration": {"Headers": [PUT_BACK]}}]), enter_again),
+            (json!({"configuration": {"Headers": {"Authorization": PUT_BACK}}}), in_secrets),
+            (json!([{"configuration": {"HEADERS": {"X-Api-Key": PUT_BACK}}}]), in_secrets),
+        ] {
+            let refusal = reject_masked_values(&document).expect_err("the placeholder is refused");
+
+            let hinted = with_stored_value_hint(without_reveal_hint(refusal)).to_string();
+
+            assert!(hinted.ends_with(ending), "{hinted}");
+            assert!(!hinted.contains("api get"), "{hinted}");
+        }
+    }
+
+    #[test]
+    fn a_document_carrying_the_reveal_placeholder_keeps_its_refusal() {
+        let refusal = reject_masked_values(&json!({"value": MASKED_VALUE, "auth": {"API_KEY": PUT_BACK}}))
+            .expect_err("a masked document");
+
+        assert_eq!(refusal.to_string(), super::secrets_certs_tests::masked_refusal());
+    }
+
+    #[tokio::test]
+    async fn agent_gateway_integration_answers_are_printed_as_they_come() {
+        let body = r#"{"id":"in-1","configuration":{"smtp_password":"hunter2"}}"#;
+        let (host, requests) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::new(host, "token").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value["configuration"]["smtp_password"], json!("hunter2"));
+        assert_eq!(*requests.lock().unwrap(), ["GET /api/v1/integrations/in-1 HTTP/1.1"]);
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn agent_stream_integration_answers_lose_their_credentials() {
+        let body = r#"{"id":"in-1","configuration":{"smtp_host":"smtp.example.com","smtp_password":"hunter2"}}"#;
+        let (host, _) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::for_agent_stream(host, "aspat_test").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value, json!({"id": "in-1", "configuration": {"smtp_host": "smtp.example.com"}}));
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn agent_stream_integration_answers_mask_a_nested_credential() {
+        let body = r#"{"id":"in-1","configuration":{"provider":{"API_KEY":"k-1","region":"eu"}}}"#;
+        let (host, _) = scripted_server(&[("HTTP/1.1 200 OK", body)]).await;
+        let client = GatewayClient::for_agent_stream(host, "aspat_test").expect("client");
+
+        let value = run_integrations(&client, CrudCommand::Get { id: "in-1".to_owned() }, Output::Json)
+            .await
+            .expect("get");
+
+        assert_eq!(value, json!({"id": "in-1", "configuration": {"provider": {"API_KEY": PUT_BACK, "region": "eu"}}}));
+    }
+
+    /// The long help of `command`, as `--help` prints it at 100 columns, up
+    /// to the options shared by every command, followed by the help of each
+    /// option of its own and by its after-help, so the text the command owns
+    /// is compared whole and the shared options are left to their own tests.
+    fn own_long_help(command: &clap::Command) -> String {
+        let rendered = command
+            .clone()
+            .term_width(100)
+            .render_long_help()
+            .to_string();
+        let (head, _) = rendered
+            .split_once("\nOptions:\n")
+            .expect("every command has options");
+        let mut help = head.to_owned();
+        for argument in command
+            .get_arguments()
+            .filter(|argument| !argument.is_global_set() && !argument.is_positional() && argument.get_id() != "help")
+        {
+            let text = argument
+                .get_long_help()
+                .or_else(|| argument.get_help())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            help.push_str(&format!("\n--{}: {text}", argument.get_id()));
+        }
+        if let Some(after) = command.get_after_long_help() {
+            help.push_str(&format!("\n{after}"));
+        }
+        help
+    }
+
+    #[test]
+    fn agent_gateway_integrations_help_reads_word_for_word() {
+        let mut cli = Cli::command();
+        cli.build();
+        let group = cli
+            .find_subcommand("agent-gateway")
+            .and_then(|gateway| gateway.find_subcommand("integrations"))
+            .expect("agent-gateway integrations");
+        let subcommand = |name: &str| {
+            own_long_help(
+                group
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("integrations {name}")),
+            )
+        };
+
+        assert_eq!(
+            own_long_help(group),
+            "Manage integrations, such as the email, Slack or webhook senders the gateway notifies through.\n\n\
+             Each integration has a type, a category that sets which runtime variables its message can use, its\n\
+             connection settings, and the message content with ${VARIABLE} placeholders. The types and categories\n\
+             on offer come from the gateway's configuration.\n\n\
+             Usage: fabric agent-gateway integrations [OPTIONS] <COMMAND>\n\n\
+             Commands:\n  \
+             list    List integrations\n  \
+             get     Get an integration by ID\n  \
+             create  Create an integration from a JSON document\n  \
+             update  Update an integration from a JSON document\n  \
+             delete  Delete an integration by ID\n  \
+             help    Print this message or the help of the given subcommand(s)\n"
+        );
+        assert_eq!(
+            subcommand("list"),
+            "List integrations\n\nUsage: fabric agent-gateway integrations list [OPTIONS]\n"
+        );
+        assert_eq!(
+            subcommand("get"),
+            "Get an integration by ID.\n\n\
+             The ID is the ID column of `fabric agent-gateway integrations list`. It is sent as given: a name is\n\
+             not looked up.\n\n\
+             Usage: fabric agent-gateway integrations get [OPTIONS] <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n"
+        );
+        assert_eq!(
+            subcommand("create"),
+            "Create an integration from a JSON document.\n\n\
+             `fabric agent-gateway integrations get <ID> --output json` prints an existing integration, which\n\
+             shows the fields the gateway stores. Use `--file -` to read the document from standard input.\n\n\
+             Usage: fabric agent-gateway integrations create [OPTIONS] --file <FILE>\n\n\
+             --file: JSON request body. Use '-' to read from standard input"
+        );
+        assert_eq!(
+            subcommand("update"),
+            "Update an integration from a JSON document.\n\n\
+             The document is sent as an HTTP PUT and replaces the whole integration: a field it leaves out is\n\
+             cleared. Start from the current integration:\n\n  \
+             fabric agent-gateway integrations get <ID> \\\n    \
+             --output json > record.json\n  \
+             fabric agent-gateway integrations update <ID> \\\n    \
+             --file record.json\n\n\
+             Use `--file -` to read the document from standard input.\n\n\
+             Usage: fabric agent-gateway integrations update [OPTIONS] --file <FILE> <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n\n\
+             --file: JSON document to send. Use '-' to read from standard input"
+        );
+        assert_eq!(
+            subcommand("delete"),
+            "Delete an integration by ID.\n\n\
+             The request is sent as soon as the command runs: there is no confirmation prompt and no --yes flag.\n\
+             The ID is sent as given: a name is not looked up.\n\n\
+             Usage: fabric agent-gateway integrations delete [OPTIONS] <ID>\n\n\
+             Arguments:\n  \
+             <ID>\n          \n"
+        );
+        assert!(
+            Cli::try_parse_from(["fabric", "agent-gateway", "integrations", "delete", "in-1", "--yes"]).is_err(),
+            "Agent Gateway's integrations delete takes no --yes"
+        );
+    }
+}
+
 #[cfg(test)]
 mod secrets_certs_tests {
     use std::io::Write;
@@ -8959,7 +10911,9 @@ mod secrets_certs_tests {
     /// the recording instead of failing to connect unseen. `connection: close`
     /// makes the client open a new connection per request, so a name lookup's
     /// list and the call that follows it arrive as two accepts.
-    async fn scripted_server(responses: &[(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(super) async fn scripted_server(
+        responses: &[(&'static str, &'static str)]
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -9111,6 +11065,43 @@ mod secrets_certs_tests {
             .expect("a document to print");
 
         assert_eq!(revealed["private_key_pem"], json!("test-pem"));
+    }
+
+    #[test]
+    fn drop_keys_removes_the_named_fields_at_any_depth_and_names_those_that_held_a_value() {
+        let mut value = json!([
+            {"id": "g-1", "refresh_token": "test-refresh"},
+            {"id": "g-2", "nested": {"access_token": null, "refresh_token": "test-refresh"}},
+        ]);
+
+        let held = drop_keys(&mut value, &["access_token", "refresh_token"]);
+
+        assert_eq!(value, json!([{"id": "g-1"}, {"id": "g-2", "nested": {}}]));
+        assert_eq!(held, ["refresh_token"]);
+    }
+
+    #[test]
+    fn the_hidden_fields_note_names_each_field_and_no_flag() {
+        assert_eq!(hidden_fields_note(&["private_key_pem"]).as_deref(), Some("note: hid 'private_key_pem'."));
+        assert_eq!(
+            hidden_fields_note(&["access_token", "refresh_token"]).as_deref(),
+            Some("note: hid 'access_token', 'refresh_token'.")
+        );
+        assert_eq!(hidden_fields_note(&[]), None);
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn a_masked_placeholder_refusal_names_no_flag_once_reworded_for_a_command_without_reveal() {
+        let refusal = reject_masked_values(&json!({"private_key_pem": MASKED_VALUE})).expect_err("a masked document");
+
+        assert_eq!(
+            without_reveal_hint(refusal).to_string(),
+            "the request body still carries the masked placeholder <hidden; pass --reveal to show>; this command has \
+             no --reveal, so remove the masked field to leave the stored credential untouched, or put the real value \
+             in its place"
+        );
+        assert_eq!(without_reveal_hint(anyhow::anyhow!("other")).to_string(), "other");
     }
 
     #[tokio::test]
@@ -9717,6 +11708,27 @@ mod secrets_certs_tests {
         assert_eq!(request_lines(&requests), ["GET /api/v1/secrets HTTP/1.1"]);
     }
 
+    #[tokio::test]
+    async fn the_gateway_secret_lookup_refusals_keep_their_exact_wording() {
+        let without_id = r#"[{"secret_id":"stripe-old","name":"Stripe"}]"#;
+        let (host, _) = scripted_server(&[(OK, r#"{"secrets":[]}"#), (OK, without_id)]).await;
+        let client = GatewayClient::new(host, "agpat_test").expect("client");
+
+        let not_a_list = run_secrets(&client, SecretCommand::Get { secret: "Stripe".to_owned() }, false, Output::Table)
+            .await
+            .expect_err("the list is not an array");
+        let unclear = run_secrets(&client, SecretCommand::Get { secret: "Stripe".to_owned() }, false, Output::Table)
+            .await
+            .expect_err("the match has no id");
+
+        assert_eq!(not_a_list.to_string(), "the gateway's secret list is not a JSON array");
+        assert_eq!(
+            unclear.to_string(),
+            "the gateway listed a secret named 'Stripe' without its id, so the CLI can't tell which one you mean; \
+             pass the secret's id instead"
+        );
+    }
+
     #[test]
     fn only_the_canonical_uuid_shape_counts_as_an_id() {
         assert!(is_uuid(UUID));
@@ -9891,16 +11903,32 @@ mod secrets_certs_tests {
 
     #[test]
     fn an_update_must_say_whether_it_replaces_the_value() {
-        let error = check_secret_update(&json!({"value": "new"})).expect_err("an ambiguous value must be rejected");
+        let error = check_secret_update(Product::AgentGateway, &json!({"value": "new"}))
+            .expect_err("an ambiguous value must be rejected");
 
         assert!(
             error
                 .to_string()
                 .contains("\"update_value\": true")
         );
-        check_secret_update(&json!({"value": "new", "update_value": true})).expect("an explicit replacement");
-        check_secret_update(&json!({"value": "new", "update_value": false})).expect("an explicit no-op");
-        check_secret_update(&json!({"name": "Renamed"})).expect("an update that leaves the value alone");
+        assert_eq!(
+            error.to_string(),
+            r#"the document sets "value" without "update_value": true, and the gateway would keep the stored secret; add "update_value": true to replace it, or drop "value" to leave it alone"#
+        );
+        check_secret_update(Product::AgentGateway, &json!({"value": "new", "update_value": true}))
+            .expect("an explicit replacement");
+        check_secret_update(Product::AgentGateway, &json!({"value": "new", "update_value": false}))
+            .expect("an explicit no-op");
+        check_secret_update(Product::AgentGateway, &json!({"name": "Renamed"}))
+            .expect("an update that leaves the value alone");
+    }
+
+    /// The full refusal of a masked document on a command that offers
+    /// --reveal, pinned so the Agent Gateway text cannot change unnoticed.
+    pub(super) fn masked_refusal() -> String {
+        format!(
+            "the request body still carries the masked placeholder {MASKED_VALUE}; re-read the entity with --reveal, or remove the masked field to leave the stored credential untouched"
+        )
     }
 
     #[test]
@@ -9909,11 +11937,7 @@ mod secrets_certs_tests {
 
         let error = reject_masked_values(&round_tripped).expect_err("a masked value must be refused");
 
-        assert!(
-            error
-                .to_string()
-                .contains("--reveal")
-        );
+        assert_eq!(error.to_string(), masked_refusal());
         reject_masked_values(&json!({"id": "s-1", "value": "sk_live_1"})).expect("a real value");
         reject_masked_values(&json!({"id": "cert-1", "private_key_pem": null})).expect("no credential at all");
     }
@@ -9929,11 +11953,7 @@ mod secrets_certs_tests {
 
         let error = read_json(file.path()).expect_err("a masked document must be refused");
 
-        assert!(
-            error
-                .to_string()
-                .contains("--reveal")
-        );
+        assert_eq!(error.to_string(), masked_refusal());
 
         let mut clean = tempfile::NamedTempFile::new().expect("temp file");
         write!(clean, r#"{{"name":"Edge","private_key_pem":"test-pem"}}"#).expect("write");
@@ -9961,11 +11981,7 @@ mod secrets_certs_tests {
         .await
         .expect_err("a masked inline body must be refused");
 
-        assert!(
-            error
-                .to_string()
-                .contains("--reveal")
-        );
+        assert_eq!(error.to_string(), masked_refusal());
         assert_eq!(request_line(&request), "", "the refused body must not reach the gateway");
 
         let (host, request) = recording_server("HTTP/1.1 200 OK", r#"{"id":"s-1"}"#).await;
@@ -9988,8 +12004,14 @@ mod secrets_certs_tests {
 
     #[test]
     fn masked_values_are_found_at_any_depth() {
-        assert!(contains_masked_value(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}])));
-        assert!(!contains_masked_value(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}])));
+        assert_eq!(
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": MASKED_VALUE}}]), MASKED_VALUE),
+            Some(vec!["certificate", "private_key_pem"])
+        );
+        assert_eq!(
+            placeholder_segments(&json!([{"certificate": {"private_key_pem": "-----BEGIN"}}]), MASKED_VALUE),
+            None
+        );
     }
 
     #[test]
@@ -10604,7 +12626,7 @@ fn surface_body(args: SurfaceCreateArgs) -> Result<Value> {
 }
 
 #[derive(Debug, Subcommand)]
-enum UserCommand {
+pub(crate) enum UserCommand {
     /// List users.
     List,
     /// Get a user by ID.
@@ -10658,7 +12680,7 @@ const USERS_UPDATE_EXAMPLES: &str = r#"Examples:
       <user-id> --file -"#;
 
 #[derive(Debug, Subcommand)]
-enum IdentityCommand {
+pub(crate) enum IdentityCommand {
     /// List did:webvh identities.
     List,
     /// Get an identity by ID.
@@ -10810,7 +12832,7 @@ const IDENTITIES_TRANSFER_EXAMPLES: &str = r#"Examples:
     }"#;
 
 #[derive(Debug, Subcommand)]
-enum TrustPolicyCommand {
+pub(crate) enum TrustPolicyCommand {
     /// Get an identity's trust-score policy.
     ///
     /// The gateway returns its built-in defaults for an identity that has
@@ -10826,7 +12848,8 @@ enum TrustPolicyCommand {
     Set {
         id: String,
         /// JSON document `{"config": {...}}`. A bare policy, without the
-        /// `config` wrapper, is rejected before anything is sent.
+        /// `config` wrapper, is rejected before the token or the policy is
+        /// sent.
         #[arg(short, long)]
         file: PathBuf,
     },
@@ -10841,7 +12864,7 @@ const IDENTITIES_TRUST_POLICY_SET_EXAMPLES: &str = r#"Examples:
       --file trust-policy.json"#;
 
 #[derive(Debug, Subcommand)]
-enum ApiKeyCommand {
+pub(crate) enum ApiKeyCommand {
     /// List API keys across every Agent Surface, or for one of them.
     List {
         /// ID of the Agent Surface to list keys for; a surface name is not
@@ -10928,28 +12951,28 @@ enum ApiKeyCommand {
 /// key by its surface and then its own id, so a command given the key alone
 /// looks the surface up first.
 #[derive(Debug, Args)]
-struct ApiKeySurfaceArgs {
+pub(crate) struct ApiKeySurfaceArgs {
     /// ID of the Agent Surface the key belongs to; a surface name is not
     /// accepted. Omit to look it up by key id.
     #[arg(long)]
-    agent_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
-struct ApiKeyCreateArgs {
+pub(crate) struct ApiKeyCreateArgs {
     /// ID of the Agent Surface the key belongs to; a surface name is not
     /// accepted (see `fabric agent-gateway surfaces list`).
-    agent_id: String,
+    pub(crate) agent_id: String,
     /// External client identifier the key is issued to.
     #[arg(long, required_unless_present = "file")]
-    client_id: Option<String>,
+    pub(crate) client_id: Option<String>,
     /// Label as name=value. Repeat for multiple labels.
     #[arg(long = "label", value_parser = parse_label)]
-    labels: Vec<(String, String)>,
+    pub(crate) labels: Vec<(String, String)>,
     /// JSON document `{client_id, labels?}`. The other creation flags are
     /// ignored when it is set.
     #[arg(short, long)]
-    file: Option<PathBuf>,
+    pub(crate) file: Option<PathBuf>,
 }
 
 /// Examples shown at the bottom of `api-keys create --help`.
@@ -11007,7 +13030,8 @@ enum TenantOwnershipCommand {
     },
     /// Assign a resource to a tenant, or clear its tenant ownership.
     ///
-    /// Pass exactly one of --tenant or --clear; with neither, nothing is sent.
+    /// Pass exactly one of --tenant or --clear; with neither, the command
+    /// fails before the token or the change is sent.
     /// The change applies at once, with no confirmation prompt. The gateway
     /// blocks a move that would make one of the resource's references cross
     /// tenants, and any move of a system-owned resource; the error then points
@@ -11110,8 +13134,20 @@ impl OwnershipKind {
     }
 }
 
+/// An Agent Stream `integrations` command: the shared CRUD commands, or one
+/// of the two read-only routes only Agent Stream has.
+#[cfg(feature = "agent-stream")]
+pub(crate) enum SharedIntegrationCommand {
+    Crud(CrudCommand),
+    /// `GET /v1/integrations/config`: the types and categories on offer.
+    Config,
+    /// `GET /v1/integrations/runtime-variables`: the variables each category's
+    /// content can use.
+    RuntimeVariables,
+}
+
 #[derive(Debug, Subcommand)]
-enum JwtStrategyCommand {
+pub(crate) enum JwtStrategyCommand {
     #[command(flatten)]
     Crud(CrudCommand),
     /// Check that a JWKS URI is reachable and serves a parseable key set.
@@ -11160,41 +13196,81 @@ async fn run_users(
     client: &GatewayClient,
     command: UserCommand,
 ) -> Result<Value> {
+    command.refuse_reserved_route(client.product())?;
     match command {
         UserCommand::List => {
             client
-                .request(Method::GET, "/v1/users", None)
+                .request(Method::GET, USERS_PATH, None)
                 .await
         }
         UserCommand::Get { user_id } => {
             client
-                .request(Method::GET, &entity_path("/v1/users", &user_id), None)
+                .request(Method::GET, &entity_path(USERS_PATH, &user_id), None)
                 .await
         }
         UserCommand::Update { user_id, file } => {
-            reject_reserved_user_route(&user_id)?;
             client
-                .request(Method::PUT, &entity_path("/v1/users", &user_id), Some(read_json(&file)?))
+                .request(Method::PUT, &entity_path(USERS_PATH, &user_id), Some(read_json(&file)?))
                 .await
         }
         UserCommand::Delete { user_id } => {
             client
-                .request(Method::DELETE, &entity_path("/v1/users", &user_id), None)
+                .request(Method::DELETE, &entity_path(USERS_PATH, &user_id), None)
                 .await
         }
     }
 }
 
-/// Rejects the static `/v1/users/integrations` route as a user id. It answers
-/// PUT by replacing the gateway's whole user-integration configuration, whose
-/// only field is defaulted, so any document sent there — a user record, or
-/// `{}` — would clear every assignment and report success.
-fn reject_reserved_user_route(user_id: &str) -> Result<()> {
+/// Rejects `integrations` as the user id of an update. On Agent Stream,
+/// `/v1/users/integrations` is a separate route that answers PUT by replacing
+/// the whole user-integration configuration, so any document sent there, a
+/// user record or `{}`, would clear every assignment and report success.
+/// The Agent Gateway refusal is left as it was on purpose. The refusal names
+/// the `api` command of `product`.
+fn reject_reserved_user_route(
+    product: Product,
+    user_id: &str,
+) -> Result<()> {
     if user_id == "integrations" {
         bail!(
-            "'integrations' is a reserved route, not a user id; use `fabric agent-gateway api put \
-             /v1/users/integrations --file <file>` to rewrite the assignments"
+            "'integrations' is a reserved route, not a user id; use `{} api put /v1/users/integrations --file \
+             <file>` to rewrite the assignments",
+            product.command()
         );
+    }
+    Ok(())
+}
+
+impl UserCommand {
+    /// Fails, as [`reject_reserved_user_route`] and
+    /// [`reject_reserved_user_delete`] do, for an update or delete on `product`
+    /// that names the reserved `integrations` route as a user id. `run_users`
+    /// checks it on both products, and an Agent Stream command also checks it
+    /// before the host is asked which product it is, so a refused command
+    /// sends nothing at all there.
+    pub(crate) fn refuse_reserved_route(
+        &self,
+        product: Product,
+    ) -> Result<()> {
+        match self {
+            Self::Update { user_id, .. } => reject_reserved_user_route(product, user_id),
+            Self::Delete { user_id } => reject_reserved_user_delete(product, user_id),
+            Self::List | Self::Get { .. } => Ok(()),
+        }
+    }
+}
+
+/// Rejects `integrations` as the user id of a delete on Agent Stream, where
+/// `/v1/users/integrations` is the user-integrations route rather than a
+/// user. That route answers only GET and PUT, so a DELETE there could never
+/// remove a user. On Agent Gateway the delete is left as it was on purpose
+/// and is sent as typed.
+fn reject_reserved_user_delete(
+    product: Product,
+    user_id: &str,
+) -> Result<()> {
+    if product == Product::AgentStream && user_id == "integrations" {
+        bail!("'integrations' is a reserved route, not a user id, so there is no user to delete");
     }
     Ok(())
 }
@@ -11206,24 +13282,22 @@ async fn run_identities(
     match command {
         IdentityCommand::List => {
             let value = client
-                .request(Method::GET, "/v1/identities", None)
+                .request(Method::GET, IDENTITIES_PATH, None)
                 .await?;
             Ok(unwrap_collection(value, "identities"))
         }
         IdentityCommand::Get { id, reveal } => {
             let mut value = client
-                .request(Method::GET, &entity_path("/v1/identities", &id), None)
+                .request(Method::GET, &entity_path(IDENTITIES_PATH, &id), None)
                 .await?;
             if !reveal && redact_key_pair(&mut value) {
-                eprintln!(
-                    "note: hid 'key_pair', which carries this identity's private key. Pass --reveal to include it."
-                );
+                eprintln!("{}", hidden_key_pair_note(client.product()));
             }
             Ok(value)
         }
         IdentityCommand::Create { file } => {
             client
-                .request(Method::POST, "/v1/identities", Some(create_identity_body(file.as_deref())?))
+                .request(Method::POST, IDENTITIES_PATH, Some(create_identity_body(client.product(), file.as_deref())?))
                 .await
         }
         IdentityCommand::Update { id, file } => {
@@ -11233,14 +13307,14 @@ async fn run_identities(
         }
         IdentityCommand::RotateKeys { id, file } => {
             client
-                .request(Method::POST, &identity_action(&id, "rotate-keys"), Some(rotate_keys_body(file.as_deref())?))
+                .request(
+                    Method::POST,
+                    &identity_action(&id, "rotate-keys"),
+                    Some(rotate_keys_body(client.product(), file.as_deref())?),
+                )
                 .await
         }
-        IdentityCommand::Transfer { id, file } => {
-            client
-                .request(Method::POST, &identity_action(&id, "transfer"), Some(read_json(&file)?))
-                .await
-        }
+        IdentityCommand::Transfer { id, file } => transfer_identity(client, &id, read_json(&file)?).await,
         IdentityCommand::History { id } => {
             client
                 .request(Method::GET, &identity_action(&id, "history"), None)
@@ -11254,16 +13328,32 @@ async fn run_identities(
             }
             TrustPolicyCommand::Set { id, file } => {
                 client
-                    .request(Method::PUT, &identity_action(&id, "policy"), Some(trust_policy_body(&file)?))
+                    .request(
+                        Method::PUT,
+                        &identity_action(&id, "policy"),
+                        Some(trust_policy_body(client.product(), &file)?),
+                    )
                     .await
             }
         },
         IdentityCommand::Deactivate { id } => {
             client
-                .request(Method::DELETE, &entity_path("/v1/identities", &id), None)
+                .request(Method::DELETE, &entity_path(IDENTITIES_PATH, &id), None)
                 .await
         }
     }
+}
+
+/// Transfers the identity `id` with `document`, the request body
+/// `identities transfer` reads from its file.
+async fn transfer_identity(
+    client: &GatewayClient,
+    id: &str,
+    document: Value,
+) -> Result<Value> {
+    client
+        .request(Method::POST, &identity_action(id, "transfer"), Some(document))
+        .await
 }
 
 /// Builds the path of an identity sub-resource such as `history`, or of a POST
@@ -11272,7 +13362,7 @@ fn identity_action(
     id: &str,
     action: &str,
 ) -> String {
-    format!("{}/{action}", entity_path("/v1/identities", id))
+    format!("{}/{action}", entity_path(IDENTITIES_PATH, id))
 }
 
 /// Reads a request body from `file`, falling back to an empty JSON object.
@@ -11292,13 +13382,17 @@ fn optional_json_body(file: Option<&Path>) -> Result<Value> {
 /// deserializes to no key pair at all: the gateway generates one of its own,
 /// installs it and answers 201, leaving the caller holding a private key
 /// that does not control the DID they were just given.
-fn create_identity_body(file: Option<&Path>) -> Result<Value> {
+fn create_identity_body(
+    product: Product,
+    file: Option<&Path>,
+) -> Result<Value> {
     let body = optional_json_body(file)?;
     if carries_a_bare_key_pair(&body) {
         bail!(
             "--file document must wrap the key pair. Send {CREATE_KEY_PAIR_EXAMPLE} instead, keeping any did_path \
-             and metadata beside key_pair. Both keys are JWKs, not PEM: the private one carries crv, x and d. The \
-             gateway ignores an unwrapped document and installs a key pair of its own instead."
+             and metadata beside key_pair. Both keys are JWKs, not PEM: the private one carries crv, x and d. {} \
+             ignores an unwrapped document and installs a key pair of its own instead.",
+            sentence_case(product.message_subject())
         );
     }
     Ok(body)
@@ -11326,12 +13420,29 @@ fn carries_a_bare_key_pair(body: &Value) -> bool {
         .any(|field| body.get(field).is_some())
 }
 
+/// `text` with its first letter in upper case, for a product name such as
+/// [`Product::message_subject`] that opens a sentence.
+fn sentence_case(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map_or_else(String::new, |first| {
+            first
+                .to_uppercase()
+                .chain(letters)
+                .collect()
+        })
+}
+
 /// Reads a rotate-keys body, refusing one that does not carry the
 /// `new_key_pair` wrapper. `RotateKeysRequest` holds that single optional
 /// field and does not deny unknown ones, so an unwrapped key pair
 /// deserializes to `None`: the gateway generates a pair of its own, installs
 /// it and answers 200, leaving the operator's key silently unused.
-fn rotate_keys_body(file: Option<&Path>) -> Result<Value> {
+fn rotate_keys_body(
+    product: Product,
+    file: Option<&Path>,
+) -> Result<Value> {
     let body = optional_json_body(file)?;
     if file.is_some()
         && body
@@ -11340,8 +13451,9 @@ fn rotate_keys_body(file: Option<&Path>) -> Result<Value> {
     {
         bail!(
             "--file document must wrap the key pair. Send {ROTATE_KEY_PAIR_EXAMPLE} instead. Both keys are JWKs, \
-             not PEM: the private one carries crv, x and d. The gateway ignores an unwrapped document and installs \
-             a key pair of its own instead."
+             not PEM: the private one carries crv, x and d. {} ignores an unwrapped document and installs a key \
+             pair of its own instead.",
+            sentence_case(product.message_subject())
         );
     }
     Ok(body)
@@ -11351,18 +13463,36 @@ fn rotate_keys_body(file: Option<&Path>) -> Result<Value> {
 /// is a required field of the request, so the gateway answers one with a 422
 /// naming it; refusing here says which document to send instead, and the
 /// document to edit is the one `trust-policy get` returns.
-fn trust_policy_body(file: &Path) -> Result<Value> {
+fn trust_policy_body(
+    product: Product,
+    file: &Path,
+) -> Result<Value> {
     let body = read_json(file)?;
     if body
         .get("config")
         .is_none_or(Value::is_null)
     {
         bail!(
-            "--file document must wrap the policy: {{\"config\": {{...}}}}. Take the document to edit from `fabric \
-             agent-gateway identities trust-policy get <id> --output json`, which carries the policy under the same key."
+            "--file document must wrap the policy: {{\"config\": {{...}}}}. Take the document to edit from `{} \
+             identities trust-policy get <id> --output json`, which carries the policy under the same key.",
+            product.command()
         );
     }
     Ok(body)
+}
+
+/// The note `identities get` prints on standard error once it has removed an
+/// identity's `key_pair`. Agent Gateway sends the private key there, so its
+/// note says so and names --reveal. Agent Stream's `identities get` has no
+/// --reveal and sends the public key only, so its note only says the field was
+/// hidden.
+fn hidden_key_pair_note(product: Product) -> &'static str {
+    match product {
+        Product::AgentGateway => {
+            "note: hid 'key_pair', which carries this identity's private key. Pass --reveal to include it."
+        }
+        Product::AgentStream => "note: hid 'key_pair'.",
+    }
 }
 
 /// Removes an identity's `key_pair`, reporting whether one was present.
@@ -11437,10 +13567,11 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("revoke", &key_id, async {
-                    format!(
-                        "Revoke API key {} of Agent Surface {}?",
-                        describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
-                        sanitize_whole(&agent_id)
+                    api_key_prompt(
+                        client.product(),
+                        ApiKeyAction::Revoke,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &agent_id,
                     )
                 })
                 .await?
@@ -11459,10 +13590,11 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("rotate", &key_id, async {
-                    format!(
-                        "Rotate API key {} of Agent Surface {}? Its current secret will stop working immediately.",
-                        describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
-                        sanitize_whole(&agent_id)
+                    api_key_prompt(
+                        client.product(),
+                        ApiKeyAction::Rotate,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &agent_id,
                     )
                 })
                 .await?
@@ -11481,10 +13613,11 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("delete", &key_id, async {
-                    format!(
-                        "Delete API key {} of Agent Surface {}?",
-                        describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
-                        sanitize_whole(&agent_id)
+                    api_key_prompt(
+                        client.product(),
+                        ApiKeyAction::Delete,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &agent_id,
                     )
                 })
                 .await?
@@ -11500,14 +13633,42 @@ async fn run_api_keys(
     }
 }
 
-/// Resolves the Agent Surface a key id belongs to, so that a key can be
-/// addressed by itself: every single-key route takes both ids, but
-/// `GET /v1/api-keys` reports each key's own `agent_id`. Key ids are random
-/// and their uniqueness is not enforced, so a collision is refused rather
-/// than guessed at. `--agent-id` skips the lookup, which a caller whose
-/// token carries `api_keys.edit` or `api_keys.delete` without
-/// `api_keys.view` needs: the key's own route is open to them, the
-/// collection is not.
+/// What a confirmation prompt of an API key command asks to do.
+#[derive(Clone, Copy)]
+enum ApiKeyAction {
+    Revoke,
+    Rotate,
+    Delete,
+}
+
+/// The confirmation prompt of an API key command, such as `Revoke API key
+/// 'billing' (atgk_1) on <host> of Agent Surface s-1?`, where `target` is what
+/// [`describe_target`] names the key as. A rotate also says that the current
+/// secret stops working.
+fn api_key_prompt(
+    product: Product,
+    action: ApiKeyAction,
+    target: &str,
+    agent_id: &str,
+) -> String {
+    let (verb, warning) = match action {
+        ApiKeyAction::Revoke => ("Revoke", ""),
+        ApiKeyAction::Rotate => ("Rotate", " Its current secret will stop working immediately."),
+        ApiKeyAction::Delete => ("Delete", ""),
+    };
+    format!("{verb} API key {target} of {} {}?{warning}", product.surface_noun(), sanitize_whole(agent_id))
+}
+
+/// Resolves the surface a key id belongs to, an Agent Surface on Agent
+/// Gateway or a Surface on Agent Stream, so that a key can be addressed by
+/// itself: every single-key route takes both ids, but `GET /v1/api-keys`
+/// reports each key's own `agent_id`. Key ids are random and their uniqueness
+/// is not enforced, so a collision is refused rather than guessed at.
+/// `--agent-id` skips the lookup, which a caller whose token carries
+/// `api_keys.edit` or `api_keys.delete` without `api_keys.view` needs: the
+/// key's own route is open to them, the collection is not. Messages name the
+/// surface with [`Product::surface_noun`] and show the key id the user typed
+/// cleaned with [`sanitize_whole`], so it cannot drive the terminal.
 async fn resolve_api_key_surface(
     client: &GatewayClient,
     key_id: &str,
@@ -11516,34 +13677,46 @@ async fn resolve_api_key_surface(
     if let Some(agent_id) = surface.agent_id {
         return Ok(agent_id);
     }
+    let product = client.product();
+    let surface = product.surface_noun();
+    let shown = sanitize_whole(key_id);
     let keys = client
         .request(Method::GET, "/v1/api-keys", None)
         .await
         .with_context(|| {
             format!(
-                "look up which Agent Surface API key '{key_id}' belongs to; pass --agent-id <surface-id> to skip \
-                 the lookup"
+                "look up which {surface} API key '{shown}' belongs to; pass --agent-id <surface-id> to skip the \
+                 lookup"
             )
         })?;
-    let surfaces = surfaces_carrying_key(&keys, key_id)?;
+    let surfaces = surfaces_carrying_key(product, &keys, key_id)?;
     match surfaces.as_slice() {
         [agent_id] => Ok((*agent_id).to_owned()),
-        [] => bail!("API key '{key_id}' not found on any Agent Surface this token can see"),
+        [] => bail!("API key '{shown}' not found on any {surface} this token can see"),
         _ => bail!(
-            "API key '{key_id}' is on more than one Agent Surface ({}); pass --agent-id <surface-id> to choose one",
-            surfaces.join(", ")
+            "API key '{shown}' is on more than one {surface} ({}); pass --agent-id <surface-id> to choose one",
+            surfaces
+                .iter()
+                .map(|agent_id| sanitize_for_terminal(agent_id))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
 
-/// Collects the Agent Surfaces a key id appears on in a key collection.
+/// Collects the ids of the surfaces, Agent Surfaces on Agent Gateway or
+/// Surfaces on Agent Stream, that a key id appears on in a key collection.
+/// A collection that is not a list is refused, naming `product`.
 fn surfaces_carrying_key<'a>(
+    product: Product,
     keys: &'a Value,
     key_id: &str,
 ) -> Result<Vec<&'a str>> {
     let rows = keys
         .as_array()
-        .context("gateway answered the API key collection with something other than a list")?;
+        .with_context(|| {
+            format!("{} answered the API key collection with something other than a list", product.message_name())
+        })?;
     Ok(rows
         .iter()
         .filter(|key| {
@@ -11561,7 +13734,7 @@ fn surfaces_carrying_key<'a>(
 /// Prints the outcome of a delete or an update: the confirmation line in table
 /// mode, even when the gateway sent a document back, and the gateway's own
 /// answer with `--output json`.
-fn print_outcome(
+pub(crate) fn print_outcome(
     value: &Value,
     output: Output,
     confirmation: &str,
@@ -11591,7 +13764,7 @@ fn outcome_line(
 
 /// Parses a `--label` occurrence of the form `name=value`, splitting it the
 /// same way a required header is split but naming the label's own syntax.
-fn parse_label(raw: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_label(raw: &str) -> Result<(String, String), String> {
     parse_required_header(raw).map_err(|_| format!("expected name=value with both non-empty, got '{raw}'"))
 }
 
@@ -11648,55 +13821,119 @@ fn print_api_keys(
     print_list(value, output, &tables::API_KEYS, scope)
 }
 
+/// A `tenant-ownership` request with the resource kind as its path name, such
+/// as `secrets`, which is how both products' routes take it. Each product's
+/// command names its own kinds and maps onto this.
+pub(crate) enum OwnershipChange {
+    Impact { kind: &'static str, id: String },
+    Set { kind: &'static str, id: String, owner: OwnershipTarget },
+}
+
+/// Who a `tenant-ownership set` makes the owner of a resource.
+pub(crate) enum OwnershipTarget {
+    /// The tenant with this id.
+    Assign(String),
+    /// No tenant.
+    Clear,
+}
+
+impl OwnershipTarget {
+    /// Reads the --tenant and --clear flags of either product's `set`, and
+    /// refuses neither or both before the change is sent, so an absent tenant
+    /// is never read as a clear.
+    pub(crate) fn from_flags(
+        tenant: Option<String>,
+        clear: bool,
+    ) -> Result<Self> {
+        match (tenant, clear) {
+            (Some(_), true) => bail!("--tenant and --clear cannot be combined"),
+            (Some(tenant), false) => Ok(Self::Assign(tenant)),
+            (None, true) => Ok(Self::Clear),
+            (None, false) => bail!("provide --tenant <tenant-id>, or --clear to remove tenant ownership"),
+        }
+    }
+}
+
+/// Agent Gateway's `set` takes --tenant and --clear as two optional flags, so
+/// a command with neither, or with both, is refused here, before the change
+/// is sent.
+impl TryFrom<TenantOwnershipCommand> for OwnershipChange {
+    type Error = anyhow::Error;
+
+    fn try_from(command: TenantOwnershipCommand) -> Result<Self> {
+        Ok(match command {
+            TenantOwnershipCommand::Impact { kind, id } => Self::Impact { kind: kind.as_str(), id },
+            TenantOwnershipCommand::Set { kind, id, tenant, clear } => Self::Set {
+                kind: kind.as_str(),
+                id,
+                owner: OwnershipTarget::from_flags(tenant, clear)?,
+            },
+        })
+    }
+}
+
 async fn run_tenant_ownership(
     client: &GatewayClient,
     command: TenantOwnershipCommand,
 ) -> Result<Value> {
-    match command {
-        TenantOwnershipCommand::Impact { kind, id } => {
+    run_ownership_change(client, command.try_into()?).await
+}
+
+async fn run_ownership_change(
+    client: &GatewayClient,
+    change: OwnershipChange,
+) -> Result<Value> {
+    match change {
+        OwnershipChange::Impact { kind, id } => {
             client
                 .request(Method::GET, &format!("{}/impact", ownership_path(kind, &id)), None)
                 .await
         }
-        TenantOwnershipCommand::Set { kind, id, tenant, clear } => client
-            .request(Method::PUT, &ownership_path(kind, &id), Some(ownership_body(tenant, clear)?))
+        OwnershipChange::Set { kind, id, owner } => client
+            .request(Method::PUT, &ownership_path(kind, &id), Some(ownership_body(owner)))
             .await
-            .map_err(add_ownership_conflict_hint),
+            .map_err(|error| add_ownership_conflict_hint(client.product(), error)),
     }
 }
 
 fn ownership_path(
-    kind: OwnershipKind,
+    kind: &str,
     id: &str,
 ) -> String {
-    entity_path(&format!("/v1/tenant-ownership/{}", kind.as_str()), id)
+    entity_path(&format!("/v1/tenant-ownership/{kind}"), id)
 }
 
-/// Builds a reassignment body. The gateway reads a missing `tenant_id` as a
-/// request to clear ownership, so clearing has to be asked for outright.
-fn ownership_body(
-    tenant: Option<String>,
-    clear: bool,
-) -> Result<Value> {
-    match (tenant, clear) {
-        (Some(_), true) => bail!("--tenant and --clear cannot be combined"),
-        (Some(tenant), false) => Ok(json!({"tenant_id": tenant})),
-        (None, true) => Ok(json!({"tenant_id": null})),
-        (None, false) => bail!("provide --tenant <tenant-id>, or --clear to remove tenant ownership"),
+/// Builds a reassignment body. Agent Gateway reads a missing `tenant_id` as a
+/// request to clear ownership, so a clear is sent only for
+/// [`OwnershipTarget::Clear`], as an explicit null.
+fn ownership_body(owner: OwnershipTarget) -> Value {
+    match owner {
+        OwnershipTarget::Assign(tenant) => json!({"tenant_id": tenant}),
+        OwnershipTarget::Clear => json!({"tenant_id": null}),
     }
 }
 
-/// Appends a hint pointing at `impact` when a reassignment is blocked. The
-/// gateway answers with the blocking references, but under a constant `error`
-/// string that the shared error extraction reports in their place.
-fn add_ownership_conflict_hint(error: anyhow::Error) -> anyhow::Error {
+/// Appends a hint pointing at `impact` when a reassignment is blocked. Both
+/// products answer with the blocking references, but under a constant `error`
+/// string that the shared error extraction reports in their place:
+/// `tenant_reassignment_blocked` on Agent Gateway and
+/// `tenant_ownership_conflict` on Agent Stream.
+fn add_ownership_conflict_hint(
+    product: Product,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let blocked = match product {
+        Product::AgentGateway => "tenant_reassignment_blocked",
+        Product::AgentStream => "tenant_ownership_conflict",
+    };
     if error
         .to_string()
-        .contains("tenant_reassignment_blocked")
+        .contains(blocked)
     {
-        return error.context(
-            "run `fabric agent-gateway tenant-ownership impact <kind> <id>` to see the references blocking this move",
-        );
+        return error.context(format!(
+            "run `{} tenant-ownership impact <kind> <id>` to see the references blocking this move",
+            product.command()
+        ));
     }
     error
 }
@@ -11706,7 +13943,7 @@ async fn run_jwt_strategies(
     command: JwtStrategyCommand,
 ) -> Result<Value> {
     match command {
-        JwtStrategyCommand::Crud(command) => run_crud(client, "/v1/jwt-verification-strategies", command).await,
+        JwtStrategyCommand::Crud(command) => run_crud(client, JWT_STRATEGIES_PATH, command).await,
         JwtStrategyCommand::ValidateJwksUri { uri } => {
             client
                 .request(Method::POST, "/v1/jwt-verification-strategies/validate-jwks-uri", Some(json!({"uri": uri})))
@@ -12009,6 +14246,15 @@ mod identity_access_tests {
     }
 
     #[test]
+    fn only_the_agent_gateway_key_pair_note_names_reveal() {
+        assert_eq!(
+            hidden_key_pair_note(Product::AgentGateway),
+            "note: hid 'key_pair', which carries this identity's private key. Pass --reveal to include it."
+        );
+        assert_eq!(hidden_key_pair_note(Product::AgentStream), "note: hid 'key_pair'.");
+    }
+
+    #[test]
     fn redacting_reports_an_identity_that_carried_no_key_pair() {
         let mut identity = json!({"id": "i-1"});
         assert!(!redact_key_pair(&mut identity));
@@ -12152,13 +14398,263 @@ mod identity_access_tests {
 
     #[test]
     fn a_collection_that_is_not_a_list_is_not_read_as_no_match() {
-        let error = surfaces_carrying_key(&json!({"error": "nope"}), "atgk_1")
+        let error = surfaces_carrying_key(Product::AgentGateway, &json!({"error": "nope"}), "atgk_1")
             .expect_err("an answer that is not a list says nothing about the key");
         assert!(
             error
                 .to_string()
                 .contains("other than a list")
         );
+    }
+
+    #[test]
+    fn only_agent_stream_refuses_to_delete_the_reserved_integrations_route() {
+        let refusal = reject_reserved_user_delete(Product::AgentStream, "integrations").expect_err("a reserved route");
+
+        assert_eq!(
+            refusal.to_string(),
+            "'integrations' is a reserved route, not a user id, so there is no user to delete"
+        );
+        assert!(reject_reserved_user_delete(Product::AgentGateway, "integrations").is_ok());
+        assert!(reject_reserved_user_delete(Product::AgentStream, "u-1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_gateway_refusals_of_users_and_identities_keep_their_exact_wording() {
+        let client = GatewayClient::new(UNROUTABLE_HOST, "token").expect("client");
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let reserved = run_users(
+            &client,
+            UserCommand::Update {
+                user_id: "integrations".to_owned(),
+                file: PathBuf::from("/nonexistent/user.json"),
+            },
+        )
+        .await
+        .expect_err("a reserved route");
+        let create = run_identities(
+            &client,
+            IdentityCommand::Create {
+                file: Some(json_file(&dir, r#"{"public_key":{"x":"p"}}"#)),
+            },
+        )
+        .await
+        .expect_err("an unwrapped key pair");
+        let rotate = run_identities(
+            &client,
+            IdentityCommand::RotateKeys {
+                id: "i-1".to_owned(),
+                file: Some(json_file(&dir, r#"{"public_key":{"x":"p"}}"#)),
+            },
+        )
+        .await
+        .expect_err("an unwrapped key pair");
+        let trust_policy = run_identities(
+            &client,
+            IdentityCommand::TrustPolicy {
+                command: TrustPolicyCommand::Set {
+                    id: "i-1".to_owned(),
+                    file: json_file(&dir, r#"{"minTrustScore":0.9}"#),
+                },
+            },
+        )
+        .await
+        .expect_err("a bare policy");
+
+        assert_eq!(
+            reserved.to_string(),
+            "'integrations' is a reserved route, not a user id; use `fabric agent-gateway api put \
+             /v1/users/integrations --file <file>` to rewrite the assignments"
+        );
+        assert_eq!(
+            create.to_string(),
+            r#"--file document must wrap the key pair. Send {"key_pair": {"public_key": {"kty": "OKP", "crv": "Ed25519", "x": "<base64url>"}, "private_key": {"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "d": "<base64url>"}}} instead, keeping any did_path and metadata beside key_pair. Both keys are JWKs, not PEM: the private one carries crv, x and d. The gateway ignores an unwrapped document and installs a key pair of its own instead."#
+        );
+        assert_eq!(
+            rotate.to_string(),
+            r#"--file document must wrap the key pair. Send {"new_key_pair": {"public_key": {"kty": "OKP", "crv": "Ed25519", "x": "<base64url>"}, "private_key": {"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "d": "<base64url>"}}} instead. Both keys are JWKs, not PEM: the private one carries crv, x and d. The gateway ignores an unwrapped document and installs a key pair of its own instead."#
+        );
+        assert_eq!(
+            trust_policy.to_string(),
+            r#"--file document must wrap the policy: {"config": {...}}. Take the document to edit from `fabric agent-gateway identities trust-policy get <id> --output json`, which carries the policy under the same key."#
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_api_key_lookup_messages_keep_their_exact_wording() {
+        const COLLISION: &str =
+            r#"[{"key_id":"atgk_1","agent_id":"surface-1"},{"key_id":"atgk_1","agent_id":"surface-2"}]"#;
+        let (missing_host, _missing) = gateway_serving(vec![KEY_COLLECTION]).await;
+        let (collision_host, _collision) = gateway_serving(vec![COLLISION]).await;
+
+        let missing = run_api_keys(
+            &GatewayClient::new(missing_host, "token").expect("client"),
+            by_key_id("atgk_9"),
+            Output::Json,
+        )
+        .await
+        .expect_err("no surface carries the key");
+        let collision = run_api_keys(
+            &GatewayClient::new(collision_host, "token").expect("client"),
+            by_key_id("atgk_1"),
+            Output::Json,
+        )
+        .await
+        .expect_err("two surfaces carry the key");
+        let unreachable = run_api_keys(
+            &GatewayClient::new(UNROUTABLE_HOST, "token").expect("client"),
+            by_key_id("atgk_1"),
+            Output::Json,
+        )
+        .await
+        .expect_err("the lookup cannot reach a gateway here");
+        let not_a_list =
+            surfaces_carrying_key(Product::AgentGateway, &json!({"error": "nope"}), "atgk_1").expect_err("not a list");
+
+        assert_eq!(missing.to_string(), "API key 'atgk_9' not found on any Agent Surface this token can see");
+        assert_eq!(
+            collision.to_string(),
+            "API key 'atgk_1' is on more than one Agent Surface (surface-1, surface-2); pass --agent-id <surface-id> \
+             to choose one"
+        );
+        assert_eq!(
+            unreachable.to_string(),
+            "look up which Agent Surface API key 'atgk_1' belongs to; pass --agent-id <surface-id> to skip the lookup"
+        );
+        assert_eq!(not_a_list.to_string(), "gateway answered the API key collection with something other than a list");
+    }
+
+    /// Surface ids in the collision error come from the server, so a control
+    /// character in one must not reach the terminal.
+    #[tokio::test]
+    async fn the_api_key_collision_error_cleans_the_surface_ids_the_server_sent() {
+        const COLLISION: &str =
+            r#"[{"key_id":"atgk_1","agent_id":"surface-1\u001b[2J"},{"key_id":"atgk_1","agent_id":"surface-2"}]"#;
+        let (host, _requests) = gateway_serving(vec![COLLISION]).await;
+
+        let error =
+            run_api_keys(&GatewayClient::new(host, "token").expect("client"), by_key_id("atgk_1"), Output::Json)
+                .await
+                .expect_err("two surfaces carry the key")
+                .to_string();
+
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(error.contains("(surface-1[2J, surface-2)"), "{error:?}");
+    }
+
+    #[test]
+    fn the_gateway_api_key_prompts_keep_their_exact_wording() {
+        let target = "'billing' (atgk_1) on https://gateway.example";
+
+        assert_eq!(
+            api_key_prompt(Product::AgentGateway, ApiKeyAction::Revoke, target, "surface-1"),
+            "Revoke API key 'billing' (atgk_1) on https://gateway.example of Agent Surface surface-1?"
+        );
+        assert_eq!(
+            api_key_prompt(Product::AgentGateway, ApiKeyAction::Rotate, target, "surface-1"),
+            "Rotate API key 'billing' (atgk_1) on https://gateway.example of Agent Surface surface-1? Its current \
+             secret will stop working immediately."
+        );
+        assert_eq!(
+            api_key_prompt(Product::AgentGateway, ApiKeyAction::Delete, target, "surface-1"),
+            "Delete API key 'billing' (atgk_1) on https://gateway.example of Agent Surface surface-1?"
+        );
+    }
+
+    #[test]
+    fn a_gateway_user_delete_keeps_its_one_line() {
+        assert_eq!(user_delete_line("u-1", &Value::Null), "Deleted user 'u-1'");
+    }
+
+    #[test]
+    fn the_gateway_policy_types_stay_gateway_and_agent_surface() {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let create = command
+            .find_subcommand("agent-gateway")
+            .and_then(|gateway| gateway.find_subcommand("policies"))
+            .and_then(|policies| policies.find_subcommand("create"))
+            .expect("policies create");
+        let values: Vec<String> = create
+            .get_arguments()
+            .find(|argument| argument.get_id() == "policy_type")
+            .expect("--policy-type")
+            .get_possible_values()
+            .iter()
+            .map(|value| value.get_name().to_owned())
+            .collect();
+
+        assert_eq!(values, ["gateway", "agent-surface"]);
+        assert_eq!(PolicyType::Gateway.wire_name(), "gateway");
+        assert_eq!(PolicyType::AgentSurface.wire_name(), "agent_surface");
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn the_agent_stream_policy_types_are_sent_by_their_own_names() {
+        assert_eq!(PolicyType::Appliance.wire_name(), "appliance");
+        assert_eq!(PolicyType::Llm.wire_name(), "llm");
+        assert_eq!(PolicyType::Ide.wire_name(), "ide");
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn the_agent_stream_api_key_prompts_name_a_surface() {
+        let target = "'billing' (ak_1) on http://localhost:8080";
+
+        assert_eq!(
+            api_key_prompt(Product::AgentStream, ApiKeyAction::Revoke, target, "pipe-1"),
+            "Revoke API key 'billing' (ak_1) on http://localhost:8080 of Surface pipe-1?"
+        );
+        assert_eq!(
+            api_key_prompt(Product::AgentStream, ApiKeyAction::Rotate, target, "pipe-1"),
+            "Rotate API key 'billing' (ak_1) on http://localhost:8080 of Surface pipe-1? Its current secret will \
+             stop working immediately."
+        );
+    }
+
+    /// The destination of a transfer is part of the question whatever target
+    /// names the entity, so a target that reads the name another way can't
+    /// drop it.
+    #[cfg(feature = "agent-stream")]
+    #[tokio::test]
+    async fn a_question_names_the_transfer_destination_for_any_target() {
+        let client = GatewayClient::for_agent_stream("http://localhost:9".to_owned(), "aspat_test").expect("client");
+        let confirmation = Confirmation {
+            new_controller: Some("did:web:partner.example.com".to_owned()),
+            ..Confirmation::new("transfer", "i-1", "Transfer everything", Target::Appliance, String::new())
+        };
+
+        assert_eq!(
+            confirmation
+                .question(&client)
+                .await,
+            "Transfer everything on http://localhost:9 to did:web:partner.example.com?"
+        );
+    }
+
+    #[test]
+    fn a_user_delete_names_what_happened_to_the_record() {
+        assert_eq!(user_delete_line("u-1", &json!({"outcome": "removed"})), "Deleted user 'u-1'");
+        assert_eq!(user_delete_line("u-1", &json!({"outcome": "kept"})), "Disabled user 'u-1'");
+    }
+
+    #[test]
+    fn only_an_agent_stream_table_gets_the_kept_user_note() {
+        let kept = json!({"outcome": "kept"});
+
+        assert_eq!(
+            user_kept_note(Product::AgentStream, Output::Table, &kept),
+            Some(
+                "note: the user signs in through an identity provider, so Agent Stream keeps their record, \
+                 disabled, and refuses their sign-ins through that provider"
+            )
+        );
+        assert_eq!(user_kept_note(Product::AgentGateway, Output::Table, &kept), None);
+        assert_eq!(user_kept_note(Product::AgentStream, Output::Json, &kept), None);
+        assert_eq!(user_kept_note(Product::AgentStream, Output::Table, &json!({"outcome": "removed"})), None);
     }
 
     #[test]
@@ -12216,25 +14712,51 @@ mod identity_access_tests {
 
     #[test]
     fn ownership_assigns_a_tenant() {
-        assert_eq!(ownership_body(Some("tenant-1".into()), false).unwrap(), json!({"tenant_id": "tenant-1"}));
+        assert_eq!(ownership_body(OwnershipTarget::Assign("tenant-1".into())), json!({"tenant_id": "tenant-1"}));
+    }
+
+    fn gateway_set(
+        tenant: Option<&str>,
+        clear: bool,
+    ) -> Result<OwnershipChange> {
+        OwnershipChange::try_from(TenantOwnershipCommand::Set {
+            kind: OwnershipKind::Surfaces,
+            id: "s-1".to_owned(),
+            tenant: tenant.map(str::to_owned),
+            clear,
+        })
     }
 
     #[test]
     fn ownership_clears_only_when_asked() {
-        assert_eq!(ownership_body(None, true).unwrap(), json!({"tenant_id": null}));
-        let error = ownership_body(None, false).expect_err("an absent tenant must not silently clear ownership");
-        assert!(
-            error
-                .to_string()
-                .contains("--clear")
+        assert_eq!(ownership_body(OwnershipTarget::Clear), json!({"tenant_id": null}));
+        assert!(matches!(
+            gateway_set(None, true),
+            Ok(OwnershipChange::Set {
+                owner: OwnershipTarget::Clear,
+                ..
+            })
+        ));
+        assert_eq!(
+            gateway_set(None, false)
+                .err()
+                .expect("an absent tenant must not silently clear ownership")
+                .to_string(),
+            "provide --tenant <tenant-id>, or --clear to remove tenant ownership"
         );
-        ownership_body(Some("tenant-1".into()), true).expect_err("--tenant and --clear are mutually exclusive");
+        assert_eq!(
+            gateway_set(Some("tenant-1"), true)
+                .err()
+                .expect("--tenant and --clear are mutually exclusive")
+                .to_string(),
+            "--tenant and --clear cannot be combined"
+        );
     }
 
     #[test]
     fn ownership_set_leaves_the_tenant_choice_to_the_runner() {
         Cli::try_parse_from(["fabric", "agent-gateway", "tenant-ownership", "set", "surfaces", "s-1"])
-            .expect("clap accepts the positional pair; the body builder rejects a missing choice");
+            .expect("clap accepts the positional pair; the conversion into OwnershipChange rejects a missing choice");
     }
 
     #[test]
@@ -12246,7 +14768,7 @@ mod identity_access_tests {
     #[test]
     fn ownership_path_uses_the_gateway_family_name() {
         assert_eq!(
-            ownership_path(OwnershipKind::JwtVerificationStrategies, "s 1"),
+            ownership_path(OwnershipKind::JwtVerificationStrategies.as_str(), "s 1"),
             "/v1/tenant-ownership/jwt-verification-strategies/s+1"
         );
     }
@@ -12262,15 +14784,30 @@ mod identity_access_tests {
     #[test]
     fn blocked_reassignment_points_at_the_impact_report() {
         let error = anyhow::anyhow!("gateway returned 409 Conflict: tenant_reassignment_blocked");
-        let hinted = add_ownership_conflict_hint(error).to_string();
-        assert!(hinted.contains("tenant-ownership impact"));
+        let hinted = add_ownership_conflict_hint(Product::AgentGateway, error).to_string();
+        assert_eq!(
+            hinted,
+            "run `fabric agent-gateway tenant-ownership impact <kind> <id>` to see the references blocking this move"
+        );
+    }
+
+    #[test]
+    fn a_blocked_agent_stream_reassignment_points_at_the_agent_stream_impact_report() {
+        let error = anyhow::anyhow!("Agent Stream returned 409 Conflict: tenant_ownership_conflict");
+        let hinted = add_ownership_conflict_hint(Product::AgentStream, error).to_string();
+        assert_eq!(
+            hinted,
+            "run `fabric agent-stream tenant-ownership impact <kind> <id>` to see the references blocking this move"
+        );
     }
 
     #[test]
     fn other_ownership_errors_are_not_hinted() {
-        let error = anyhow::anyhow!("gateway returned 404 Not Found: surfaces 's-1' not found");
-        let hinted = add_ownership_conflict_hint(error).to_string();
-        assert!(!hinted.contains("tenant-ownership impact"));
+        for product in [Product::AgentGateway, Product::AgentStream] {
+            let error = anyhow::anyhow!("returned 404 Not Found: surfaces 's-1' not found");
+            let hinted = add_ownership_conflict_hint(product, error).to_string();
+            assert!(!hinted.contains("tenant-ownership impact"), "{product:?}");
+        }
     }
 
     #[test]
@@ -12484,8 +15021,11 @@ mod identity_access_tests {
     fn deleting_a_user_confirms_rather_than_printing_null() {
         let cli =
             Cli::try_parse_from(["fabric", "agent-gateway", "users", "delete", "u-1"]).expect("delete should parse");
-        let confirmation = delete_confirmation(&cli.agent_gateway().command)
-            .expect("a 204 with no body must not print the literal `null` in table mode");
+        assert!(
+            delete_confirmation(&cli.agent_gateway().command).is_none(),
+            "the line depends on the answer, so `user_delete_line` builds it"
+        );
+        let confirmation = user_delete_line("u-1", &Value::Null);
 
         assert_eq!(outcome_line(Output::Table, &confirmation), Some("Deleted user 'u-1'"));
         assert_eq!(
@@ -12682,6 +15222,8 @@ mod identity_access_tests {
         for (arguments, line) in [
             (vec!["issuers", "update", "i-1", "-f", "x.json"], "Updated issuer 'i-1'"),
             (vec!["connections", "update", "c-1", "-f", "x.json"], "Updated connection 'c-1'"),
+            (vec!["connection-points", "update", "cp-1", "-f", "x.json"], "Updated connection point 'cp-1'"),
+            (vec!["mediators", "update", "m-1", "-f", "x.json"], "Updated mediator 'm-1'"),
             (vec!["mcp-proxies", "update", "m-1", "-f", "x.json"], "Updated MCP proxy 'm-1'"),
             (
                 vec!["jwt-verification-strategies", "update", "j-1", "-f", "x.json"],
@@ -12749,13 +15291,14 @@ mod identity_access_tests {
     }
 }
 
-/// Runs an `access-tokens` command and prints the result. `list` renders the
-/// shared table, `revoke` prints a confirmation line, `create` and `rotate`
-/// print the new secret alone with their confirmation on standard error, `get`
-/// uses the shared value printer and `scopes` prints one grantable scope per
-/// line. `--output json` always emits the raw gateway response (or, for
+/// Runs an `access-tokens` command and prints the result, for the product
+/// `client` talks to, whose `tokens scopes` command the hints name. `list`
+/// renders the shared table, `revoke` prints a confirmation line, `create` and
+/// `rotate` print the new secret alone with their confirmation on standard
+/// error, `get` uses the shared value printer and `scopes` prints one grantable
+/// scope per line. `--output json` always emits the raw response (or, for
 /// `scopes`, the filtered scope array).
-async fn run_access_tokens(
+pub(crate) async fn run_access_tokens(
     client: &GatewayClient,
     command: AccessTokenCommand,
     output: Output,
@@ -12819,7 +15362,8 @@ async fn run_access_tokens(
             } else {
                 access_token_body(args)?
             };
-            if let Some(expires_at) = require_scopes_and_expiry(&mut body, full_role, unix_now())? {
+            if let Some(expires_at) = require_scopes_and_expiry_of(client.product(), &mut body, full_role, unix_now())?
+            {
                 eprintln!(
                     "note: no expiry was given, so this token expires on {expires_at} ({DEFAULT_TOKEN_LIFETIME_DAYS} days from now)"
                 );
@@ -12827,7 +15371,7 @@ async fn run_access_tokens(
             let value = client
                 .request(Method::POST, "/v1/access-tokens", Some(body))
                 .await
-                .map_err(add_unknown_scope_hint)?;
+                .map_err(|error| add_unknown_scope_hint_of(client.product(), error))?;
             print_issued(&value, output, "Created", "access token", None, Some("token"))?;
         }
         AccessTokenCommand::Scopes => {
@@ -12866,7 +15410,7 @@ fn grantable_scopes(permissions: &Value) -> Vec<String> {
 /// Names what a prompt is about as `'name' (id) on host`, reading the name
 /// from the entity's own route. The name is left out when the gateway has none
 /// or cannot be asked, so the prompt still shows the id and host.
-async fn describe_target(
+pub(crate) async fn describe_target(
     client: &GatewayClient,
     path: &str,
     id: &str,
@@ -12875,17 +15419,65 @@ async fn describe_target(
         .request(Method::GET, path, None)
         .await
         .ok()
-        .and_then(|entity| {
-            ["name", "client_id"]
+        .and_then(|entity| entity_name(&entity, &["name", "client_id"]));
+    named_on_host(client, name, id)
+}
+
+/// [`describe_target`], reading the name from the entity whose id, in one of
+/// `id_fields`, is `id` in the list at `path`, or in its `wrapper` field,
+/// rather than from the entity's own route. A user is named by `username` and
+/// an identity by `did` when it has no `name`.
+#[cfg(feature = "agent-stream")]
+async fn describe_listed(
+    client: &GatewayClient,
+    path: &str,
+    id_fields: &[&str],
+    wrapper: Option<&str>,
+    id: &str,
+) -> String {
+    let name = client
+        .request(Method::GET, path, None)
+        .await
+        .ok()
+        .and_then(|listed| {
+            let entities = match wrapper {
+                Some(field) => listed.get(field)?,
+                None => &listed,
+            };
+            entities
+                .as_array()?
                 .iter()
-                .find_map(|key| {
-                    entity
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(sanitize_for_terminal)
+                .find(|entity| {
+                    id_fields
+                        .iter()
+                        .any(|field| string_field(entity, field) == Some(id))
                 })
+                .and_then(|entity| entity_name(entity, &["name", "client_id", "username", "did"]))
         });
+    named_on_host(client, name, id)
+}
+
+/// The name a prompt shows for an entity: the first of `keys` that is set,
+/// made safe for a terminal.
+fn entity_name(
+    entity: &Value,
+    keys: &[&str],
+) -> Option<String> {
+    keys.iter().find_map(|key| {
+        entity
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(sanitize_for_terminal)
+    })
+}
+
+/// `'name' (id) on host`, or `id on host` without a name.
+fn named_on_host(
+    client: &GatewayClient,
+    name: Option<String>,
+    id: &str,
+) -> String {
     let id = sanitize_whole(id);
     let host = sanitize_for_terminal(client.host());
     match name {
@@ -12894,10 +15486,38 @@ async fn describe_target(
     }
 }
 
+impl AccessTokenCommand {
+    /// Fails, as [`refuse_without_terminal`] does, for a revoke or rotate that
+    /// would ask for a confirmation nobody can give. Called before the host is
+    /// asked which product it is, so a refused command sends nothing at all.
+    pub(crate) fn refuse_without_terminal(&self) -> Result<()> {
+        match self {
+            Self::Revoke(args) => refuse_without_terminal("revoke", &args.id, args.yes),
+            Self::Rotate(args) => refuse_without_terminal("rotate", &args.id, args.yes),
+            Self::List | Self::Get { .. } | Self::Create(_) | Self::Scopes => Ok(()),
+        }
+    }
+}
+
+impl ApiKeyCommand {
+    /// Fails, as [`refuse_without_terminal`] does, for a revoke, rotate, or
+    /// delete that would ask for a confirmation nobody can give. Called before
+    /// the host is asked which product it is, so a refused command sends
+    /// nothing at all.
+    pub(crate) fn refuse_without_terminal(&self) -> Result<()> {
+        match self {
+            Self::Revoke { key_id, yes, .. } => refuse_without_terminal("revoke", key_id, *yes),
+            Self::Rotate { key_id, yes, .. } => refuse_without_terminal("rotate", key_id, *yes),
+            Self::Delete { key_id, yes, .. } => refuse_without_terminal("delete", key_id, *yes),
+            Self::List { .. } | Self::Get { .. } | Self::Create(_) => Ok(()),
+        }
+    }
+}
+
 /// Fails when a destructive action needs a confirmation (`yes` is not set) and
 /// standard input is not a terminal, so the prompt could never be answered.
 /// Called before any lookup, so a refused command sends nothing at all.
-fn refuse_without_terminal(
+pub(crate) fn refuse_without_terminal(
     verb: &str,
     id: &str,
     yes: bool,
@@ -12917,7 +15537,7 @@ fn refuse_without_terminal(
 /// built (it may ask the gateway for a name) once a terminal is known to be
 /// there. Refuses instead of hanging when standard input is not a terminal,
 /// since the prompt could never be answered in that case.
-async fn confirm_action(
+pub(crate) async fn confirm_action(
     verb: &str,
     id: &str,
     prompt: impl std::future::Future<Output = String>,
@@ -12945,19 +15565,31 @@ fn answer_is_yes(answer: &str) -> bool {
 }
 
 /// Seconds since the Unix epoch.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
 }
 
+/// [`require_scopes_and_expiry_of`] for an Agent Gateway token.
+#[cfg(test)]
+fn require_scopes_and_expiry(
+    body: &mut Value,
+    full_role: bool,
+    now: u64,
+) -> Result<Option<String>> {
+    require_scopes_and_expiry_of(Product::AgentGateway, body, full_role, now)
+}
+
 /// Checks a new token's request body before it is sent. A token with no scopes
 /// holds the creator's whole role on the whole appliance, so that has to be
-/// asked for with `--full-role`. A body with no expiry gets one
+/// asked for with `--full-role`, and the refusal names the `tokens scopes`
+/// command of `product`. A body with no expiry gets one
 /// [`DEFAULT_TOKEN_LIFETIME_DAYS`] days after `now`, which is returned so the
 /// caller can say so.
-fn require_scopes_and_expiry(
+fn require_scopes_and_expiry_of(
+    product: Product,
     body: &mut Value,
     full_role: bool,
     now: u64,
@@ -12968,8 +15600,9 @@ fn require_scopes_and_expiry(
         .is_some_and(|scopes| !scopes.is_empty());
     if !has_scopes && !full_role {
         bail!(
-            "a token with no scopes would hold your whole role, so name what it may do with --scope (see `fabric \
-             agent-gateway tokens scopes`), or pass --full-role if that is what you want"
+            "a token with no scopes would hold your whole role, so name what it may do with --scope (see `{} tokens \
+             scopes`), or pass --full-role if that is what you want",
+            product.command()
         );
     }
     let object = body
@@ -12989,7 +15622,7 @@ fn require_scopes_and_expiry(
 }
 
 /// `seconds` since the Unix epoch as an RFC 3339 UTC timestamp.
-fn rfc3339_utc(seconds: u64) -> String {
+pub(crate) fn rfc3339_utc(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64;
     let remainder = seconds % 86_400;
     // Civil date from a day count (Howard Hinnant's algorithm).
@@ -13047,12 +15680,21 @@ fn access_token_body(args: AccessTokenCreateArgs) -> Result<Value> {
     Ok(body)
 }
 
-/// Appends a hint pointing at `fabric agent-gateway tokens scopes` when the gateway rejects
-/// a token creation request for an unknown scope.
+/// [`add_unknown_scope_hint_of`] for an Agent Gateway answer.
+#[cfg(test)]
 fn add_unknown_scope_hint(error: anyhow::Error) -> anyhow::Error {
+    add_unknown_scope_hint_of(Product::AgentGateway, error)
+}
+
+/// Appends a hint pointing at the `tokens scopes` command of `product` when it
+/// rejects a token creation request for an unknown scope.
+fn add_unknown_scope_hint_of(
+    product: Product,
+    error: anyhow::Error,
+) -> anyhow::Error {
     let message = error.to_string();
     if message.contains("unknown scope") {
-        return anyhow::anyhow!("{message} (see `fabric agent-gateway tokens scopes`)");
+        return anyhow::anyhow!("{message} (see `{} tokens scopes`)", product.command());
     }
     error
 }
@@ -13929,11 +16571,7 @@ async fn run_policies(
         } => {
             let policy =
                 std::fs::read_to_string(&policy_file).with_context(|| format!("read {}", policy_file.display()))?;
-            let policy_type = match policy_type {
-                PolicyType::Gateway => "gateway",
-                PolicyType::AgentSurface => "agent_surface",
-            };
-            let body = json!({"id": id, "name": name, "description": description, "policy_type": policy_type, "policy": policy, "enabled": true, "created_at": ""});
+            let body = json!({"id": id, "name": name, "description": description, "policy_type": policy_type.wire_name(), "policy": policy, "enabled": true, "created_at": ""});
             client
                 .request(Method::POST, "/v1/policy-definitions", Some(body))
                 .await
@@ -13964,7 +16602,7 @@ async fn run_policies(
 use crate::client::{REDACTED, RawAuth, clean_for_terminal, gateway_error};
 
 #[derive(Debug, Subcommand)]
-enum AuditCommand {
+pub(crate) enum AuditCommand {
     /// List audit events, newest first.
     ///
     /// The log records gateway traffic, such as delegation, policy decisions,
@@ -13997,43 +16635,43 @@ const AUDIT_LIST_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway audit list --all --output json > audit.json"#;
 
 #[derive(Debug, Args)]
-struct AuditListArgs {
+pub(crate) struct AuditListArgs {
     /// Events per page. The gateway clamps this to 1-500.
     #[arg(long, default_value_t = 100)]
-    limit: usize,
+    pub(crate) limit: usize,
     /// Page to read, counting from 1.
     #[arg(long, default_value_t = 1, conflicts_with = "all")]
-    page: usize,
+    pub(crate) page: usize,
     /// Case-insensitive substring, matched against each whole event as JSON,
     /// so field names and the base64 body of an embedded JWT match too.
     #[arg(long)]
-    filter: Option<String>,
+    pub(crate) filter: Option<String>,
     /// Comma-separated event categories, for example
     /// policy_decision,trust_check,consent_granted,token_injected,payment.
     #[arg(long)]
-    category: Option<String>,
+    pub(crate) category: Option<String>,
     /// Only policy decisions from this request flow; other events are dropped.
     #[arg(long, value_enum)]
-    flow: Option<AuditFlow>,
+    pub(crate) flow: Option<AuditFlow>,
     /// Only policy decisions at this scope; other events are dropped.
     #[arg(long, value_enum)]
-    scope: Option<AuditScope>,
+    pub(crate) scope: Option<AuditScope>,
     /// Only policy decisions with this outcome; other events are dropped.
     /// `deny` leaves out `error` decisions, which also denied the request.
     #[arg(long, value_enum)]
-    decision: Option<AuditDecision>,
+    pub(crate) decision: Option<AuditDecision>,
     /// Read every page instead of one. With --output json the per-page
     /// counters are dropped and total is kept.
     #[arg(long)]
-    all: bool,
+    pub(crate) all: bool,
     /// Print the caller's email and name and the full vp_jwt of each event
     /// instead of a placeholder.
     #[arg(long)]
-    reveal: bool,
+    pub(crate) reveal: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum AuditFlow {
+pub(crate) enum AuditFlow {
     /// Inbound requests at a surface's Access Point.
     #[value(name = "access_point")]
     AccessPoint,
@@ -14054,8 +16692,11 @@ impl AuditFlow {
     }
 }
 
+/// The `scope` of a policy decision in the audit log. Only the Agent Gateway
+/// scopes can be typed after `fabric agent-gateway audit list --scope`; the
+/// Agent Stream ones come from `fabric agent-stream audit list`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum AuditScope {
+pub(crate) enum AuditScope {
     /// The gateway-wide policy, checked before the surface policy.
     Gateway,
     /// The surface policy.
@@ -14068,6 +16709,12 @@ enum AuditScope {
     /// Tools a `tools/list` filter removed from the response.
     #[value(name = "mcp_tool_list")]
     McpToolList,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    Pipe,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    Ide,
 }
 
 impl AuditScope {
@@ -14078,18 +16725,28 @@ impl AuditScope {
             Self::McpTool => "mcp_tool",
             Self::Response => "response",
             Self::McpToolList => "mcp_tool_list",
+            #[cfg(feature = "agent-stream")]
+            Self::Pipe => "pipe",
+            #[cfg(feature = "agent-stream")]
+            Self::Ide => "ide",
         }
     }
 }
 
+/// The outcome of a policy decision in the audit log. `missing_engine` is
+/// recorded by Agent Stream only, so it comes from `fabric agent-stream audit
+/// list` and cannot be typed after `fabric agent-gateway audit list`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum AuditDecision {
+pub(crate) enum AuditDecision {
     /// The policy allowed the request.
     Allow,
     /// The policy denied the request.
     Deny,
     /// The policy could not decide, so the request was denied.
     Error,
+    #[cfg(feature = "agent-stream")]
+    #[value(skip)]
+    MissingEngine,
 }
 
 impl AuditDecision {
@@ -14098,6 +16755,8 @@ impl AuditDecision {
             Self::Allow => "allow",
             Self::Deny => "deny",
             Self::Error => "error",
+            #[cfg(feature = "agent-stream")]
+            Self::MissingEngine => "missing_engine",
         }
     }
 }
@@ -14215,7 +16874,7 @@ impl PaymentStore {
 }
 
 #[derive(Debug, Subcommand)]
-enum MetricsCommand {
+pub(crate) enum MetricsCommand {
     /// Manage the metrics configuration.
     Config {
         #[command(subcommand)]
@@ -14275,7 +16934,7 @@ const METRICS_TRUNCATE_EXAMPLES: &str = r#"Examples:
     fabric agent-gateway metrics truncate --yes"#;
 
 #[derive(Debug, Subcommand)]
-enum MetricsConfigCommand {
+pub(crate) enum MetricsConfigCommand {
     /// Show the metrics configuration.
     Show,
     /// Replace the whole metrics configuration from a JSON document.
@@ -14305,32 +16964,32 @@ const METRICS_CONFIG_SET_EXAMPLES: &str = r#"Examples:
 /// The replacement metrics document, plus the override for the pre-flight
 /// check that refuses one dropping a stored setting.
 #[derive(Debug, Args)]
-struct MetricsFileArgs {
+pub(crate) struct MetricsFileArgs {
     /// JSON request body. Use '-' to read from standard input.
     #[arg(short, long)]
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     /// Skip the check against the live configuration, to remove a stored
     /// setting on purpose.
     #[arg(long)]
-    force: bool,
+    pub(crate) force: bool,
 }
 
 #[derive(Debug, Args)]
-struct MetricsScrapeArgs {
+pub(crate) struct MetricsScrapeArgs {
     /// Prometheus Basic-auth user configured in the gateway's admin settings.
     #[arg(long, requires = "password", env = "FABRIC_METRICS_USERNAME")]
-    username: Option<String>,
+    pub(crate) username: Option<String>,
     /// Password for --username. Prefer FABRIC_METRICS_PASSWORD over passing it
     /// on the command line, where it lands in shell history.
     #[arg(long, requires = "username", env = "FABRIC_METRICS_PASSWORD", hide_env_values = true)]
-    password: Option<String>,
+    pub(crate) password: Option<String>,
     /// Where to write the exposition. '-' is standard output.
     #[arg(long, default_value = "-")]
-    output_file: PathBuf,
+    pub(crate) output_file: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
-enum LogsCommand {
+pub(crate) enum LogsCommand {
     /// Download every log file as one ZIP archive.
     ///
     /// The gateway builds the whole archive in memory before sending it, so
@@ -14397,6 +17056,7 @@ async fn run_audit(
                 || args.scope.is_some()
                 || args.decision.is_some();
             print_audit_table(
+                client.product(),
                 &response,
                 if filtered {
                     Scope::Filtered
@@ -14501,30 +17161,47 @@ async fn fetch_audit_page(
 }
 
 /// Printed to standard error beneath "No audit events yet.", for the operator who
-/// expected events: why the log can be empty, and what it never records.
-const EMPTY_AUDIT_NOTES: [&str; 2] = [
-    "An empty result is ambiguous: the gateway answers 200 with no events when the audit log is empty, when its \
-     audit subsystem failed to start, and when it cannot read the audit file or the file is not valid UTF-8. It \
-     also drops any line of the file it cannot parse without saying so.",
-    "The audit log records gateway traffic (delegation consent and tokens, policy decisions, trust checks, VP \
-     injection, payments, trace terminations); admin API calls such as creating an identity are not audited, \
-     except revoking delegation tokens.",
-];
+/// expected events: why `product`'s log can be empty, and what it never
+/// records. Agent Stream answers 503 instead of an empty page when its audit
+/// log never started, so its first note leaves that case out.
+fn empty_audit_notes(product: Product) -> [&'static str; 2] {
+    match product {
+        Product::AgentGateway => [
+            "An empty result is ambiguous: the gateway answers 200 with no events when the audit log is empty, when \
+             its audit subsystem failed to start, and when it cannot read the audit file or the file is not valid \
+             UTF-8. It also drops any line of the file it cannot parse without saying so.",
+            "The audit log records gateway traffic (delegation consent and tokens, policy decisions, trust checks, VP \
+             injection, payments, trace terminations); admin API calls such as creating an identity are not \
+             audited, except revoking delegation tokens.",
+        ],
+        Product::AgentStream => [
+            "An empty result is ambiguous: Agent Stream answers 200 with no events when the audit log is empty, and \
+             when it cannot read the audit file or the file is not valid UTF-8. It also drops any line of the file \
+             it cannot parse without saying so.",
+            "The audit log records delegation consent and tokens, policy decisions, and changes to the audit \
+             settings; policy decisions only while 'audit_enabled' and 'audit_categories.policies' are both on. \
+             Other admin API calls, such as creating an identity, are not audited, except revoking delegation \
+             tokens.",
+        ],
+    }
+}
 
 fn print_audit_table(
+    product: Product,
     response: &Value,
     scope: Scope,
 ) -> Result<()> {
-    write_audit_table(response, &mut io::stdout().lock(), &mut io::stderr().lock(), scope)
+    write_audit_table(product, response, &mut io::stdout().lock(), &mut io::stderr().lock(), scope)
         .context("print the audit table")
 }
 
 /// Writes the events to `rows` as the shared audit table, or, for an empty
 /// result, "No audit events yet." (or "No matching audit events." when a filter
-/// was given) to `rows` and [`EMPTY_AUDIT_NOTES`] to `notes`,
+/// was given) to `rows` and the [`empty_audit_notes`] of `product` to `notes`,
 /// so piped output stays clean. `rows` is standard output and `notes` standard
 /// error.
 fn write_audit_table(
+    product: Product,
     response: &Value,
     rows: &mut impl io::Write,
     notes: &mut impl io::Write,
@@ -14542,7 +17219,7 @@ fn write_audit_table(
         writeln!(rows, "{line}")?;
     }
     if events.is_empty() {
-        for note in EMPTY_AUDIT_NOTES {
+        for note in empty_audit_notes(product) {
             writeln!(notes, "note: {note}")?;
         }
     }
@@ -15032,11 +17709,31 @@ fn sort_payments_newest_first(rows: &mut [Value]) {
     });
 }
 
+impl MetricsCommand {
+    /// Fails for a `truncate` without --yes, which has no prompt to fall back
+    /// on. `run_metrics` checks it on both products, and an Agent Stream
+    /// command also checks it before the host is asked which product it is, so
+    /// a refused truncate sends nothing at all there.
+    pub(crate) fn refuse_unconfirmed_truncate(&self) -> Result<()> {
+        match self {
+            Self::Truncate { yes: false } => {
+                bail!("pass --yes to confirm truncating stored metrics; this cannot be undone")
+            }
+            Self::Config { .. }
+            | Self::Status
+            | Self::Scrape(_)
+            | Self::TestEndpoint { .. }
+            | Self::Truncate { yes: true } => Ok(()),
+        }
+    }
+}
+
 async fn run_metrics(
     client: &GatewayClient,
     command: MetricsCommand,
     output: Output,
 ) -> Result<()> {
+    command.refuse_unconfirmed_truncate()?;
     match command {
         MetricsCommand::Config {
             command: MetricsConfigCommand::Show,
@@ -15057,10 +17754,7 @@ async fn run_metrics(
         }
         MetricsCommand::Scrape(args) => scrape_metrics(client, args).await,
         MetricsCommand::TestEndpoint { url } => test_metrics_endpoint(client, &url, output).await,
-        MetricsCommand::Truncate { yes } => {
-            if !yes {
-                bail!("pass --yes to confirm truncating stored metrics; this cannot be undone");
-            }
+        MetricsCommand::Truncate { .. } => {
             let value = client
                 .request(Method::POST, "/v1/metrics/truncate", None)
                 .await?;
@@ -15083,7 +17777,7 @@ async fn set_metrics_config(
             .request(Method::GET, "/v1/metrics/config", None)
             .await
             .context("read the live metrics configuration to check what this document would drop")?;
-        reject_dropped_settings(&current, &body)?;
+        reject_dropped_settings(client.product(), &current, &body)?;
     }
     let value = client
         .request(Method::PUT, "/v1/metrics/config", Some(body))
@@ -15119,9 +17813,10 @@ fn metrics_update_message(
 /// treats several settings as optional — `opentelemetry.auth` above all — so
 /// omitting one removes it rather than defaulting it, and the live exporter is
 /// re-applied immediately. Dropping `auth` silently switches collector export
-/// to unauthenticated, so refuse any document that would drop a setting the
-/// gateway currently stores.
+/// to unauthenticated, so refuse any document that would drop a setting
+/// `product` currently stores.
 fn reject_dropped_settings(
+    product: Product,
     current: &Value,
     submitted: &Value,
 ) -> Result<()> {
@@ -15131,10 +17826,11 @@ fn reject_dropped_settings(
         return Ok(());
     }
     bail!(
-        "this document drops {} setting(s) the gateway currently stores: {}. A metrics update replaces the whole \
+        "this document drops {} setting(s) {} currently stores: {}. A metrics update replaces the whole \
          document, so each one would be removed and the live exporter reconfigured without it. Add them, or re-run \
          with --force",
         dropped.len(),
+        product.message_subject(),
         dropped.join(", ")
     )
 }
@@ -15187,16 +17883,24 @@ async fn scrape_metrics(
     // Prometheus Basic check — never from the bearer token, which is why the
     // shared "gateway rejected the bearer token" wording must not be used.
     if status == reqwest::StatusCode::UNAUTHORIZED {
+        let product = client.product();
         match &args.username {
-            Some(username) => bail!("gateway rejected the Prometheus credentials for --username '{username}'"),
+            Some(username) => {
+                bail!("{} rejected the Prometheus credentials for --username '{username}'", product.message_name())
+            }
             None => bail!(
-                "this gateway requires Prometheus credentials on /v1/metrics/prometheus; pass --username and \
-                 --password, which are sent instead of the bearer token"
+                "{} requires Prometheus credentials on /v1/metrics/prometheus; pass --username and --password, \
+                 which are sent instead of the bearer token",
+                // Agent Gateway's wording predates Agent Stream and is kept.
+                match product {
+                    Product::AgentGateway => "this gateway",
+                    Product::AgentStream => product.message_subject(),
+                }
             ),
         }
     }
     if !status.is_success() {
-        return Err(gateway_error(status, &body, &client.secrets(auth)));
+        return Err(client.raw_response_error(status, &body, auth));
     }
     write_response_body(&args.output_file, &scrape_output(&args.output_file, &body))
 }
@@ -15239,25 +17943,38 @@ async fn test_metrics_endpoint(
     print_value(&value, output)
 }
 
+impl LogsCommand {
+    /// Fails for a `truncate` without --yes, which has no prompt to fall back
+    /// on. `run_logs` checks it on both products, and an Agent Stream command
+    /// also checks it before the host is asked which product it is, so a
+    /// refused truncate sends nothing at all there.
+    pub(crate) fn refuse_unconfirmed_truncate(&self) -> Result<()> {
+        match self {
+            Self::Truncate { yes: false } => {
+                bail!("pass --yes to confirm deleting every rotated log file; this cannot be undone")
+            }
+            Self::Download { .. } | Self::Truncate { yes: true } => Ok(()),
+        }
+    }
+}
+
 async fn run_logs(
     client: &GatewayClient,
     command: LogsCommand,
     output: Output,
 ) -> Result<()> {
+    command.refuse_unconfirmed_truncate()?;
     match command {
         LogsCommand::Download { output_file } => {
             let (status, body) = client
                 .download_bytes("/v1/logs/download")
                 .await?;
             if !status.is_success() {
-                return Err(gateway_error(status, &body, &client.secrets(RawAuth::Bearer)));
+                return Err(client.response_error(status, &body));
             }
             write_response_body(&output_file, &body)
         }
-        LogsCommand::Truncate { yes } => {
-            if !yes {
-                bail!("pass --yes to confirm deleting every rotated log file; this cannot be undone");
-            }
+        LogsCommand::Truncate { .. } => {
             let value = client
                 .request(Method::POST, "/v1/logs/truncate", None)
                 .await?;
@@ -15505,7 +18222,7 @@ mod observability_tests {
     /// standard error.
     fn audit_table(response: &Value) -> (String, String) {
         let (mut rows, mut notes) = (Vec::new(), Vec::new());
-        write_audit_table(response, &mut rows, &mut notes, Scope::All).expect("write to memory");
+        write_audit_table(Product::AgentGateway, response, &mut rows, &mut notes, Scope::All).expect("write to memory");
         (String::from_utf8(rows).expect("UTF-8 rows"), String::from_utf8(notes).expect("UTF-8 notes"))
     }
 
@@ -16162,6 +18879,104 @@ mod observability_tests {
     }
 
     #[tokio::test]
+    async fn the_gateway_prometheus_refusals_keep_their_exact_wording() {
+        const UNAUTHORIZED: &[(&str, &str)] = &[("HTTP/1.1 401 Unauthorized", "")];
+        let _guard = PROCESS_ENV_LOCK.lock().await;
+        clear_metrics_credentials();
+
+        let anonymous = error_for(&["fabric", "agent-gateway", "metrics", "scrape"], UNAUTHORIZED).await;
+        let named = error_for(
+            &["fabric", "agent-gateway", "metrics", "scrape", "--username", "prom", "--password", "hunter2"],
+            UNAUTHORIZED,
+        )
+        .await;
+
+        assert_eq!(
+            anonymous,
+            "this gateway requires Prometheus credentials on /v1/metrics/prometheus; pass --username and \
+             --password, which are sent instead of the bearer token"
+        );
+        assert_eq!(named, "gateway rejected the Prometheus credentials for --username 'prom'");
+    }
+
+    #[test]
+    fn the_gateway_dropped_metrics_settings_refusal_keeps_its_exact_wording() {
+        let error = reject_dropped_settings(
+            Product::AgentGateway,
+            &json!({"opentelemetry": {"auth": {"header_name": "x-api-key"}}, "retention": {}}),
+            &json!({"opentelemetry": {}}),
+        )
+        .expect_err("two settings dropped");
+
+        assert_eq!(
+            error.to_string(),
+            "this document drops 2 setting(s) the gateway currently stores: opentelemetry.auth, retention. A \
+             metrics update replaces the whole document, so each one would be removed and the live exporter \
+             reconfigured without it. Add them, or re-run with --force"
+        );
+    }
+
+    #[test]
+    fn the_gateway_empty_audit_notes_keep_their_exact_wording() {
+        let (rows, notes) = audit_table(&json!({"events": []}));
+
+        assert_eq!(rows, "No audit events yet.\n");
+        assert_eq!(
+            notes,
+            "note: An empty result is ambiguous: the gateway answers 200 with no events when the audit log is \
+             empty, when its audit subsystem failed to start, and when it cannot read the audit file or the file is \
+             not valid UTF-8. It also drops any line of the file it cannot parse without saying so.\n\
+             note: The audit log records gateway traffic (delegation consent and tokens, policy decisions, trust \
+             checks, VP injection, payments, trace terminations); admin API calls such as creating an identity are \
+             not audited, except revoking delegation tokens.\n"
+        );
+    }
+
+    #[test]
+    fn the_agent_stream_empty_audit_notes_leave_out_what_agent_stream_does_not_do() {
+        let (mut rows, mut notes) = (Vec::new(), Vec::new());
+        write_audit_table(Product::AgentStream, &json!({"events": []}), &mut rows, &mut notes, Scope::All)
+            .expect("write to memory");
+
+        assert_eq!(String::from_utf8(rows).expect("UTF-8 rows"), "No audit events yet.\n");
+        assert_eq!(
+            String::from_utf8(notes).expect("UTF-8 notes"),
+            "note: An empty result is ambiguous: Agent Stream answers 200 with no events when the audit log is \
+             empty, and when it cannot read the audit file or the file is not valid UTF-8. It also drops any line \
+             of the file it cannot parse without saying so.\n\
+             note: The audit log records delegation consent and tokens, policy decisions, and changes to the \
+             audit settings; policy decisions only while 'audit_enabled' and 'audit_categories.policies' are both \
+             on. Other admin API calls, such as creating an identity, are not audited, except revoking delegation \
+             tokens.\n"
+        );
+    }
+
+    #[test]
+    fn the_gateway_audit_filters_keep_their_values() {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let list = command
+            .find_subcommand("agent-gateway")
+            .and_then(|gateway| gateway.find_subcommand("audit"))
+            .and_then(|audit| audit.find_subcommand("list"))
+            .expect("audit list");
+        let values = |id: &str| -> Vec<String> {
+            list.get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("--{id}"))
+                .get_possible_values()
+                .iter()
+                .map(|value| value.get_name().to_owned())
+                .collect()
+        };
+
+        assert_eq!(values("flow"), ["access_point", "transit_point", "fabric"]);
+        assert_eq!(values("scope"), ["gateway", "surface", "mcp_tool", "response", "mcp_tool_list"]);
+        assert_eq!(values("decision"), ["allow", "deny", "error"]);
+    }
+
+    #[tokio::test]
     async fn logs_download_errors_redact_the_client_token() {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory
@@ -16422,6 +19237,7 @@ mod observability_tests {
         // Omitting an optional nested key removes it, which is how collector
         // authentication gets silently switched off.
         let error = reject_dropped_settings(
+            Product::AgentGateway,
             &current,
             &json!({
                 "opentelemetry": {"enabled": true, "endpoint": "http://collector:4317"},
@@ -16434,8 +19250,12 @@ mod observability_tests {
         assert!(text.contains("opentelemetry.auth"), "got: {text}");
 
         // Whole sections default away the same way.
-        let error = reject_dropped_settings(&current, &json!({"opentelemetry": current["opentelemetry"]}))
-            .expect_err("dropping whole sections must be refused");
+        let error = reject_dropped_settings(
+            Product::AgentGateway,
+            &current,
+            &json!({"opentelemetry": current["opentelemetry"]}),
+        )
+        .expect_err("dropping whole sections must be refused");
         let text = error.to_string();
         assert!(text.contains("retention") && text.contains("advanced"), "got: {text}");
 
@@ -16449,7 +19269,7 @@ mod observability_tests {
                 "retention": {"days": 7},
                 "advanced": {"batch_size": 512}
             });
-            let error = reject_dropped_settings(&current, &submitted)
+            let error = reject_dropped_settings(Product::AgentGateway, &current, &submitted)
                 .expect_err("replacing a stored section with a non-object must be refused");
             let text = error.to_string();
             assert!(text.contains("opentelemetry.auth"), "got: {text}");
@@ -16457,13 +19277,15 @@ mod observability_tests {
 
         // The reverse is a change, not a removal: nothing stored goes away.
         reject_dropped_settings(
+            Product::AgentGateway,
             &json!({"opentelemetry": {"auth": null}}),
             &json!({"opentelemetry": {"auth": {"header_name": "x-api-key"}}}),
         )
         .expect("filling in a setting the gateway stores as null is accepted");
 
-        reject_dropped_settings(&current, &current).expect("an unchanged document is accepted");
+        reject_dropped_settings(Product::AgentGateway, &current, &current).expect("an unchanged document is accepted");
         reject_dropped_settings(
+            Product::AgentGateway,
             &current,
             &json!({"opentelemetry": current["opentelemetry"], "retention": {"days": 30}, "advanced": {"batch_size": 512, "extra": 1}}),
         )
@@ -16591,7 +19413,7 @@ mod observability_tests {
     }
 }
 
-async fn run_api(
+pub(crate) async fn run_api(
     client: &GatewayClient,
     args: ApiArgs,
 ) -> Result<Value> {
@@ -16613,7 +19435,7 @@ async fn run_api(
         .await
 }
 
-fn read_json(path: &Path) -> Result<Value> {
+pub(crate) fn read_json(path: &Path) -> Result<Value> {
     let body = if path == Path::new("-") {
         let mut contents = String::new();
         io::stdin()
@@ -16634,7 +19456,7 @@ fn checked_body(body: Value) -> Result<Value> {
     Ok(body)
 }
 
-fn entity_path(
+pub(crate) fn entity_path(
     base: &str,
     id: &str,
 ) -> String {
@@ -16678,7 +19500,7 @@ fn print_json_or_else(
     Ok(())
 }
 
-fn print_value(
+pub(crate) fn print_value(
     value: &Value,
     output: Output,
 ) -> Result<()> {
@@ -16867,14 +19689,12 @@ fn list_layout(command: &Command) -> Option<&'static Layout> {
 /// The line a delete prints in table mode, such as `Deleted issuer 'i-1'`.
 /// Most deletes answer with an empty body, which the shared printer would show
 /// as the word `null`, and a surface answers with a document nobody asked to
-/// read. `--output json` still prints whatever the gateway returned. Deletes
+/// read. `--output json` still prints whatever the appliance returned. Deletes
 /// that print their own line (certificates, secrets, grant revoke, token
-/// revoke, API keys, payments) are absent.
+/// revoke, API keys, payments) are absent, and so is `users delete`, whose
+/// line depends on the answer and comes from [`user_delete_line`].
 fn delete_confirmation(command: &Command) -> Option<String> {
     let (kind, id) = match command {
-        Command::Users {
-            command: UserCommand::Delete { user_id },
-        } => ("user", user_id),
         Command::Identities {
             command: IdentityCommand::Deactivate { id },
         } => return Some(confirmation_line("Deactivated", "identity", id)),
@@ -16925,10 +19745,50 @@ fn delete_confirmation(command: &Command) -> Option<String> {
     Some(confirmation_line("Deleted", kind, id))
 }
 
+/// The line `users delete` prints in table mode. Agent Gateway answers with no
+/// body, and Agent Stream with `{"outcome": "removed"}`, both printed as
+/// `Deleted user '<id>'`; Agent Stream answers `{"outcome": "kept"}` when it
+/// kept the user's record, disabled, printed as `Disabled user '<id>'`.
+fn user_delete_line(
+    user_id: &str,
+    answer: &Value,
+) -> String {
+    let verb = if user_was_kept(answer) {
+        "Disabled"
+    } else {
+        "Deleted"
+    };
+    confirmation_line(verb, "user", user_id)
+}
+
+/// Whether a `users delete` answer says the user's record was kept, disabled,
+/// instead of removed.
+fn user_was_kept(answer: &Value) -> bool {
+    answer
+        .get("outcome")
+        .and_then(Value::as_str)
+        == Some("kept")
+}
+
+/// The note table output adds on standard error when Agent Stream kept a
+/// deleted user's record, which it does for a user who signs in through an
+/// OpenID or SAML provider. Agent Gateway answers a delete with no body, so it
+/// never gets the note, and JSON output carries the `outcome` instead.
+fn user_kept_note(
+    product: Product,
+    output: Output,
+    answer: &Value,
+) -> Option<&'static str> {
+    (product == Product::AgentStream && matches!(output, Output::Table) && user_was_kept(answer)).then_some(
+        "note: the user signs in through an identity provider, so Agent Stream keeps their record, disabled, and \
+         refuses their sign-ins through that provider",
+    )
+}
+
 /// The one line every delete, revoke, create or update prints in table mode,
 /// such as `Deleted issuer 'i-1'`. The id may be what the user typed, so it is
 /// cleaned with [`tables::flatten`] and never cut.
-fn confirmation_line(
+pub(crate) fn confirmation_line(
     verb: &str,
     kind: &str,
     id: &str,
@@ -17079,6 +19939,10 @@ mod tests {
     struct MemoryCredentials(Mutex<HashMap<String, String>>);
 
     impl CredentialStore for MemoryCredentials {
+        fn product(&self) -> Product {
+            Product::AgentGateway
+        }
+
         fn get_token(
             &self,
             connection: &str,
@@ -17528,6 +20392,25 @@ mod tests {
     const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     const OK_EMPTY_LIST: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]";
 
+    /// How many requests a gateway command sends to a typed host to ask which
+    /// product it is before its own: one in a build with the `agent-stream`
+    /// Cargo feature, none in a build without it.
+    const GATEWAY_PROBES: usize = if cfg!(feature = "agent-stream") {
+        1
+    } else {
+        0
+    };
+
+    /// `responses` for a gateway command on a typed host, after the Agent
+    /// Gateway answer to the product question in a build with the
+    /// `agent-stream` Cargo feature.
+    fn after_gateway_probe(responses: Vec<&'static str>) -> Vec<&'static str> {
+        let probe = ok_json(r#"{"surfaces.view":false}"#);
+        std::iter::repeat_n(probe, GATEWAY_PROBES)
+            .chain(responses)
+            .collect()
+    }
+
     fn gateway_args(args: &[&str]) -> AgentGatewayArgs {
         Cli::try_parse_from(
             ["fabric", "agent-gateway"]
@@ -17628,7 +20511,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_with_another_host_sends_the_saved_token_with_the_opt_in() {
-        let (other, requests) = recording_server(vec![OK_EMPTY_LIST]).await;
+        let (other, requests) = recording_server(after_gateway_probe(vec![OK_EMPTY_LIST])).await;
         let config = config_with_connection("prod", "https://gateway.example.com");
         let credentials = credentials_bound_to("prod", "agpat_secret", "https://gateway.example.com");
 
@@ -17641,19 +20524,19 @@ mod tests {
         .expect("the opt-in lets the token go");
 
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), GATEWAY_PROBES + 1);
         assert!(
-            requests[0]
+            requests[GATEWAY_PROBES]
                 .to_ascii_lowercase()
                 .contains("authorization: bearer agpat_secret"),
             "{}",
-            requests[0]
+            requests[GATEWAY_PROBES]
         );
     }
 
     #[tokio::test]
     async fn an_explicit_token_goes_to_an_explicit_host() {
-        let (other, requests) = recording_server(vec![OK_EMPTY_LIST]).await;
+        let (other, requests) = recording_server(after_gateway_probe(vec![OK_EMPTY_LIST])).await;
         let config = config_with_connection("prod", "https://gateway.example.com");
         let credentials = credentials_bound_to("prod", "agpat_saved", "https://gateway.example.com");
 
@@ -17667,13 +20550,17 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         assert!(
-            requests[0]
+            requests[GATEWAY_PROBES]
                 .to_ascii_lowercase()
                 .contains("authorization: bearer agpat_typed"),
             "{}",
-            requests[0]
+            requests[GATEWAY_PROBES]
         );
-        assert!(!requests[0].contains("agpat_saved"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("agpat_saved"))
+        );
     }
 
     #[tokio::test]
@@ -17703,6 +20590,10 @@ mod tests {
     struct UnreachableKeyring;
 
     impl CredentialStore for UnreachableKeyring {
+        fn product(&self) -> Product {
+            Product::AgentGateway
+        }
+
         fn get_token(
             &self,
             connection: &str,
@@ -17764,7 +20655,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_gateway_command_with_a_host_and_token_and_no_saved_connection_skips_the_keyring() {
-        let (host, requests) = recording_server(vec![OK_EMPTY_LIST]).await;
+        let (host, requests) = recording_server(after_gateway_probe(vec![OK_EMPTY_LIST])).await;
 
         dispatch_with(
             gateway_args(&["--host", &host, "--token", GIVEN_TOKEN, "api", "get", "/v1/gateways"]),
@@ -17775,9 +20666,10 @@ mod tests {
         .expect("the command should run with only a host and a token");
 
         let requests = requests.lock().unwrap();
-        assert!(requests[0].starts_with("GET /api/v1/gateways "), "{}", requests[0]);
+        let command = &requests[GATEWAY_PROBES];
+        assert!(command.starts_with("GET /api/v1/gateways "), "{command}");
         assert!(
-            requests[0]
+            command
                 .to_ascii_lowercase()
                 .contains(&format!("authorization: bearer {GIVEN_TOKEN}"))
         );
@@ -17822,13 +20714,13 @@ mod tests {
         .expect_err("there is no token to send");
 
         let text = error.to_string();
-        assert!(text.contains("no gateway connection configured"), "{text}");
+        assert!(text.contains("no Agent Gateway connection configured"), "{text}");
         assert!(text.contains("login --host <URL>`, or set both FABRIC_HOST and FABRIC_TOKEN"), "{text}");
     }
 
     #[tokio::test]
     async fn a_given_host_and_token_override_a_saved_connection_without_the_keyring() {
-        let (host, requests) = recording_server(vec![OK_EMPTY_LIST]).await;
+        let (host, requests) = recording_server(after_gateway_probe(vec![OK_EMPTY_LIST])).await;
 
         dispatch_with(
             gateway_args(&["--host", &host, "--token", GIVEN_TOKEN, "api", "get", "/v1/gateways"]),
@@ -17839,7 +20731,7 @@ mod tests {
         .expect("the command should run on the given host and token");
 
         assert!(
-            requests.lock().unwrap()[0]
+            requests.lock().unwrap()[GATEWAY_PROBES]
                 .to_ascii_lowercase()
                 .contains(&format!("authorization: bearer {GIVEN_TOKEN}"))
         );
@@ -17909,8 +20801,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_with_a_personal_access_token_does_not_ask_the_host() {
-        let (host, requests) = recording_server(vec![OK_EMPTY]).await;
+    async fn login_with_a_personal_access_token_checks_it_at_token_info() {
+        let (host, requests) = recording_server(after_gateway_probe(vec![OK_EMPTY])).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut config = Config::default();
@@ -17925,9 +20817,16 @@ mod tests {
 
         login_and_save(&mut config, &credentials, "production", args, false, &path)
             .await
-            .expect("the prefix says Agent Gateway, so the host is not asked");
+            .expect("a gateway host accepts the personal access token");
 
-        assert_eq!(first_lines(&requests), ["GET /api/v1/token-info HTTP/1.1"]);
+        let lines = first_lines(&requests);
+        assert_eq!(lines[GATEWAY_PROBES..], ["GET /api/v1/token-info HTTP/1.1"]);
+        assert!(
+            requests.lock().unwrap()[..GATEWAY_PROBES]
+                .iter()
+                .all(|probe| !probe.contains("agpat_valid")),
+            "the probe carries no token"
+        );
     }
 
     /// The stop of a command aimed at Agent Stream, which only acts in a build
@@ -18010,6 +20909,79 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+        }
+
+        #[tokio::test]
+        async fn a_given_session_token_never_reaches_a_saved_connection_that_answers_as_agent_stream() {
+            for words in [vec!["surfaces", "list"], vec!["whoami"]] {
+                let (host, requests) =
+                    recording_server(vec![ok_json(AGENT_STREAM_PERMISSIONS), ok_json(AUTHENTICATED)]).await;
+                let config = config_with_connection("prod", &host);
+                let credentials = credentials_bound_to("prod", GIVEN_TOKEN, &host);
+                let line: Vec<&str> = ["--token", SESSION_TOKEN]
+                    .into_iter()
+                    .chain(words.iter().copied())
+                    .collect();
+
+                let error = dispatch_with(gateway_args(&line), config, &credentials)
+                    .await
+                    .expect_err("a given session token must not reach a saved Agent Stream host");
+
+                let text = error.to_string();
+                assert!(
+                    text.contains(&format!("{host} is an Agent Stream, not an Agent Gateway")),
+                    "{words:?}: {text}"
+                );
+                assert!(!text.contains(SESSION_TOKEN), "{words:?}: {text}");
+                assert_eq!(first_lines(&requests), [PROBE_REQUEST], "{words:?}");
+                let probe = requests.lock().unwrap()[0].to_ascii_lowercase();
+                assert!(!probe.contains("authorization"), "{words:?}: {probe}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_given_session_token_on_a_saved_gateway_is_sent_after_the_host_answers() {
+            let (host, requests) = recording_server(vec![ok_json(GATEWAY_PERMISSIONS), OK_EMPTY_LIST]).await;
+            let config = config_with_connection("prod", &host);
+            let credentials = credentials_bound_to("prod", GIVEN_TOKEN, &host);
+
+            dispatch_with(
+                gateway_args(&["--token", SESSION_TOKEN, "api", "get", "/v1/gateways"]),
+                config,
+                &credentials,
+            )
+            .await
+            .expect("the saved host answers as Agent Gateway");
+
+            assert_eq!(first_lines(&requests), [PROBE_REQUEST, "GET /api/v1/gateways HTTP/1.1"]);
+            let requests = requests.lock().unwrap();
+            assert!(
+                !requests[0]
+                    .to_ascii_lowercase()
+                    .contains("authorization"),
+                "{}",
+                requests[0]
+            );
+            assert!(
+                requests[1]
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {SESSION_TOKEN}")),
+                "{}",
+                requests[1]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_given_gateway_access_token_on_a_saved_gateway_is_sent_without_asking_the_host() {
+            let (host, requests) = recording_server(vec![OK_EMPTY_LIST]).await;
+            let config = config_with_connection("prod", &host);
+            let credentials = credentials_bound_to("prod", SESSION_TOKEN, &host);
+
+            dispatch_with(gateway_args(&["--token", GIVEN_TOKEN, "api", "get", "/v1/gateways"]), config, &credentials)
+                .await
+                .expect("the access token's prefix says Agent Gateway");
+
+            assert_eq!(first_lines(&requests), ["GET /api/v1/gateways HTTP/1.1"]);
         }
 
         #[tokio::test]
@@ -18295,6 +21267,105 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_gateway_token_with_a_given_agent_stream_host_stops_after_the_probe() {
+            let (host, requests) = recording_server(vec![ok_json(AGENT_STREAM_PERMISSIONS), OK_EMPTY_LIST]).await;
+
+            let error = dispatch_with(
+                gateway_args(&["--host", &host, "--token", GIVEN_TOKEN, "api", "get", "/v1/gateways"]),
+                Config::default(),
+                &UnreachableKeyring,
+            )
+            .await
+            .expect_err("an Agent Gateway token must not reach an Agent Stream host");
+
+            let text = error.to_string();
+            assert!(text.contains(&format!("{host} is an Agent Stream, not an Agent Gateway")), "{text}");
+            assert!(!text.contains(GIVEN_TOKEN), "{text}");
+            assert_eq!(first_lines(&requests), [PROBE_REQUEST]);
+            let probe = requests.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(!probe.contains("authorization"), "{probe}");
+            assert!(!probe.contains(GIVEN_TOKEN), "{probe}");
+        }
+
+        #[tokio::test]
+        async fn login_with_a_gateway_token_on_an_agent_stream_host_stops_after_the_probe_and_saves_nothing() {
+            let (host, requests) =
+                recording_server(vec![ok_json(AGENT_STREAM_PERMISSIONS), ok_json(AUTHENTICATED)]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let mut config = Config::default();
+            let credentials = MemoryCredentials::default();
+
+            let error = login_and_save(
+                &mut config,
+                &credentials,
+                "production",
+                login_args_with_token(&host, GIVEN_TOKEN),
+                false,
+                &path,
+            )
+            .await
+            .expect_err("an Agent Gateway token must not reach an Agent Stream host");
+
+            let text = error.to_string();
+            assert!(text.contains(&format!("{host} is an Agent Stream, not an Agent Gateway")), "{text}");
+            assert!(!text.contains(GIVEN_TOKEN), "{text}");
+            assert_eq!(first_lines(&requests), [PROBE_REQUEST]);
+            let probe = requests.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(!probe.contains("authorization"), "{probe}");
+            assert!(!probe.contains(GIVEN_TOKEN), "{probe}");
+            assert!(!path.exists());
+            assert!(config.connections.is_empty());
+            assert_eq!(
+                credentials
+                    .get_token("production")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                credentials
+                    .get_bound_host("production")
+                    .unwrap(),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn login_with_a_personal_access_token_on_an_agent_stream_host_stops_after_the_probe_and_saves_nothing() {
+            let (host, requests) = recording_server(vec![ok_json(AGENT_STREAM_PERMISSIONS), OK_EMPTY]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let mut config = Config::default();
+            let credentials = MemoryCredentials::default();
+            let args = LoginArgs {
+                host: Some(host.clone()),
+                token_stdin: false,
+                paste: false,
+                token: None,
+                pat: Some(GIVEN_TOKEN.to_owned()),
+            };
+
+            let error = login_and_save(&mut config, &credentials, "production", args, false, &path)
+                .await
+                .expect_err("a personal access token must not reach an Agent Stream host");
+
+            let text = error.to_string();
+            assert!(text.contains(&format!("{host} is an Agent Stream, not an Agent Gateway")), "{text}");
+            assert!(!text.contains(GIVEN_TOKEN), "{text}");
+            assert_eq!(first_lines(&requests), [PROBE_REQUEST]);
+            let probe = requests.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(!probe.contains("authorization"), "{probe}");
+            assert!(!probe.contains(GIVEN_TOKEN), "{probe}");
+            assert!(!path.exists());
+            assert_eq!(
+                credentials
+                    .get_token("production")
+                    .unwrap(),
+                None
+            );
+        }
+
+        #[tokio::test]
         async fn logout_of_a_saved_agent_stream_token_sends_nothing_and_removes_the_local_copy() {
             let (host, requests) = recording_server(vec![OK_EMPTY, OK_EMPTY]).await;
             let dir = tempfile::tempdir().unwrap();
@@ -18345,9 +21416,9 @@ mod tests {
         }
     }
 
-    /// A build without the `agent-stream` Cargo feature, as every release is,
-    /// sends what it sent before the stop existed: it asks no host which
-    /// product it is and refuses no token by its prefix.
+    /// A build without the `agent-stream` Cargo feature
+    /// (`--no-default-features`) sends what it sent before the stop existed:
+    /// it asks no host which product it is and refuses no token by its prefix.
     #[cfg(not(feature = "agent-stream"))]
     mod without_the_agent_stream_feature {
         use super::*;
@@ -18713,6 +21784,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_empty_gateway_token_is_still_called_a_bearer_token() {
+        let error = non_empty_token(" \n".to_owned(), &GATEWAY_SHELL_TEXT).expect_err("an empty token");
+
+        assert_eq!(error.to_string(), "bearer token must not be empty");
+    }
+
     #[tokio::test]
     async fn logout_treats_an_empty_token_id_as_no_id_and_sends_no_revoke() {
         for body in [r#"{"user_id":"u","token_id":""}"#, r#"{"user_id":"u","token_id":"  "}"#] {
@@ -18789,6 +21867,10 @@ mod tests {
     struct UnwritableCredentials(MemoryCredentials);
 
     impl CredentialStore for UnwritableCredentials {
+        fn product(&self) -> Product {
+            Product::AgentGateway
+        }
+
         fn get_token(
             &self,
             connection: &str,
@@ -18901,6 +21983,116 @@ mod tests {
         assert!(note.contains("still valid on https://gateway.example.com"), "{note}");
         assert!(note.contains("`fabric agent-gateway tokens list`"), "{note}");
         assert!(note.ends_with("fabric agent-gateway tokens revoke <token-id>"), "{note}");
+    }
+
+    #[test]
+    fn config_use_makes_a_saved_gateway_connection_current_in_the_given_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = config_with_connection("default", "https://gateway.example.com");
+        config
+            .connections
+            .insert("staging".to_owned(), Connection::new("https://staging.example.com".to_owned()));
+
+        run_config(
+            &mut config,
+            &MemoryCredentials::default(),
+            ConfigCommand::Use { name: "staging".to_owned() },
+            &path,
+            Output::Table,
+        )
+        .expect("staging is saved");
+
+        assert_eq!(config.current.as_deref(), Some("staging"));
+        let written = Config::load_from(&path).unwrap();
+        assert_eq!(written.current.as_deref(), Some("staging"));
+        assert_eq!(
+            written
+                .connections
+                .keys()
+                .collect::<Vec<_>>(),
+            ["default", "staging"]
+        );
+    }
+
+    #[test]
+    fn config_use_of_an_unknown_gateway_connection_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = config_with_connection("default", "https://gateway.example.com");
+
+        let error = run_config(
+            &mut config,
+            &MemoryCredentials::default(),
+            ConfigCommand::Use { name: "ghost".to_owned() },
+            &path,
+            Output::Table,
+        )
+        .expect_err("ghost is not saved");
+
+        assert_eq!(error.to_string(), "Agent Gateway connection 'ghost' does not exist");
+        assert_eq!(config.current.as_deref(), Some("default"));
+        assert!(!path.exists(), "nothing is written for a refused name");
+    }
+
+    #[test]
+    fn the_bound_host_warning_names_the_connections_file_of_each_product() {
+        let error = anyhow::anyhow!("store is read-only");
+
+        assert_eq!(
+            bound_host_not_saved_warning(Product::AgentGateway, "default", &error),
+            "warning: could not save the host for connection 'default' (store is read-only); its token keeps \
+             following the host in config.toml"
+        );
+        assert_eq!(
+            bound_host_not_saved_warning(Product::AgentStream, "default", &error),
+            "warning: could not save the host for connection 'default' (store is read-only); its token keeps \
+             following the host in agent-stream.toml"
+        );
+    }
+
+    #[test]
+    fn the_agent_gateway_shell_prefix_keeps_every_startup_flag_in_its_released_order() {
+        let cli = Cli::try_parse_from([
+            "fabric",
+            "agent-gateway",
+            "--connection",
+            "production",
+            "--host",
+            "https://gateway.example.com",
+            "--token",
+            "agpat_secret",
+            "--allow-http",
+            "--allow-host-override",
+            "--output",
+            "json",
+            "shell",
+        ])
+        .expect("shell parses with every global flag");
+
+        assert_eq!(
+            cli.interactive_prefix(),
+            [
+                "fabric",
+                "agent-gateway",
+                "--connection",
+                "production",
+                "--host",
+                "https://gateway.example.com",
+                "--token",
+                "agpat_secret",
+                "--allow-http",
+                "--allow-host-override",
+                "--output",
+                "json",
+            ]
+        );
+    }
+
+    #[test]
+    fn config_list_shows_the_connections_of_the_product_the_store_keeps() {
+        assert!(std::ptr::eq(tables::connections(Product::AgentGateway), &tables::CONNECTION_SETTINGS));
+        assert!(std::ptr::eq(tables::connections(Product::AgentStream), &tables::AGENT_STREAM_CONNECTIONS));
     }
 
     #[test]
