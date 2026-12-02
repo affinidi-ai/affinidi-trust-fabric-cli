@@ -222,12 +222,26 @@ impl GatewayClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value> {
+        self.request_within(method, path, body, self.total_timeout)
+            .await
+    }
+
+    /// Like [`Self::request`], but the whole request is held to `limit`
+    /// instead of the usual limit, for a follow-up read that must not keep a
+    /// command waiting once its change is made.
+    pub async fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        limit: Duration,
+    ) -> Result<Value> {
         let url = self.url(path)?;
         let route = Route::of(&method, path);
         let mut request = self
             .http
             .request(method, &url)
-            .timeout(self.total_timeout)
+            .timeout(limit)
             .bearer_auth(&self.token);
         if let Some(body) = body {
             request = request.json(&body);

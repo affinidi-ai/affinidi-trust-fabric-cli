@@ -374,7 +374,7 @@ fabric agent-gateway policies create --id allow-sales --name "Allow sales" --pol
 fabric agent-gateway surfaces add-feature <id> policy --policy-id allow-sales --edge ap-ma
 ```
 
-`policies create` reads the file as Rego source, not a JSON document, and sends it as the policy's `policy` field. The file must declare `package surface.policy`, or `package gateway.policy` with `--policy-type gateway`; the gateway refuses any other package. The new policy is enabled as soon as it is created. To enforce it on a surface, attach it with [`add-feature … policy --policy-id <id>`](#add-a-feature).
+`policies create` reads the file as Rego source, not a JSON document, and sends it as the policy's `policy` field. The file must declare `package surface.policy`, or `package gateway.policy` with `--policy-type gateway`; the gateway refuses any other package. The new policy is enabled as soon as it is created. With `--output json`, the CLI reads the policy back after creating it and prints it as stored, since the gateway answers a create with the request as sent, whose `created_at` is empty; if that read fails, it prints the create answer with a warning. To enforce it on a surface, attach it with [`add-feature … policy --policy-id <id>`](#add-a-feature).
 
 | Flag | Meaning |
 | --- | --- |
