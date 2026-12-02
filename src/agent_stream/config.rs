@@ -30,8 +30,9 @@ pub enum ConfigCommand {
     /// The token is deleted from the OS credential store only, so it stays
     /// valid on the Agent Stream. When the removed profile was current,
     /// another saved profile, if any, becomes current (the first by name).
-    /// Where no OS keyring can be reached, the profile is still removed, and a
-    /// warning says how to delete the token if it is still stored.
+    /// On macOS or Linux where no OS keyring can be reached, the profile is
+    /// still removed, and a warning says how to delete the token if it is
+    /// still stored.
     Remove {
         /// Name of the saved profile to remove.
         name: String,

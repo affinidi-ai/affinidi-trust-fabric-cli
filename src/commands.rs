@@ -16,7 +16,7 @@ use crate::{
     },
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
     credentials::{
-        CredentialStore, OsCredentialStore, add_no_keyring_hint, comes_from_unreachable_keyring,
+        CredentialStore, NO_KEYRING, OsCredentialStore, add_no_keyring_hint, comes_from_unreachable_keyring,
         keyring_entries_left_warning,
     },
     features,
@@ -820,9 +820,9 @@ pub(crate) enum ConfigCommand {
     /// session stays open and a personal access token stays valid on the
     /// gateway; use `fabric agent-gateway logout` to end the session or revoke
     /// the token as well. When the removed profile was current, another saved
-    /// profile, if any, becomes current (the first by name). Where no OS
-    /// keyring can be reached, the profile is still removed, and a warning says
-    /// how to delete the token if it is still stored.
+    /// profile, if any, becomes current (the first by name). On macOS or Linux
+    /// where no OS keyring can be reached, the profile is still removed, and a
+    /// warning says how to delete the token if it is still stored.
     Remove {
         /// Name of the saved profile to remove.
         name: String,
@@ -3883,7 +3883,20 @@ async fn logout(
         }
         None => None,
     };
-    remove_connection(config, credentials, &name, &crate::config::config_path()?, KeyringFailure::KeepProfile)?;
+    let host = config
+        .connections
+        .get(&name)
+        .map(|connection| connection.host.clone());
+    if let Err(error) =
+        remove_connection(config, credentials, &name, &crate::config::config_path()?, KeyringFailure::KeepProfile)
+    {
+        return Err(match (&remote_note, host) {
+            (None, Some(host)) if comes_from_unreachable_keyring(&error) => {
+                logout_without_keyring(credentials.product(), &name, &host, &error)
+            }
+            _ => error,
+        });
+    }
     if let Some(note) = remote_note {
         eprintln!("{note}");
     }
@@ -4099,14 +4112,39 @@ pub(crate) fn remove_connection(
             .cloned();
     }
     config.save_to(config_path)?;
+    let shown = sanitize_whole(name);
     match keyring {
-        Ok(()) => println!("Removed local credentials for '{name}'"),
+        Ok(()) => println!("Removed local credentials for '{shown}'"),
         Err(error) => {
-            println!("Removed '{name}' from the config file");
+            println!("Removed '{shown}' from the config file");
             eprintln!("{}", keyring_entries_left_warning(credentials.product(), name, &error));
         }
     }
     Ok(())
+}
+
+/// The error for a `logout` of `name` that sent nothing to `host` because no
+/// keyring could be reached to read its token, `error` being why the local
+/// removal failed too. It replaces the usual hint to set FABRIC_HOST and
+/// FABRIC_TOKEN, which `logout` does not read, and says the session or token
+/// is still valid on the appliance and how to finish: `logout` again where
+/// the keyring can be reached, or `config remove` for the local profile alone.
+pub(crate) fn logout_without_keyring(
+    product: Product,
+    name: &str,
+    host: &str,
+    error: &anyhow::Error,
+) -> anyhow::Error {
+    let command = product.command();
+    let name = sanitize_whole(name);
+    anyhow::anyhow!(
+        "{NO_KEYRING}, so the saved token of '{name}' can't be read or deleted ({}). Nothing was sent to {}, so the \
+         session or token stays valid there, and the profile was kept. Run `{command} logout` again from a session \
+         where the keyring can be reached, such as a terminal in the desktop session, or run `{command} config \
+         remove {name}` to remove only the local profile",
+        sanitize_for_terminal(&error.root_cause().to_string()),
+        sanitize_whole(host)
+    )
 }
 
 /// Runs one `config` command, for either product, on `config`, the
@@ -22129,6 +22167,8 @@ mod tests {
     struct FailingKeyring {
         error: fn() -> keyring::Error,
         calls: std::sync::atomic::AtomicUsize,
+        /// Only the bound host fails, so the token is already gone.
+        bound_host_only: bool,
     }
 
     impl FailingKeyring {
@@ -22136,7 +22176,12 @@ mod tests {
             Self {
                 error,
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                bound_host_only: false,
             }
+        }
+
+        fn for_the_bound_host_only(self) -> Self {
+            Self { bound_host_only: true, ..self }
         }
 
         /// A keyring that is there but refuses, as a locked one does.
@@ -22184,8 +22229,13 @@ mod tests {
 
         fn delete_token(
             &self,
-            _connection: &str,
+            connection: &str,
         ) -> Result<()> {
+            if self.bound_host_only && !connection.ends_with("#bound-host") {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
             Err(self.fail())
         }
     }
@@ -22259,6 +22309,21 @@ mod tests {
                 .contains_key("prod")
         );
         assert_eq!(saved.current.as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn a_bound_host_that_cannot_be_deleted_after_the_token_keeps_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let mut config = two_profiles(&path);
+        let written = std::fs::read_to_string(&path).unwrap();
+        let credentials = FailingKeyring::refusing().for_the_bound_host_only();
+
+        remove_connection(&mut config, &credentials, "prod", &path, KeyringFailure::RemoveIfUnreachable)
+            .expect_err("the bound host stays");
+
+        assert_eq!(credentials.calls(), 2, "the token went first");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

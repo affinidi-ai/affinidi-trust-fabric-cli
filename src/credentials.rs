@@ -67,12 +67,13 @@ fn keyring_service(product: Product) -> &'static str {
 }
 
 /// What to tell a user whose profile `connection` of `product` was removed
-/// from the config file while deleting its keyring entries failed with
-/// `error`: its token and bound host may still be in the keyring, and how to
-/// delete both entries with the operating system's own tool, since `config
-/// remove` refuses a name that is no longer in the file. The example command
-/// is left out when the name had to be cleaned for the terminal, since it
-/// would then name another entry.
+/// from the config file because no keyring could be reached to delete its
+/// entries (`error`): its token and bound host may still be in that keyring,
+/// and how to delete both with the operating system's own tool from a session
+/// where the keyring can be reached, since the tool needs the same keyring and
+/// `config remove` refuses a name that is no longer in the file. The example
+/// command is left out when the name had to be cleaned for the terminal, since
+/// it would then name another entry.
 pub fn keyring_entries_left_warning(
     product: Product,
     connection: &str,
@@ -87,9 +88,9 @@ pub fn keyring_entries_left_warning(
         String::new()
     };
     format!(
-        "warning: '{shown}' was removed from the config file, but its token could not be deleted from the OS \
-         keyring ({reason}), so the token may still be stored there. To delete it, remove the entries for service \
-         '{service}' with the accounts '{shown}' and '{}'{how}",
+        "warning: the token of '{shown}' could not be deleted from the OS keyring ({reason}), so it may still be \
+         stored there. From a session where that keyring can be reached, such as a terminal in the desktop \
+         session, delete the entries for service '{service}' with the accounts '{shown}' and '{}'{how}",
         bound_host_key(&shown)
     )
 }
@@ -132,23 +133,15 @@ fn delete_entry_how(
     ))
 }
 
-/// How to delete the keyring entries `account` and `bound_host` of `service`
-/// with the Windows tool, which names an entry `<account>.<service>`. `cmd`
-/// has no quoting that makes every character literal, so there is no example
-/// for a name with anything but letters, digits and `-_.#@/+:=`.
+/// No example on other systems, where no keyring error counts as
+/// unreachable, so [`keyring_entries_left_warning`] is never shown.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn delete_entry_how(
-    service: &str,
-    account: &str,
-    bound_host: &str,
+    _service: &str,
+    _account: &str,
+    _bound_host: &str,
 ) -> Option<String> {
-    let plain = |value: &str| {
-        value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.#@/+:=".contains(c))
-    };
-    (plain(service) && plain(account) && plain(bound_host))
-        .then(|| format!(", for example: cmdkey /delete:{account}.{service} and cmdkey /delete:{bound_host}.{service}"))
+    None
 }
 
 /// Account key the bound host of `connection` is kept under, next to its token.
@@ -194,17 +187,19 @@ impl OsCredentialStore {
 /// Service keyring can be reached over D-Bus, such as a server with no
 /// desktop session.
 #[cfg(target_os = "linux")]
-const NO_KEYRING: &str = "no OS keyring can be reached over D-Bus here, as on a server with no desktop session";
+pub(crate) const NO_KEYRING: &str =
+    "no OS keyring can be reached over D-Bus here, as on a server with no desktop session";
 
 /// Opening of every hint for an error from a Mac where no keychain can be
 /// reached, such as a CI job or an SSH session with no login keychain.
 #[cfg(target_os = "macos")]
-const NO_KEYRING: &str = "no macOS keychain can be reached here, as in a CI job or a session with no login keychain";
+pub(crate) const NO_KEYRING: &str =
+    "no macOS keychain can be reached here, as in a CI job or a session with no login keychain";
 
 /// Opening of every hint where no OS keyring can be reached. Not used on
 /// Windows, where [`is_unreachable_keyring`] accepts no error.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const NO_KEYRING: &str = "no OS keyring can be reached here";
+pub(crate) const NO_KEYRING: &str = "no OS keyring can be reached here";
 
 /// `error` with a hint to set FABRIC_HOST and FABRIC_TOKEN added when it
 /// comes from a keyring call that failed because no keyring could be reached:
@@ -223,8 +218,9 @@ pub fn add_no_keyring_hint(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `error` from moving the plaintext token of `connection` in `config_file`
-/// into the keyring, with a hint added when that failed because D-Bus or the
-/// Secret Service could not be reached. The move runs again on every command
+/// into the keyring, with a hint added when that failed because no keyring
+/// could be reached: on Linux D-Bus or the Secret Service, on macOS any
+/// keychain. The move runs again on every command
 /// that may use the keyring until the tokens are gone from the file, and it
 /// covers every saved connection, not only the current one, so the hint names
 /// `connection` and its saved `host` and says to copy that connection's token
@@ -588,9 +584,10 @@ mod tests {
         assert_eq!(text, "permission denied");
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// A failure that is not a Keychain or Secret Service error says nothing
+    /// about reachability, on any system.
     #[test]
-    fn a_platform_keyring_failure_gets_no_hint_outside_linux() {
+    fn a_keyring_failure_from_another_source_gets_no_hint() {
         for cause in [
             keyring::Error::PlatformFailure("User canceled the operation.".into()),
             keyring::Error::NoStorageAccess("locked".into()),
@@ -638,7 +635,8 @@ mod tests {
 
         let text = keyring_entries_left_warning(Product::AgentStream, "prod", &error);
 
-        assert!(text.starts_with("warning: 'prod' was removed from the config file"), "{text}");
+        assert!(text.starts_with("warning: the token of 'prod' could not be deleted from the OS keyring"), "{text}");
+        assert!(text.contains("From a session where that keyring can be reached"), "{text}");
         assert!(text.contains("from the OS keyring (Platform secure storage failure: no keychain"), "{text}");
         assert!(!text.contains("delete connection"), "{text}");
         assert!(text.contains("service 'affinidi-trust-fabric-cli/agent-stream'"), "{text}");

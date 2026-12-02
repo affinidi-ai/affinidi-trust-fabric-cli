@@ -236,7 +236,9 @@ gets no hint.
 unknown name before it opens the keyring. For a saved profile it deletes the token, then
 the bound host, so a token is never left without the host it is tied to. When that fails,
 `KeyringFailure` decides: `logout` keeps the profile and returns the error, since a session
-or token may still be valid on the appliance; `config remove` removes the profile only
+or token may still be valid on the appliance (when no keyring could be reached and nothing
+was sent, `logout_without_keyring` replaces it, without the `FABRIC_HOST` hint that
+`logout` can't use); `config remove` removes the profile only
 when `comes_from_unreachable_keyring` matches, with a warning from
 `keyring_entries_left_warning` that names the service and both accounts to delete by
 hand, and keeps it on any other keyring error. The legacy token migration runs before `dispatch_with` and
