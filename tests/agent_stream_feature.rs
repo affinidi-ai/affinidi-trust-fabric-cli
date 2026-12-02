@@ -261,7 +261,7 @@ fn login_with_paste_or_token_stdin_and_a_token_from_the_environment_is_refused_w
         );
 
         let text = stderr(&output);
-        assert!(!output.status.success(), "{flag}: {text}");
+        assert_eq!(output.status.code(), Some(1), "{flag}: {text}");
         assert!(
             text.contains(&format!("{flag} can't be used with a token given with --token or FABRIC_TOKEN")),
             "{flag}: {text}"
@@ -317,8 +317,7 @@ const STORED_SECRET: &str =
 
 /// A built-in catalog whose provider holds a key-like field.
 #[cfg(feature = "agent-stream")]
-const BUILT_IN_HOLDING_A_KEY: &str =
-    r#"{"providers":[{"enum_value":"openai","name":"OpenAI","api_key":"sk-proj-do-not-print-0123456789abcdef"}]}"#;
+const BUILT_IN_HOLDING_A_KEY: &str = r#"{"providers":[{"enum_value":"openai","name":"OpenAI","api_key":"sk-proj-do-not-print-0123456789abcdef","models":[{"name":"GPT X","value":"gpt-x"}]}]}"#;
 
 /// A custom catalog whose provider holds a key-like field.
 #[cfg(feature = "agent-stream")]
@@ -334,6 +333,7 @@ fn providers_get_and_list_warn_once_per_provider_holding_a_key_and_print_the_sam
 
     let get = fabric_on_stream(&host, &["--output", "json", "providers", "get", "openai"], "");
     let list = fabric_on_stream(&host, &["providers", "list"], "");
+    let list_json = fabric_on_stream(&host, &["--output", "json", "providers", "list"], "");
 
     let get_errors = stderr(&get);
     assert!(get.status.success(), "{get_errors}");
@@ -358,6 +358,42 @@ fn providers_get_and_list_warn_once_per_provider_holding_a_key_and_print_the_sam
     );
     assert!(list_errors.contains("update acme --unset token"), "{list_errors}");
     assert!(!list_errors.contains("do-not-print"), "{list_errors}");
+    let table = stdout(&list);
+    assert!(table.contains("openai") && table.contains("acme"), "{table}");
+    assert!(!table.contains("do-not-print"), "the table has no key column: {table}");
+    assert!(list_json.status.success(), "{}", stderr(&list_json));
+    assert_eq!(stderr(&list_json), list_errors, "json output warns the same way");
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&list_json)).expect("list json");
+    assert_eq!(rows[0]["api_key"], "sk-proj-do-not-print-0123456789abcdef", "json output is unchanged");
+    assert_eq!(rows[0]["source"], "built-in");
+    assert_eq!(rows[1]["token"], "t-do-not-print", "json output is unchanged");
+    assert_eq!(rows[1]["source"], "custom");
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn providers_models_warns_once_about_a_held_key_and_prints_the_models() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/llm-providers/custom", "200 OK", CUSTOM_HOLDING_A_KEY),
+        ("GET /api/v1/llm-providers", "200 OK", BUILT_IN_HOLDING_A_KEY),
+    ]);
+
+    let output = fabric_on_stream(&host, &["providers", "models", "openai"], "");
+
+    let errors = stderr(&output);
+    assert!(output.status.success(), "{errors}");
+    assert_eq!(
+        errors
+            .matches("warning: provider 'openai' holds a field that looks like a credential at `api_key`")
+            .count(),
+        1,
+        "{errors}"
+    );
+    assert!(errors.contains("comes from the catalog Agent Stream ships"), "{errors}");
+    assert!(!errors.contains("do-not-print"), "{errors}");
+    let table = stdout(&output);
+    assert!(table.contains("gpt-x"), "{table}");
+    assert!(!table.contains("do-not-print"), "{table}");
 }
 
 /// Starts an Agent Stream stand-in that answers each of `replies`, matched on

@@ -657,7 +657,7 @@ fn is_description_key(key: &str) -> bool {
 /// Whether `key` counts things: its last [`meaningful_key_parts`] part is one
 /// of [`COUNT_KEY_PARTS`], with one of [`COUNT_WORDS`] among the parts before
 /// it, such as `max_tokens`, `maxOutputTokens`, or `num_keys`.
-fn is_count_key(key: &str) -> bool {
+pub(crate) fn is_count_key(key: &str) -> bool {
     let parts = meaningful_key_parts(key);
     parts
         .split_last()

@@ -130,7 +130,7 @@ The new key takes over at once, with no confirmation prompt, and the response ca
 fabric agent-gateway identities transfer <id> --file transfer.json
 ```
 
-The transfer takes effect at once, with no confirmation prompt. The document requires `new_controller`, which must be a DID, and `current_owner_authorization`. See [Request documents](#request-documents).
+The transfer takes effect at once, with no confirmation prompt. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). The document requires `new_controller`, which must be a DID, and `current_owner_authorization`. See [Request documents](#request-documents).
 
 When the gateway refuses `current_owner_authorization` (HTTP 401 `Current owner authorization rejected`), the error says that the proof was rejected, with the gateway's reason, and points to `identities transfer --help` for what the proof must contain. The gateway records a transfer before it answers, so if an earlier transfer got no answer, check `identities get <id>` (its `metadata.last_transfer`) before signing a new proof: the earlier one may have gone through, and a new proof would write a second transfer. Your token still works, so there is no need to log in again.
 
@@ -158,7 +158,7 @@ Good to know:
 fabric agent-gateway identities deactivate <id>
 ```
 
-`deactivate` is the delete route, and it runs at once with no confirmation prompt. It appends a deactivation entry to the DID log, clears the identity's active flag, and keeps the record, which stays readable afterwards. A deactivated identity cannot be updated, rotated, transferred, or deactivated again.
+`deactivate` is the delete route, and it runs at once with no confirmation prompt. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). It appends a deactivation entry to the DID log, clears the identity's active flag, and keeps the record, which stays readable afterwards. A deactivated identity cannot be updated, rotated, transferred, or deactivated again.
 
 ## API keys
 
