@@ -825,7 +825,7 @@ async fn connect(
 mod tests {
     use clap::Parser;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::test_support::NoKeyring;
     use super::{
         test_support::{
@@ -2099,8 +2099,8 @@ mod tests {
     }
 
     /// How every hint for a keyring that cannot be reached starts.
-    #[cfg(target_os = "linux")]
-    const NO_KEYRING_HINT: &str = "no OS keyring can be reached";
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const NO_KEYRING_HINT: &str = crate::credentials::NO_KEYRING;
 
     fn config_command(command: config::ConfigCommand) -> AgentStreamArgs {
         AgentStreamArgs {
@@ -2192,7 +2192,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn a_token_line_that_cannot_be_moved_without_a_keyring_gets_one_hint_and_stays_in_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -2219,7 +2219,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn a_command_that_cannot_reach_the_keyring_gets_one_hint() {
         let dir = tempfile::tempdir().unwrap();
@@ -2229,14 +2229,15 @@ mod tests {
         std::fs::write(&path, format!("[connections.default]\nhost = \"{STREAM_HOST}\"\n")).unwrap();
         let saved = Config::load_from(&path).unwrap();
 
-        let error = dispatch_with(
-            config_command(config::ConfigCommand::Remove { name: "default".to_owned() }),
-            saved,
-            &NoKeyring,
-            &path,
-        )
-        .await
-        .expect_err("the saved token cannot be deleted without a keyring");
+        let whoami = AgentStreamArgs {
+            connection: Some("default".to_owned()),
+            command: AgentStreamCommand::Whoami,
+            ..config_command(config::ConfigCommand::List)
+        };
+
+        let error = dispatch_with(whoami, saved, &NoKeyring, &path)
+            .await
+            .expect_err("the saved token cannot be read without a keyring");
 
         let text = format!("{error:#}");
         assert_eq!(
@@ -2246,5 +2247,61 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("saved connections can't be used"), "{text}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn config_remove_without_a_keyring_still_removes_the_saved_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("agent-stream.toml");
+        std::fs::write(&path, format!("[connections.default]\nhost = \"{STREAM_HOST}\"\n")).unwrap();
+        let saved = Config::load_from(&path).unwrap();
+
+        dispatch_with(
+            config_command(config::ConfigCommand::Remove { name: "default".to_owned() }),
+            saved,
+            &NoKeyring,
+            &path,
+        )
+        .await
+        .expect("the profile is removed from the file");
+
+        assert!(
+            Config::load_from(&path)
+                .unwrap()
+                .connections
+                .is_empty()
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn logout_without_a_keyring_sends_nothing_and_keeps_the_saved_profile() {
+        let (host, requests) = scripted_agent_stream(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("agent-stream.toml");
+        let written = format!("current = \"default\"\n\n[connections.default]\nhost = \"{host}\"\n");
+        std::fs::write(&path, &written).unwrap();
+        let saved = Config::load_from(&path).unwrap();
+        let logout = AgentStreamArgs {
+            command: AgentStreamCommand::Logout,
+            ..config_command(config::ConfigCommand::List)
+        };
+
+        let error = dispatch_with(logout, saved, &NoKeyring, &path)
+            .await
+            .expect_err("logout can't read or delete the saved token");
+
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("Nothing was sent to {host}")), "{text}");
+        assert!(text.contains("the profile was kept"), "{text}");
+        assert!(text.contains("`fabric agent-stream config remove default`"), "{text}");
+        assert!(!text.contains("FABRIC_TOKEN"), "logout reads no FABRIC_TOKEN: {text}");
+        assert!(start_lines(&requests).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
 }

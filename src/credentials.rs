@@ -9,7 +9,6 @@ const AGENT_GATEWAY_SERVICE: &str = "affinidi-trust-fabric-cli";
 /// Keyring service the Agent Stream connections are saved under, so an Agent
 /// Stream connection named `default` never shares an entry with the Agent
 /// Gateway one.
-#[cfg(feature = "agent-stream")]
 const AGENT_STREAM_SERVICE: &str = "affinidi-trust-fabric-cli/agent-stream";
 
 pub trait CredentialStore {
@@ -59,6 +58,92 @@ pub trait CredentialStore {
     }
 }
 
+/// The keyring service the connections of `product` are saved under.
+fn keyring_service(product: Product) -> &'static str {
+    match product {
+        Product::AgentGateway => AGENT_GATEWAY_SERVICE,
+        Product::AgentStream => AGENT_STREAM_SERVICE,
+    }
+}
+
+/// What to tell a user whose profile `connection` of `product` was removed
+/// from the config file because no keyring could be reached to delete its
+/// entries (`error`): its token and bound host may still be in that keyring,
+/// and how to delete both with the operating system's own tool from a session
+/// where the keyring can be reached, since the tool needs the same keyring and
+/// `config remove` refuses a name that is no longer in the file. The example
+/// command is left out when the name had to be cleaned for the terminal, since
+/// it would then name another entry.
+pub fn keyring_entries_left_warning(
+    product: Product,
+    connection: &str,
+    error: &anyhow::Error,
+) -> String {
+    let service = keyring_service(product);
+    let shown = crate::client::sanitize_whole(connection);
+    let reason = crate::client::sanitize_for_terminal(&error.root_cause().to_string());
+    let how = if shown == connection {
+        delete_entry_how(service, connection, &bound_host_key(connection)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "warning: the token of '{shown}' could not be deleted from the OS keyring ({reason}), so it may still be \
+         stored there. From a session where that keyring can be reached, such as a terminal in the desktop \
+         session, delete the entries for service '{service}' with the accounts '{shown}' and '{}'{how}",
+        bound_host_key(&shown)
+    )
+}
+
+/// `value` as one POSIX shell word: in single quotes, with each single quote
+/// in it closed, escaped and reopened, so a pasted command never runs part
+/// of a connection name.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// How to delete the keyring entries `account` and `bound_host` of `service`
+/// with the macOS tool.
+#[cfg(target_os = "macos")]
+fn delete_entry_how(
+    service: &str,
+    account: &str,
+    bound_host: &str,
+) -> Option<String> {
+    let [service, account, bound_host] = [service, account, bound_host].map(shell_word);
+    Some(format!(
+        ", for example: security delete-generic-password -s {service} -a {account}; security \
+         delete-generic-password -s {service} -a {bound_host}"
+    ))
+}
+
+/// How to delete the keyring entries `account` and `bound_host` of `service`
+/// with the Secret Service tool.
+#[cfg(target_os = "linux")]
+fn delete_entry_how(
+    service: &str,
+    account: &str,
+    bound_host: &str,
+) -> Option<String> {
+    let [service, account, bound_host] = [service, account, bound_host].map(shell_word);
+    Some(format!(
+        ", for example: secret-tool clear service {service} username {account}; secret-tool clear service \
+         {service} username {bound_host}"
+    ))
+}
+
+/// No example on other systems, where no keyring error counts as
+/// unreachable, so [`keyring_entries_left_warning`] is never shown.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn delete_entry_how(
+    _service: &str,
+    _account: &str,
+    _bound_host: &str,
+) -> Option<String> {
+    None
+}
+
 /// Account key the bound host of `connection` is kept under, next to its token.
 fn bound_host_key(connection: &str) -> String {
     format!("{connection}#bound-host")
@@ -101,12 +186,26 @@ impl OsCredentialStore {
 /// Opening of every hint for an error from a Linux machine where no Secret
 /// Service keyring can be reached over D-Bus, such as a server with no
 /// desktop session.
-const NO_KEYRING: &str = "no OS keyring can be reached over D-Bus here, as on a server with no desktop session";
+#[cfg(target_os = "linux")]
+pub(crate) const NO_KEYRING: &str =
+    "no OS keyring can be reached over D-Bus here, as on a server with no desktop session";
+
+/// Opening of every hint for an error from a Mac where no keychain can be
+/// reached, such as a CI job or an SSH session with no login keychain.
+#[cfg(target_os = "macos")]
+pub(crate) const NO_KEYRING: &str =
+    "no macOS keychain can be reached here, as in a CI job or a session with no login keychain";
+
+/// Opening of every hint where no OS keyring can be reached. Not used on
+/// Windows, where [`is_unreachable_keyring`] accepts no error.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) const NO_KEYRING: &str = "no OS keyring can be reached here";
 
 /// `error` with a hint to set FABRIC_HOST and FABRIC_TOKEN added when it
-/// comes from a Linux keyring call that failed because D-Bus or the Secret
-/// Service could not be reached. Every other error, including a locked
-/// keyring or a dismissed unlock prompt, is returned as it is.
+/// comes from a keyring call that failed because no keyring could be reached:
+/// on Linux, D-Bus or the Secret Service; on macOS, any keychain. Every other
+/// error, including a locked keyring or a dismissed unlock prompt, is
+/// returned as it is.
 pub fn add_no_keyring_hint(error: anyhow::Error) -> anyhow::Error {
     if comes_from_unreachable_keyring(&error) {
         error.context(format!(
@@ -119,8 +218,9 @@ pub fn add_no_keyring_hint(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `error` from moving the plaintext token of `connection` in `config_file`
-/// into the keyring, with a hint added when that failed because D-Bus or the
-/// Secret Service could not be reached. The move runs again on every command
+/// into the keyring, with a hint added when that failed because no keyring
+/// could be reached: on Linux D-Bus or the Secret Service, on macOS any
+/// keychain. The move runs again on every command
 /// that may use the keyring until the tokens are gone from the file, and it
 /// covers every saved connection, not only the current one, so the hint names
 /// `connection` and its saved `host` and says to copy that connection's token
@@ -149,11 +249,25 @@ pub fn add_no_keyring_migration_hint(
 
 /// Whether any cause in `error` is a keyring error that
 /// [`is_unreachable_keyring`] accepts.
-fn comes_from_unreachable_keyring(error: &anyhow::Error) -> bool {
+pub(crate) fn comes_from_unreachable_keyring(error: &anyhow::Error) -> bool {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<keyring::Error>())
         .any(is_unreachable_keyring)
+}
+
+/// The error keyring gives on a Mac with no default keychain, for tests of
+/// what happens when no keyring can be reached.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unreachable_keyring_error() -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(security_framework::base::Error::from_code(-25307)))
+}
+
+/// The error keyring gives on Linux with no D-Bus session, for tests of what
+/// happens when no keyring can be reached.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn unreachable_keyring_error() -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(secret_service::Error::Unavailable))
 }
 
 /// D-Bus error name the message bus answers with when no program provides,
@@ -200,9 +314,30 @@ fn is_fdo_service_unknown(error: &zbus::fdo::Error) -> bool {
     }
 }
 
-/// The Linux D-Bus hint never applies to macOS Keychain or Windows Credential
-/// Manager errors.
-#[cfg(not(target_os = "linux"))]
+/// Keychain result codes for no keychain to use at all: none is available
+/// (`errSecNotAvailable`), the one asked for does not exist
+/// (`errSecNoSuchKeychain`), or there is no default keychain
+/// (`errSecNoDefaultKeychain`), as in a CI job or a session with no login
+/// keychain.
+#[cfg(target_os = "macos")]
+const NO_KEYCHAIN_CODES: [i32; 3] = [-25291, -25294, -25307];
+
+/// Whether `error` says no macOS keychain could be reached. keyring reports
+/// `errSecNoDefaultKeychain` as a platform failure and the other two codes as
+/// no storage access, each wrapping the Keychain error. A locked keychain or
+/// a dismissed unlock prompt is not.
+#[cfg(target_os = "macos")]
+fn is_unreachable_keyring(error: &keyring::Error) -> bool {
+    let (keyring::Error::PlatformFailure(cause) | keyring::Error::NoStorageAccess(cause)) = error else {
+        return false;
+    };
+    cause
+        .downcast_ref::<security_framework::base::Error>()
+        .is_some_and(|error| NO_KEYCHAIN_CODES.contains(&error.code()))
+}
+
+/// The hint never applies to Windows Credential Manager errors.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn is_unreachable_keyring(_error: &keyring::Error) -> bool {
     false
 }
@@ -449,9 +584,10 @@ mod tests {
         assert_eq!(text, "permission denied");
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// A failure that is not a Keychain or Secret Service error says nothing
+    /// about reachability, on any system.
     #[test]
-    fn a_platform_keyring_failure_gets_no_hint_outside_linux() {
+    fn a_keyring_failure_from_another_source_gets_no_hint() {
         for cause in [
             keyring::Error::PlatformFailure("User canceled the operation.".into()),
             keyring::Error::NoStorageAccess("locked".into()),
@@ -459,6 +595,83 @@ mod tests {
             let text = format!("{:#}", add_no_keyring_hint(store_failure(cause)));
             assert!(!text.contains("FABRIC_TOKEN"), "{text}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_with_no_keychain_suggests_the_host_and_token_variables() {
+        use security_framework::base::Error as KeychainError;
+        for cause in [
+            keyring::Error::PlatformFailure(Box::new(KeychainError::from_code(-25307))),
+            keyring::Error::NoStorageAccess(Box::new(KeychainError::from_code(-25291))),
+            keyring::Error::NoStorageAccess(Box::new(KeychainError::from_code(-25294))),
+        ] {
+            let text = format!("{:#}", add_no_keyring_hint(store_failure(cause)));
+            assert!(text.starts_with("no macOS keychain can be reached here"), "{text}");
+            assert!(text.contains("set FABRIC_HOST and FABRIC_TOKEN"), "{text}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_keychain_that_answered_gets_no_hint() {
+        use security_framework::base::Error as KeychainError;
+        for cause in [
+            // errSecUserCanceled and errSecInteractionNotAllowed: the keychain is there.
+            keyring::Error::PlatformFailure(Box::new(KeychainError::from_code(-128))),
+            keyring::Error::PlatformFailure(Box::new(KeychainError::from_code(-25308))),
+            // errSecReadOnly
+            keyring::Error::NoStorageAccess(Box::new(KeychainError::from_code(-25292))),
+        ] {
+            let text = format!("{:#}", add_no_keyring_hint(store_failure(cause)));
+            assert!(!text.contains("FABRIC_TOKEN"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_left_keyring_entry_is_named_with_its_service_and_both_accounts() {
+        let error = anyhow::anyhow!("Platform secure storage failure: no keychain\u{1b}[2J")
+            .context("delete connection 'prod' token from OS keyring");
+
+        let text = keyring_entries_left_warning(Product::AgentStream, "prod", &error);
+
+        assert!(text.starts_with("warning: the token of 'prod' could not be deleted from the OS keyring"), "{text}");
+        assert!(text.contains("From a session where that keyring can be reached"), "{text}");
+        assert!(text.contains("from the OS keyring (Platform secure storage failure: no keychain"), "{text}");
+        assert!(!text.contains("delete connection"), "{text}");
+        assert!(text.contains("service 'affinidi-trust-fabric-cli/agent-stream'"), "{text}");
+        assert!(text.contains("accounts 'prod' and 'prod#bound-host'"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(
+            keyring_entries_left_warning(Product::AgentGateway, "prod", &error)
+                .contains("service 'affinidi-trust-fabric-cli' "),
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_quote_in_a_connection_name_stays_inside_the_suggested_command() {
+        let error = anyhow::anyhow!("no keychain");
+
+        let text = keyring_entries_left_warning(Product::AgentStream, "o'x; touch pwned", &error);
+
+        assert!(text.contains(r"'o'\''x; touch pwned'"), "{text}");
+        assert!(text.contains(r"'o'\''x; touch pwned#bound-host'"), "{text}");
+        let command = &text[text
+            .find("for example")
+            .expect("a command")..];
+        assert!(!command.contains("'o'x;"), "{text}");
+    }
+
+    #[test]
+    fn a_connection_name_cleaned_for_the_terminal_gets_no_example_command() {
+        let error = anyhow::anyhow!("no keychain");
+
+        let text = keyring_entries_left_warning(Product::AgentStream, "prod\u{1b}[2J", &error);
+
+        assert!(!text.contains("for example"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("service 'affinidi-trust-fabric-cli/agent-stream'"), "{text}");
     }
 
     #[test]

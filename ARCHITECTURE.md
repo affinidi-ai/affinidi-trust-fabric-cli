@@ -224,11 +224,24 @@ other command, and for `whoami`, `command_target` picks the host and token:
    saved before bound hosts existed, the saved host is recorded as the bound host on
    first use.
 
-The command then builds a `GatewayClient` for that host and token. On Linux, `dispatch`
-passes any error from `dispatch_with` through `add_no_keyring_hint`, which adds a hint
-naming `FABRIC_HOST` and `FABRIC_TOKEN` when a Secret Service call failed because there
-is no D-Bus session or the message bus answered `ServiceUnknown`. A running keyring that
-refuses a call gets no hint. The legacy token migration runs before `dispatch_with` and
+The command then builds a `GatewayClient` for that host and token. `dispatch` passes any
+error from `dispatch_with` through `add_no_keyring_hint`, which adds a hint naming
+`FABRIC_HOST` and `FABRIC_TOKEN` when no keyring could be reached: on Linux, a Secret
+Service call failed because there is no D-Bus session or the message bus answered
+`ServiceUnknown`; on macOS, the Keychain answered `errSecNotAvailable`,
+`errSecNoSuchKeychain` or `errSecNoDefaultKeychain`. A running keyring that refuses a call
+gets no hint.
+
+`remove_connection`, behind `config remove` and `logout` on both products, refuses an
+unknown name before it opens the keyring. For a saved profile it deletes the token, then
+the bound host, so a token is never left without the host it is tied to. When that fails,
+`KeyringFailure` decides: `logout` keeps the profile and returns the error, since a session
+or token may still be valid on the appliance (when no keyring could be reached and nothing
+was sent, `logout_without_keyring` replaces it, without the `FABRIC_HOST` hint that
+`logout` can't use); `config remove` removes the profile only
+when `comes_from_unreachable_keyring` matches, with a warning from
+`keyring_entries_left_warning` that names the service and both accounts to delete by
+hand, and keeps it on any other keyring error. The legacy token migration runs before `dispatch_with` and
 reruns on every command that may use the store, so it adds its own hint through
 `add_no_keyring_migration_hint`: copy the plaintext `token` value into `FABRIC_TOKEN`,
 delete that line from `config.toml`, and set `FABRIC_HOST` too.
