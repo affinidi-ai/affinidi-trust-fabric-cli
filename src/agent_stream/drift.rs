@@ -155,8 +155,8 @@ pub struct StatusArgs {
     #[arg(long)]
     surface: String,
     /// Start of the window: an RFC 3339 time (2026-11-20T09:00:00Z), unix
-    /// seconds, or a duration before now (30m, 24h, 7d). Defaults to 24 hours
-    /// before the end of the window.
+    /// seconds (not an 8-digit date such as 20261120), or a duration before
+    /// now (30m, 24h, 7d). Defaults to 24 hours before the end of the window.
     #[arg(long)]
     since: Option<String>,
     /// End of the window, in the forms --since takes. Defaults to now.

@@ -119,7 +119,7 @@ fabric agent-gateway identities rotate-keys <id>
 fabric agent-gateway identities rotate-keys <id> --file rotate-keys.json
 ```
 
-The new key takes over at once, with no confirmation prompt, and the response carries its public key as `new_public_key`. Without `--file`, the gateway generates the new key pair. To supply your own, wrap it as `{"new_key_pair": {…}}` (see [Key pairs](#key-pairs)).
+The new key takes over at once, with no confirmation prompt, and the response carries its public key as `new_public_key`. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). Without `--file`, the gateway generates the new key pair. To supply your own, wrap it as `{"new_key_pair": {…}}` (see [Key pairs](#key-pairs)).
 
 > [!WARNING]
 > **Keep a supplied key pair inside its `new_key_pair` wrapper.** The CLI refuses a document with the key pair outside it, and prints a template of the document to send, with placeholder Ed25519 JWKs.

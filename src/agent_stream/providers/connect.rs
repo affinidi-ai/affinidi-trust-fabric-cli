@@ -99,10 +99,21 @@ const OTHER_SETTINGS: [(&str, &str); 2] = [
 /// needs, to catch a key given in place of the id of the secret holding it.
 const KEY_PREFIXES: [&str; 9] = ["sk-", "sk_", "gsk_", "xai-", "AIza", "hf_", "r8_", "nvapi-", "pplx-"];
 
-/// The shortest --secret [`KEY_PREFIXES`] apply to. Provider keys are longer,
-/// so a short secret id that happens to start the same way, such as
+/// The shortest text [`KEY_PREFIXES`] apply to. Provider keys are longer, so
+/// a short secret id that happens to start the same way, such as
 /// `sk-prod-openai`, is still accepted.
 const KEY_MIN_LEN: usize = 32;
+
+/// Whether `text` is shaped like an API key a provider hands out: at least
+/// [`KEY_MIN_LEN`] characters with no white space, starting with one of
+/// [`KEY_PREFIXES`], such as `sk-proj-` followed by the rest of the key.
+pub(super) fn looks_like_a_provider_key(text: &str) -> bool {
+    text.len() >= KEY_MIN_LEN
+        && !text.contains(char::is_whitespace)
+        && KEY_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+}
 
 /// Examples shown at the bottom of `providers connect --help`.
 pub(super) const CONNECT_EXAMPLES: &str = r#"Examples:
@@ -530,11 +541,7 @@ fn check_secret_id(secret: &str) -> Result<()> {
              without `..`; see `fabric agent-stream secrets list`"
         );
     }
-    if secret.len() >= KEY_MIN_LEN
-        && KEY_PREFIXES
-            .iter()
-            .any(|prefix| secret.starts_with(prefix))
-    {
+    if looks_like_a_provider_key(secret) {
         bail!(
             "--secret looks like an API key; give the id of the stored secret that holds the key instead (see `fabric \
              agent-stream secrets list`), so the key is never saved on the surface or printed. If a secret's id really \

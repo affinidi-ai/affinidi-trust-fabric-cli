@@ -156,8 +156,8 @@ pub struct RecordListArgs {
     #[arg(long, value_delimiter = ',')]
     stage: Vec<String>,
     /// Only records at or after this time: an RFC 3339 time
-    /// (2026-11-20T09:00:00Z), unix seconds, or a duration before now (30m,
-    /// 24h, 7d).
+    /// (2026-11-20T09:00:00Z), unix seconds (not an 8-digit date such as
+    /// 20261120), or a duration before now (30m, 24h, 7d).
     #[arg(long)]
     since: Option<String>,
     /// Only records before this time, in the forms --since takes.

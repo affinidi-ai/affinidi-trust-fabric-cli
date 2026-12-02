@@ -9,8 +9,8 @@ use crate::tables::flatten;
 const UNITS: &[(char, u64)] = &[('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400), ('w', 604_800)];
 
 /// The help shared by every flag that takes a moment.
-const MOMENT_FORMS: &str = "an RFC 3339 time (2026-11-20T09:00:00Z), unix seconds, or a duration before now \
-                                (30m, 24h, 7d)";
+const MOMENT_FORMS: &str = "an RFC 3339 time (2026-11-20T09:00:00Z), unix seconds (not an 8-digit date such as \
+                                20261120), or a duration before now (30m, 24h, 7d)";
 
 /// Reads a moment typed on the command line as unix seconds: an RFC 3339
 /// time, a count of unix seconds, or a duration (see [`parse_duration`])

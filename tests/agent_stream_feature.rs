@@ -247,6 +247,33 @@ fn tokens_list_with_host_and_token_from_the_environment_asks_the_host_then_sends
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn login_with_paste_or_token_stdin_and_a_token_from_the_environment_is_refused_with_nothing_sent_or_saved() {
+    for (flag, piped) in [("--paste", ""), ("--token-stdin", "aspat_piped-value\n")] {
+        let (host, requests) = agent_stream_host();
+        let home = tempfile::TempDir::new().expect("temp dir");
+
+        let output = fabric_in_home(
+            home.path(),
+            &["agent-stream", "login", flag, "--host", &host],
+            &[],
+            &[("FABRIC_TOKEN", ACCESS_TOKEN), UNREACHABLE_DBUS],
+            piped,
+        );
+
+        let text = stderr(&output);
+        assert!(!output.status.success(), "{flag}: {text}");
+        assert!(
+            text.contains(&format!("{flag} can't be used with a token given with --token or FABRIC_TOKEN")),
+            "{flag}: {text}"
+        );
+        assert!(!text.contains(ACCESS_TOKEN), "{flag}: {text}");
+        assert!(request_lines(&requests).is_empty(), "{flag}: {:?}", request_lines(&requests));
+        assert!(files_under(home.path()).is_empty(), "{flag}: {:?}", files_under(home.path()));
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn tokens_list_with_a_session_token_from_the_environment_asks_a_saved_agent_stream_then_sends_the_token() {
     let (host, requests) = agent_stream_host();
     let config = format!("current = \"test\"\n\n[connections.test]\nhost = \"{host}\"\n");
@@ -287,6 +314,51 @@ const STREAM_TOKEN: &str = "aspat_feature-test";
 #[cfg(feature = "agent-stream")]
 const STORED_SECRET: &str =
     r#"{"id":"s-1","secret_id":"stripe-live","name":"Stripe live","value":"sk_live_do_not_print"}"#;
+
+/// A built-in catalog whose provider holds a key-like field.
+#[cfg(feature = "agent-stream")]
+const BUILT_IN_HOLDING_A_KEY: &str =
+    r#"{"providers":[{"enum_value":"openai","name":"OpenAI","api_key":"sk-proj-do-not-print-0123456789abcdef"}]}"#;
+
+/// A custom catalog whose provider holds a key-like field.
+#[cfg(feature = "agent-stream")]
+const CUSTOM_HOLDING_A_KEY: &str = r#"{"raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\",\"token\":\"t-do-not-print\"}]}","providers":[]}"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn providers_get_and_list_warn_once_per_provider_holding_a_key_and_print_the_same_output() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/llm-providers/custom", "200 OK", CUSTOM_HOLDING_A_KEY),
+        ("GET /api/v1/llm-providers", "200 OK", BUILT_IN_HOLDING_A_KEY),
+    ]);
+
+    let get = fabric_on_stream(&host, &["--output", "json", "providers", "get", "openai"], "");
+    let list = fabric_on_stream(&host, &["providers", "list"], "");
+
+    let get_errors = stderr(&get);
+    assert!(get.status.success(), "{get_errors}");
+    assert_eq!(
+        get_errors
+            .matches("warning: provider 'openai' holds a field that looks like a credential at `api_key`")
+            .count(),
+        1,
+        "{get_errors}"
+    );
+    assert!(get_errors.contains("comes from the catalog Agent Stream ships"), "{get_errors}");
+    assert!(!get_errors.contains("do-not-print"), "{get_errors}");
+    assert!(stdout(&get).contains("sk-proj-do-not-print-0123456789abcdef"), "json output is unchanged");
+    let list_errors = stderr(&list);
+    assert!(list.status.success(), "{list_errors}");
+    assert_eq!(
+        list_errors
+            .matches("warning: provider ")
+            .count(),
+        2,
+        "{list_errors}"
+    );
+    assert!(list_errors.contains("update acme --unset token"), "{list_errors}");
+    assert!(!list_errors.contains("do-not-print"), "{list_errors}");
+}
 
 /// Starts an Agent Stream stand-in that answers each of `replies`, matched on
 /// the request line, and `404 Not Found` to anything else, until the test

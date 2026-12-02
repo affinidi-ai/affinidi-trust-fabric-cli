@@ -719,7 +719,7 @@ fn key_parts(key: &str) -> Vec<String> {
 /// last part that is not one of those, keeping its letters. So
 /// `signing_key_v2`, `hmac_key_hex`, and `key2` end in `key`, while
 /// `base64` and `v2` stay whole.
-fn meaningful_key_parts(key: &str) -> Vec<String> {
+pub(crate) fn meaningful_key_parts(key: &str) -> Vec<String> {
     let mut parts = key_parts(key);
     while let Some(last) = parts.last_mut() {
         if is_encoding_part(last) {
@@ -793,40 +793,6 @@ fn looks_like_a_credential_key(key: &str) -> bool {
                 .is_some_and(|qualifier| NON_SECRET_KEY_QUALIFIERS.contains(&qualifier.as_str())))
 }
 
-/// Whether `value` under `key` may hold a credential, by the key and value
-/// rules the masking above uses: a string, number, object, or list under a
-/// key that ends in one of [`INTEGRATION_CREDENTIAL_KEY_ENDINGS`], such as
-/// `api_key` or `token`, or that [`looks_like_a_credential_key`] counts,
-/// such as `key2` or `HMACKey`, apart from a number or a string under a
-/// count such as `max_tokens` ([`is_count_key`]), which a catalog's
-/// `param_aliases` and `required_params` use; or, under any key, a string that
-/// [`is_secret_text`] counts. Null and a boolean hold none. Unlike the
-/// integration masking, a bare `url` key does not count.
-#[cfg(feature = "agent-stream")]
-pub(crate) fn may_hold_a_credential(
-    key: &str,
-    value: &Value,
-) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let names_one = INTEGRATION_CREDENTIAL_KEY_ENDINGS
-        .iter()
-        .any(|ending| lower.ends_with(ending))
-        || looks_like_a_credential_key(key);
-    match value {
-        Value::Null | Value::Bool(_) => false,
-        Value::Number(_) => names_one && !is_count_key(key),
-        Value::String(text) => (names_one && !is_count_key(key)) || is_secret_text(text),
-        Value::Array(_) | Value::Object(_) => names_one,
-    }
-}
-
-/// Whether `text` holds a credential whatever key it sits under, as
-/// [`is_secret_text`] decides.
-#[cfg(feature = "agent-stream")]
-pub(crate) fn is_credential_text(text: &str) -> bool {
-    is_secret_text(text)
-}
-
 pub(crate) fn is_integration_credential_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     INTEGRATION_CREDENTIAL_HEADER_PARTS
@@ -860,12 +826,18 @@ fn is_secret_value(value: &Value) -> bool {
 /// connection string with a credential setting, such as `Password=` or
 /// `AccountKey=`, or a URL whose query carries a credential, such as
 /// `?token=`, `&sig=`, or `&password=`.
-fn is_secret_text(text: &str) -> bool {
+pub(crate) fn is_secret_text(text: &str) -> bool {
+    is_secret_text_ignoring_header_lines(text) || has_credential_header_line(text.trim())
+}
+
+/// Whether `text` holds a credential as [`is_secret_text`] decides, without
+/// its check for a `Name: value` header line, which in a description is more
+/// often a heading, such as `Tokens: up to 128k`, than a header.
+pub(crate) fn is_secret_text_ignoring_header_lines(text: &str) -> bool {
     let text = text.trim();
     is_secret_url(text)
         || is_private_key_pem(text)
         || is_authorization_credential(text)
-        || has_credential_header_line(text)
         || has_connection_string_secret(text)
         || has_secret_query_parameter(text)
 }
