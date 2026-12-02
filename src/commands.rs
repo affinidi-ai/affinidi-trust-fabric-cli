@@ -1846,7 +1846,8 @@ pub(crate) enum PolicyCommand {
     /// enabled as soon as it is created. To enforce it on an Agent Surface,
     /// use `fabric agent-gateway surfaces add-feature <surface> policy
     /// --policy-id <id>`. With --output json it prints the policy as stored,
-    /// read back after the create, so `created_at` is filled in.
+    /// read back after the create, so `created_at` is filled in; if that read
+    /// fails, it prints the create answer with a warning.
     #[command(after_long_help = POLICY_CREATE_EXAMPLES)]
     Create {
         /// ID for the new policy definition, used to refer to it from surfaces
@@ -16536,7 +16537,7 @@ fn surface_features_table(surface: &Value) -> String {
 
 /// Runs one `policies` command. `output` decides whether a create is read
 /// back, as [`read_back_created_policy`] describes.
-async fn run_policies(
+pub(crate) async fn run_policies(
     client: &GatewayClient,
     command: PolicyCommand,
     output: Output,
@@ -16606,28 +16607,44 @@ async fn run_policies(
 /// A read that fails keeps `created`, with a warning on stderr, since the
 /// policy exists either way. Table output prints only the `Created` line, so
 /// it never reads back.
-pub(crate) async fn read_back_created_policy(
+async fn read_back_created_policy(
     client: &GatewayClient,
     id: &str,
     created: Value,
 ) -> Value {
     match client
-        .request(Method::GET, &entity_path("/v1/policy-definitions", id), None)
+        .request_within(Method::GET, &entity_path("/v1/policy-definitions", id), None, READ_BACK_TIMEOUT)
         .await
     {
         Ok(stored) => stored,
         Err(error) => {
-            eprintln!(
-                "warning: policy '{}' was created, but reading it back failed ({}), so this shows the create answer, \
-                 whose created_at is empty; `{} policies get {}` shows the stored policy",
-                sanitize_whole(id),
-                clean_for_terminal(&format!("{error:#}"), &[]),
-                client.product().command(),
-                sanitize_whole(id)
-            );
+            eprintln!("{}", read_back_warning(client.product(), id, &error));
             created
         }
     }
+}
+
+/// How long the read-back of a created policy may take. The policy exists by
+/// then, so a slow read must not hold the command long enough for a script to
+/// time out, take the create for failed, and retry into "already exists".
+const READ_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The warning for a created policy `id` of `product` whose read-back failed
+/// with `error`. The read needs permission to view policies, which the create
+/// does not, so the hint to read it later says so.
+fn read_back_warning(
+    product: Product,
+    id: &str,
+    error: &anyhow::Error,
+) -> String {
+    let id = sanitize_whole(id);
+    format!(
+        "warning: policy '{id}' was created, but reading it back failed ({}), so this shows the create answer, whose \
+         created_at is empty; `{} policies get {id}`, run with an account or token that can view policies, shows the \
+         stored policy",
+        clean_for_terminal(&format!("{error:#}"), &[]),
+        product.command()
+    )
 }
 
 use crate::client::{REDACTED, RawAuth, clean_for_terminal, gateway_error};
@@ -22124,6 +22141,32 @@ mod tests {
     fn config_list_shows_the_connections_of_the_product_the_store_keeps() {
         assert!(std::ptr::eq(tables::connections(Product::AgentGateway), &tables::CONNECTION_SETTINGS));
         assert!(std::ptr::eq(tables::connections(Product::AgentStream), &tables::AGENT_STREAM_CONNECTIONS));
+    }
+
+    #[test]
+    fn a_failed_policy_read_back_warns_with_the_view_permission_it_needs() {
+        let error = anyhow::anyhow!("Agent Stream refused: Insufficient permissions");
+
+        for (product, command) in
+            [(Product::AgentGateway, "fabric agent-gateway"), (Product::AgentStream, "fabric agent-stream")]
+        {
+            let text = read_back_warning(product, "p-1\u{1b}[2J", &error);
+            assert!(text.starts_with("warning: policy 'p-1[2J' was created"), "{text}");
+            assert!(text.contains("(Agent Stream refused: Insufficient permissions)"), "{text}");
+            assert!(text.contains("whose created_at is empty"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "`{command} policies get p-1[2J`, run with an account or token that can view policies"
+                )),
+                "{text}"
+            );
+            assert!(!text.contains('\u{1b}'), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_policy_read_back_is_held_to_a_short_limit() {
+        assert_eq!(READ_BACK_TIMEOUT, std::time::Duration::from_secs(10));
     }
 
     #[test]
