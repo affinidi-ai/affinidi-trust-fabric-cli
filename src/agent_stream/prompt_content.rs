@@ -1,6 +1,7 @@
 //! Hiding prompt content: the prompts and model answers that governance
-//! records and drift runs carry. The CLI shows them only for one record or
-//! one run, when asked with `--reveal`, and warns when it does.
+//! records and drift runs carry, and the messages of a prompt template. The
+//! CLI shows them only for one record, one run or one template, when asked
+//! with `--reveal`, and warns when it does.
 
 use serde_json::{Value, json};
 
@@ -12,6 +13,12 @@ pub const LIST_MASKED_VALUE: &str = "<hidden; shown only by `get --reveal`>";
 /// The warning printed on standard error when prompt content is shown.
 pub const REVEAL_WARNING: &str = "warning: this output contains prompt content (prompts and model answers, which can \
                                   hold personal data); do not share or log it";
+
+/// The warning printed on standard error when a template's messages are
+/// shown.
+pub const TEMPLATE_REVEAL_WARNING: &str = "warning: this output contains prompt content (the template's messages, \
+                                           which can hold personal data or instructions meant to stay private); do \
+                                           not share or log it";
 
 /// Where prompt content sits in a governance record as Agent Stream returns
 /// it, the record under `record` beside its `signed_vc`: the record's prompt
@@ -49,11 +56,17 @@ const SIGNED_VC: &str = "signed_vc";
 /// a sample's error into it, add it here.
 const RUN_FIELDS: &[&[&str]] = &[&["samples", "*", "input"], &["samples", "*", "output"], &["samples", "*", "error"]];
 
+/// Where prompt content sits in a prompt template: the messages of each
+/// version. Each version's whole list is hidden, so the placeholder says
+/// nothing of how many messages it holds or their roles.
+const TEMPLATE_FIELDS: &[&[&str]] = &[&["versions", "*", "messages"]];
+
 /// Which kind of item holds the prompt content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     GovernanceRecord,
     DriftRun,
+    PromptTemplate,
 }
 
 impl Item {
@@ -61,6 +74,7 @@ impl Item {
         match self {
             Self::GovernanceRecord => RECORD_FIELDS,
             Self::DriftRun => RUN_FIELDS,
+            Self::PromptTemplate => TEMPLATE_FIELDS,
         }
     }
 }
@@ -211,6 +225,43 @@ mod tests {
         assert_eq!(run["samples"][0]["input"], json!(LIST_MASKED_VALUE));
         assert_eq!(run["samples"][1]["output"], Value::Null);
         assert_eq!(run["samples"][0]["passed"], json!(true));
+    }
+
+    #[test]
+    fn test_mask_hides_each_template_versions_messages_and_keeps_the_rest() {
+        let mut template = json!({
+            "id": "greeter", "name": "Greeter", "status": "disabled", "default_version": 2,
+            "versions": [
+                {"version": 1, "label": "first", "messages": [{"role": "system", "content": "my card is 4111"}],
+                 "created_at": "2026-11-01T00:00:00Z"},
+                {"version": 2, "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}
+            ],
+            "updated_at": "2026-11-02T00:00:00Z"
+        });
+        let kept = template.clone();
+        assert_eq!(count(&template, Item::PromptTemplate), 2);
+        assert_eq!(mask(&mut template, Item::PromptTemplate, MASKED_VALUE), 2);
+        assert!(
+            !template
+                .to_string()
+                .contains("4111"),
+            "{template}"
+        );
+        assert_eq!(template["versions"][0]["messages"], json!(MASKED_VALUE));
+        assert_eq!(template["versions"][1]["messages"], json!(MASKED_VALUE));
+        for field in ["id", "name", "status", "default_version", "updated_at"] {
+            assert_eq!(template[field], kept[field], "{field}");
+        }
+        assert_eq!(template["versions"][0]["label"], json!("first"));
+        assert_eq!(template["versions"][0]["created_at"], json!("2026-11-01T00:00:00Z"));
+        assert_eq!(template["versions"][1]["version"], json!(2));
+    }
+
+    #[test]
+    fn test_a_template_with_no_messages_has_nothing_to_hide() {
+        let template = json!({"id": "greeter", "versions": [{"version": 1, "messages": null}]});
+        assert_eq!(count(&template, Item::PromptTemplate), 0);
+        assert_eq!(count(&json!({"id": "greeter"}), Item::PromptTemplate), 0);
     }
 
     #[test]

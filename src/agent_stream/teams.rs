@@ -36,6 +36,7 @@ const TEAMS: Kind = Kind {
     limits: &["monthly_budget_usd", "monthly_token_cap"],
     set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
     get_prints_only_json: false,
+    get_hides_content: false,
 };
 
 /// The top-level fields of an Agent Stream team, as Agent Stream stores and

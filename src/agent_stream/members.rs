@@ -37,6 +37,7 @@ pub const MEMBERS: Kind = Kind {
     limits: &["requests_per_minute", "tokens_per_minute"],
     set_by_agent_stream: records::MEMBER_AND_TEAM_SET_BY_AGENT_STREAM,
     get_prints_only_json: true,
+    get_hides_content: false,
 };
 
 /// The top-level fields of an Agent Stream member, as Agent Stream stores and

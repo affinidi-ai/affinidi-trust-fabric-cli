@@ -7,7 +7,7 @@ Create, version, preview, and roll back the prompt templates of an Agent Stream.
 | Command | What it does |
 | --- | --- |
 | [`prompts list`](#read-templates) | List templates: id, name, status, version numbers, default version. Never their messages |
-| [`prompts get <id>`](#read-templates) | Show one template, messages included |
+| [`prompts get <id>`](#read-templates) | Show one template with its messages hidden; `--reveal` shows them |
 | [`prompts create`](#create-a-template) | Create a template from text files or a JSON document |
 | [`prompts update <id>`](#change-a-template) | Change the name, description, or status, or replace the whole template |
 | [`prompts add-version <id>`](#add-a-version) | Add a numbered version, never overwriting one |
@@ -48,10 +48,24 @@ All commands start with `fabric agent-stream`. Reading and rendering need the `p
 ```sh
 fabric agent-stream prompts list
 fabric agent-stream prompts get support-greeter
+fabric agent-stream prompts get support-greeter --reveal
 ```
 
-- `list` never prints messages, in table output or with `--output json`. `get` prints the whole template.
+- `list` never prints messages, in table output or with `--output json`.
+- `get` prints the template as Agent Stream keeps it, with each version's `messages` replaced by `"<hidden; pass --reveal to show>"`, in table output and with `--output json` alike. Every other field stays: the id, name, description, status, default version, each version's number, label and time, and when the template was created and last saved. So a template can be read in a terminal, a log, or an AI agent's chat without printing its prompt text.
+- `get --reveal` prints the messages too, and a warning on standard error, as `governance records get --reveal` does: `warning: this output contains prompt content (the template's messages, which can hold personal data or instructions meant to stay private); do not share or log it`. The warning goes to standard error only, so `--reveal > template.json` keeps a clean copy.
 - Agent Stream lists enabled templates only. A disabled template is left out of `list`, but `get` still returns it.
+- `render` is unchanged: it prints the messages, since showing them is what it is for.
+
+### Keep a copy to edit or restore
+
+A copy to edit with `update --file`, or to restore later, needs `--reveal`:
+
+```sh
+fabric agent-stream prompts get support-greeter --reveal > template.json
+```
+
+A copy made without `--reveal` holds the placeholder in place of the messages. `update --file`, `create --file` and `add-version --file` refuse a document that still holds it, before the token or the template is sent, since saving it would replace the messages with that text. `fabric agent-stream api` refuses a masked secret in the same way.
 
 ## Create a template
 
@@ -72,7 +86,7 @@ fabric agent-stream prompts create --file template.json
 | `--message ROLE=FILE` | One message of version 1: its role and a text file holding its content. Required with flags; repeat for each message, in order |
 | `--description` | What the template is for |
 | `--label` | Label of version 1 |
-| `--file` | A complete template document (`-` reads standard input). Can't be combined with the flags above. A file copied from `prompts get` carries `tenant_id`, `created_at` and `updated_at`: drop them. Agent Stream sets `created_at` and `updated_at` itself. It keeps a `tenant_id` from a browser session, so the copy would land in the original template's tenant, and refuses one from an access token that names another tenant or belongs to no tenant |
+| `--file` | A complete template document (`-` reads standard input). Can't be combined with the flags above. A file copied from `prompts get --reveal` carries `tenant_id`, `created_at` and `updated_at`: drop them. A copy from `prompts get` without `--reveal` is refused, since its messages are hidden. Agent Stream sets `created_at` and `updated_at` itself. It keeps a `tenant_id` from a browser session, so the copy would land in the original template's tenant, and refuses one from an access token that names another tenant or belongs to no tenant |
 | `--dry-run` | Print the template and send nothing. Needs no saved login |
 
 Good to know:
@@ -88,8 +102,8 @@ Good to know:
 fabric agent-stream prompts update support-greeter --status disabled
 fabric agent-stream prompts update support-greeter --name "Greeter" --description "Front desk"
 
-# Edit the whole document
-fabric agent-stream prompts get support-greeter > template.json
+# Edit the whole document, starting from a copy with its messages
+fabric agent-stream prompts get support-greeter --reveal > template.json
 fabric agent-stream prompts update support-greeter --file template.json --dry-run
 fabric agent-stream prompts update support-greeter --file template.json
 ```
@@ -101,11 +115,11 @@ Agent Stream replaces the whole template on every save and has no version check.
 3. It reads the template again, and stops with nothing saved if someone else saved it in the meantime. A save that lands in the short gap before the send is still overwritten.
 4. It sends the whole template. A change that leaves the template as it was sends nothing.
 
-When step 3 stops, run a flag change or a version command again to apply it to the template as it is now. For `update --file`, get a fresh copy with `prompts get`, make the change to it again, and update again.
+When step 3 stops, run a flag change or a version command again to apply it to the template as it is now. For `update --file`, get a fresh copy with `prompts get --reveal`, make the change to it again, and update again.
 
 If Agent Stream's answer to a save or a `create` is lost, after a timeout, a dropped connection, or a 502 or 504 from a proxy in front of it, the change may have been saved, and the error says so. Pressing Ctrl-C while a save is running prints nothing, and the change may have been saved too. Check with `prompts get <id>` before running the command again.
 
-`--file` replaces the whole template, versions included, so a version left out of the file is removed. The CLI refuses a file with no versions, since Agent Stream would save it but could not render it; to remove every version, delete the template. The file must carry the template's current `updated_at`, so start from a fresh `prompts get`. A copy read before another save is refused. The other fields Agent Stream sets, `created_at` and `tenant_id`, are replaced with the stored ones, with a note for each that differed, as `members` and `teams` do.
+`--file` replaces the whole template, versions included, so a version left out of the file is removed. The CLI refuses a file with no versions, since Agent Stream would save it but could not render it; to remove every version, delete the template. The file must carry the template's current `updated_at`, so start from a fresh `prompts get --reveal`. A copy read before another save is refused, and so is a copy made without `--reveal`, whose messages are hidden. The other fields Agent Stream sets, `created_at` and `tenant_id`, are replaced with the stored ones, with a note for each that differed, as `members` and `teams` do.
 
 After a save, table output lists each change. A version shows as added, removed, or changed by its number, never by its messages. `--output json` prints the template Agent Stream answered the save with, which can go straight back to `--file`.
 
@@ -144,7 +158,7 @@ fabric agent-stream prompts remove-version support-greeter 2
 
 - The version callers get by default can't be removed. That is the `default_version`, or the highest version when the template has none. Set another default first.
 - The last version can't be removed either. Delete the template instead.
-- Agent Stream keeps no copy of a removed version, so keep one with `prompts get` first if you may need it.
+- Agent Stream keeps no copy of a removed version, so keep one with `prompts get --reveal` first if you may need it.
 - The command asks before it saves, and only `y` or `yes` goes ahead. `--dry-run` asks nothing, since it saves nothing. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes` or `--dry-run`, it refuses before sending anything.
 
 ## Preview a template with `render`
@@ -161,7 +175,7 @@ fabric agent-stream prompts render support-greeter --version 2 --vars-file varia
 ## Delete a template
 
 ```sh
-fabric agent-stream prompts get support-greeter > template.json
+fabric agent-stream prompts get support-greeter --reveal > template.json
 fabric agent-stream prompts delete support-greeter
 ```
 

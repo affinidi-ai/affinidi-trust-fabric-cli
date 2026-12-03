@@ -79,6 +79,10 @@ pub struct Kind {
     /// output can go straight to `update --file`. `teams get` adds a members
     /// table, so a copy to edit needs `--output json`.
     pub get_prints_only_json: bool,
+    /// Whether `get` hides content of the record unless given `--reveal`, as
+    /// `prompts get` hides each version's messages, so a copy to edit needs
+    /// `--reveal`.
+    pub get_hides_content: bool,
 }
 
 impl Kind {
@@ -113,7 +117,12 @@ impl Kind {
         } else {
             " --output json"
         };
-        format!("fabric agent-stream {} get {id}{json}", self.group)
+        let reveal = if self.get_hides_content {
+            " --reveal"
+        } else {
+            ""
+        };
+        format!("fabric agent-stream {} get {id}{json}{reveal}", self.group)
     }
 
     /// Reads the record `id` as Agent Stream has it now.
@@ -880,6 +889,7 @@ pub(super) mod tests {
             limits: &[],
             set_by_agent_stream: &[],
             get_prints_only_json: false,
+            get_hides_content: false,
         };
         assert_eq!(
             super::Retry::for_file(false).advice(team, "t-1"),
@@ -890,6 +900,13 @@ pub(super) mod tests {
             "get a fresh copy with `fabric agent-stream teams get t-1 --output json`, apply the change to it, and \
              update again"
         );
+        let template = super::Kind {
+            group: "prompts",
+            get_prints_only_json: true,
+            get_hides_content: true,
+            ..team
+        };
+        assert_eq!(template.fresh_copy_command("greeter"), "fabric agent-stream prompts get greeter --reveal");
     }
 
     #[test]

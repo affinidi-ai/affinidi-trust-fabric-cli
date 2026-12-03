@@ -2046,6 +2046,73 @@ fn prompts_list_prints_each_template_with_its_version_numbers_and_never_its_mess
     assert_eq!(request_lines(&requests), [PROBE_REQUEST, "GET /api/v1/prompts HTTP/1.1"]);
 }
 
+/// One prompt template as Agent Stream returns it from `get`, disabled, so
+/// `prompts list` would leave it out.
+#[cfg(feature = "agent-stream")]
+const PROMPT_TEMPLATE: &str = r#"{"id":"greeter","name":"Greeter","status":"disabled","default_version":2,
+  "versions":[{"version":1,"label":"first","messages":[{"role":"system","content":"SECRET-PROMPT-TEXT"}]},
+              {"version":2,"messages":[{"role":"user","content":"SECRET-PROMPT-TEXT"}]}],
+  "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_get_hides_each_versions_messages_in_table_and_json_output_and_keeps_the_rest() {
+    for format in ["table", "json"] {
+        let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, PROMPT_TEMPLATE);
+
+        let output = agent_stream_command(&host, &["--output", format, "prompts", "get", "greeter"]);
+
+        assert!(output.status.success(), "{format}: {}", stderr(&output));
+        let text = stdout(&output);
+        assert!(!text.contains("SECRET-PROMPT-TEXT"), "{format}: {text}");
+        assert!(!stderr(&output).contains("warning"), "{format}: {}", stderr(&output));
+        let shown: serde_json::Value = serde_json::from_str(&text).expect("JSON template");
+        let mut expected: serde_json::Value = serde_json::from_str(PROMPT_TEMPLATE).expect("template");
+        expected["versions"][0]["messages"] = serde_json::json!("<hidden; pass --reveal to show>");
+        expected["versions"][1]["messages"] = serde_json::json!("<hidden; pass --reveal to show>");
+        assert_eq!(shown, expected, "{format}");
+        assert_eq!(request_lines(&requests), ["GET /api/v1/prompts/greeter HTTP/1.1"]);
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_get_with_reveal_shows_the_messages_and_warns_on_standard_error() {
+    let (host, _) = host_answering(AGENT_STREAM_PERMISSIONS, PROMPT_TEMPLATE);
+
+    let output = agent_stream_command(&host, &["prompts", "get", "greeter", "--reveal"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON template");
+    let stored: serde_json::Value = serde_json::from_str(PROMPT_TEMPLATE).expect("template");
+    assert_eq!(shown, stored);
+    assert!(
+        stderr(&output).contains("warning: this output contains prompt content (the template's messages"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("warning"), "{}", stdout(&output));
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn prompts_update_file_refuses_a_hidden_copy_from_standard_input_before_sending_the_token() {
+    let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, PROMPT_TEMPLATE);
+    let hidden = agent_stream_command(&host, &["prompts", "get", "greeter"]);
+    assert!(hidden.status.success(), "{}", stderr(&hidden));
+    let before = request_lines(&requests).len();
+
+    let output = fabric_on_stream(&host, &["prompts", "update", "greeter", "--file", "-"], &stdout(&hidden));
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("read the template with `fabric agent-stream prompts get <id> --reveal`"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(request_lines(&requests).len(), before, "{:?}", request_lines(&requests));
+}
+
 #[cfg(feature = "agent-stream")]
 #[test]
 fn prompts_render_prints_each_message_role_and_content() {

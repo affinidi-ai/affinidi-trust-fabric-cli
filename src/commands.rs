@@ -10278,6 +10278,16 @@ pub(crate) fn without_reveal_hint(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Whether `error` is the refusal of a request body carrying
+/// [`MASKED_VALUE`], for a command that words it for what the placeholder
+/// hid, as `prompts` does for a template's messages.
+#[cfg(feature = "agent-stream")]
+pub(crate) fn is_masked_placeholder_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<MaskedPlaceholderError>()
+        .is_some()
+}
+
 /// The object keys leading to the first string `placeholder` in `value`, at
 /// any depth, such as `configuration`, `auth`, `api_key`, or `None` when
 /// there is none. An array adds nothing to the path, the way the `note: hid`
