@@ -28,7 +28,7 @@ every place on this list that applies to a command that changes a surface: all b
 | 2 | An `Args` struct beside it, such as `AddTransitPointArgs` | Hold the arguments when there are more than one or two. |
 | 3 | The group's handler, such as `run_surfaces` | Add the arm. The compiler finds this. |
 | 4 | A handler function, such as `add_transit_point` | Do the work through the `GatewayClient`. |
-| 5 | `resolve_surface_command` | Surface commands only: resolve a surface name to its ID. The compiler finds this. Do any validation that needs no gateway here too, so a bad argument fails before a request. |
+| 5 | `resolve_surface_command` | Surface commands only: resolve a surface name to its ID. The compiler finds this. Do any validation that needs no gateway here too, so a bad argument fails before the token is sent. |
 | 6 | `update_confirmation`, `delete_confirmation`, `create_kind` | If the command changes, removes, or creates something, add it so table output prints one confirmation line. Not found by the compiler. |
 | 7 | `list_layout` | If the command prints a list, give it a layout; see [Add a table layout for a list](#add-a-table-layout-for-a-list). Not found by the compiler. |
 | 8 | Tests | Unit tests in the relevant `#[cfg(test)]` module of `commands.rs`, and an integration test in [`tests/`](../../tests/) if the output on standard output or standard error matters. |
@@ -45,6 +45,26 @@ every place on this list that applies to a command that changes a surface: all b
   check on each line, and keeps a line that trips it out of its history.
 - The interactive shell parses each line with the same `Cli`, so a new command needs no
   shell wiring.
+- `secrets`, `users`, `identities`, `api-keys`, `policies`, `connections`,
+  `connection-points`, `mediators`, `settings`, `user-settings`, `terms`, `notifications`, `tenant-ownership`, `certificates`,
+  `credential-providers`, `jwt-verification-strategies`, `delegation-vault`,
+  `integrations`, `audit`, `metrics`, and `logs` also run on Agent Stream, through their
+  own enums in [`src/agent_stream/`](../../src/agent_stream/), which a `From` maps onto
+  the shared enums: the Agent Gateway ones (`CrudCommand` for `connections`,
+  `connection-points`, `mediators`, `certificates`, and `credential-providers`),
+  `SharedIntegrationCommand`, which wraps `CrudCommand` and adds the two read-only routes
+  only Agent Stream has, or, through a `TryFrom`, `OwnershipChange`, which both
+  products' `tenant-ownership` map onto because their resource kinds differ.
+  The compiler does not point at them, but
+  `each_shared_group_has_every_agent_gateway_subcommand_or_leaves_it_out_on_purpose` in
+  `agent_stream/mod.rs` fails for a new Agent Gateway subcommand in one of these groups.
+  When Agent Stream has the route, add the variant to the Agent Stream enum and its
+  `From` too, with help that names Agent Stream. When it has none, add the subcommand to
+  `LEFT_OUT_OF_AGENT_STREAM` in that test, as `metrics status` is. A subcommand only
+  Agent Stream has goes in `ONLY_ON_AGENT_STREAM`, as `integrations config` is. Any
+  message the shared code prints at run time names the product through
+  `client.product()` (`message_name`, `message_subject`, `command`, `surface_noun`),
+  never a literal `gateway` or `fabric agent-gateway`.
 
 ## Add a new command group
 
@@ -56,21 +76,23 @@ group with one command beyond CRUD.
 | 1 | `Command` | Add the variant, with `#[command(name = "…")]` when the name has a hyphen, and `command: <Group>Command` as a subcommand field. Its doc comment is the group's one-line summary in `fabric agent-gateway --help`. |
 | 2 | A new `<Group>Command` enum | Define the group's commands. Reuse `CrudCommand` where it fits; see [the next recipe](#add-a-resource-that-fits-the-shared-crud-commands). |
 | 3 | A new `run_<group>` function | Handle each command. Take `&GatewayClient`, plus `Output` if it prints itself. |
-| 4 | The inner `match command` in `dispatch_with` | Add the arm that calls `run_<group>`. The compiler finds this. |
+| 4 | The `match command` in `run_and_print` | Add the arm that calls `run_<group>`. The compiler finds this. |
 | 5 | `list_layout`, `create_kind`, `delete_confirmation`, `update_confirmation` | As in the previous recipe. Not found by the compiler. |
 | 6 | Tests and user documentation | As in the previous recipe. |
 
 **Watch for:**
 
 - A group that needs no gateway, no token, and no saved connection belongs before the
-  connection is resolved: either in the outer `match` of `dispatch_with`, as `config` is,
+  connection is resolved: either in the `match` of `dispatch_with`, as `config` is,
   or in `run_offline`, as `surfaces tool-gate-preview --gates-file` is. A variant handled
-  in the outer `match` also goes in the `unreachable!()` arm at the end of the inner
-  `match command`, which the compiler points at.
+  in `dispatch_with` also goes in the `unreachable!()` arm at the end of the `match
+  command` in `run_and_print`, which the compiler points at.
 - A group whose output is not one value, such as a file written to disk or several
-  tables, returns from `dispatch_with` directly, as `Audit`, `Payments`, `Metrics`, and
+  tables, returns from `run_and_print` directly, as `Audit`, `Payments`, `Metrics`, and
   `Logs` do.
-- Every error passes through `add_terms_hint` in `run`. Do not add it again.
+- Every Agent Gateway error passes through `add_terms_hint` in `run`, and every Agent
+  Stream error passes through it in `agent_stream::dispatch_with`, whichever path runs
+  the command. Do not add it again.
 
 ## Add a resource that fits the shared CRUD commands
 
@@ -85,7 +107,7 @@ and `delete <id>`. `run_crud` maps them onto `GET`, `GET {id}`, `POST`, `PUT {id
 | Order | Place | Change |
 | --- | --- | --- |
 | 1 | `Command` | Add the variant with `command: CrudCommand`. |
-| 2 | The inner `match command` in `dispatch_with` | Add `Command::<Name> { command } => run_crud(&client, "/v1/<path>", command).await?`. |
+| 2 | The `match command` in `run_and_print` | Add `Command::<Name> { command } => run_crud(client, "/v1/<path>", command).await?`. |
 | 3 | [`src/tables.rs`](../../src/tables.rs) and `list_layout` | Add a layout for `list`. Without one, the list prints with the `GENERIC` layout. |
 | 4 | `create_kind`, `delete_confirmation`, `update_confirmation` | Name the kind the way the other lines do, such as `"trust registry"`. |
 | 5 | Unit tests in `commands.rs` | Add the resource to `each_list_command_prints_the_header_of_its_own_resource`, `every_create_kind_has_its_exact_name`, `every_delete_on_the_shared_commands_confirms_with_its_kind_and_id`, and `every_shared_update_names_its_kind_and_the_id_the_user_passed`. |
@@ -206,7 +228,8 @@ on. `tool_gate_preview_help_ends_with_examples` finds the subcommand with
 
 ## Add a surface feature
 
-Features are what `surfaces add-feature`, `remove-feature`, and `features` work with. They
+Agent Gateway features are what `fabric agent-gateway surfaces add-feature`,
+`remove-feature`, and `features` work with; Agent Stream has its own table, [below](#an-agent-stream-surface-feature). They
 are data, in the `FEATURES` registry in [`src/features.rs`](../../src/features.rs), which
 mirrors the dashboard surface builder's map from element to payload path.
 
@@ -243,6 +266,31 @@ makes the merge patch, and `on_surface` and `describe` pick the feature up for
   refuses a `null` inside an object value and checks the surface's required fields with
   `surface_validate::check_surface`; it does not check the feature's own value. The
   gateway does, and `--dry-run` asks it to without saving.
+
+### An Agent Stream surface feature
+
+`fabric agent-stream surfaces add-feature` and `remove-feature` use their own table,
+`FEATURES` in [`src/agent_stream/surfaces/features.rs`](../../src/agent_stream/surfaces/features.rs),
+not the Agent Gateway registry above. On Agent Stream a feature is one field of the surface.
+
+| Order | Place | Change |
+| --- | --- | --- |
+| 1 | `SURFACE_FIELDS` in `agent_stream/surfaces.rs` | The field must be there already, since it lists every field of Agent Stream's `PipeConfig`. |
+| 2 | `FEATURES` | Add a `Feature` with its `key`, `alias`, `field`, `kind`, `switch`, `reach`, and `about`, and raise the array length. |
+| 3 | `VARIANT_FIELDS` | Add the field when Agent Stream's `PipeVariantOverrides` can override it. |
+| 4 | [`docs/agent-stream/SURFACE_FEATURES.md`](../agent-stream/SURFACE_FEATURES.md) | Add the feature to its table. |
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `Setting` for an object `add-feature` replaces whole, or `List { item_id }` for a list it appends one item to; `item_id` says whether the items have an `id` that `--item` can name. |
+| `switch` | The surface flag Agent Stream reads before it uses a list's items, such as `routing_enabled`, or `None`. |
+| `reach` | `AnySurface` when Agent Stream acts on it for every surface type, else `ModelCalls`, or `PaidModelCalls` when it makes its own calls before the model call. It decides the note `add-feature` prints on a `webhook` or `ide_catalog` surface. |
+
+**Watch for:** `every_feature_is_a_surface_field_and_every_name_is_used_once` fails when a
+`field` or `switch` is not in `SURFACE_FIELDS`, a name is used twice, or a `VARIANT_FIELDS`
+entry has no feature. A feature whose settings hold more than the feature itself, as
+`cost_tracking` holds the surface's prices, needs its own handling in `with_feature_added`
+and `with_feature_removed`.
 
 ## Related
 

@@ -35,7 +35,7 @@ Run the local checks and make sure CI passes:
 1. `cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
-4. `cargo clippy --all-targets --features agent-stream -- -D warnings` and `cargo test --features agent-stream`, which lint and test the build with the `agent-stream` feature that releases leave out
+4. `cargo clippy --all-targets --no-default-features -- -D warnings` and `cargo test --no-default-features`, which lint and test the build without the `agent-stream` feature. The feature is on by default, so steps 2 and 3 cover the build releases ship
 5. If you added or changed a dependency: `cargo deny check`
 6. If you changed the release scripts in `scripts/`: `shellcheck scripts/*.sh` and `scripts/test-release-scripts.sh`
 

@@ -119,7 +119,7 @@ fabric agent-gateway identities rotate-keys <id>
 fabric agent-gateway identities rotate-keys <id> --file rotate-keys.json
 ```
 
-The new key takes over at once, with no confirmation prompt, and the response carries its public key as `new_public_key`. Without `--file`, the gateway generates the new key pair. To supply your own, wrap it as `{"new_key_pair": {…}}` (see [Key pairs](#key-pairs)).
+The new key takes over at once, with no confirmation prompt, and the response carries its public key as `new_public_key`. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). Without `--file`, the gateway generates the new key pair. To supply your own, wrap it as `{"new_key_pair": {…}}` (see [Key pairs](#key-pairs)).
 
 > [!WARNING]
 > **Keep a supplied key pair inside its `new_key_pair` wrapper.** The CLI refuses a document with the key pair outside it, and prints a template of the document to send, with placeholder Ed25519 JWKs.
@@ -130,7 +130,9 @@ The new key takes over at once, with no confirmation prompt, and the response ca
 fabric agent-gateway identities transfer <id> --file transfer.json
 ```
 
-The transfer takes effect at once, with no confirmation prompt. The document requires `new_controller`, which must be a DID, and `current_owner_authorization`. See [Request documents](#request-documents).
+The transfer takes effect at once, with no confirmation prompt. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). The document requires `new_controller`, which must be a DID, and `current_owner_authorization`. See [Request documents](#request-documents).
+
+When the gateway refuses `current_owner_authorization` (HTTP 401 `Current owner authorization rejected`), the error says that the proof was rejected, with the gateway's reason, and points to `identities transfer --help` for what the proof must contain. The gateway records a transfer before it answers, so if an earlier transfer got no answer, check `identities get <id>` (its `metadata.last_transfer`) before signing a new proof: the earlier one may have gone through, and a new proof would write a second transfer. Your token still works, so there is no need to log in again.
 
 ### Read or set an identity's trust policy
 
@@ -143,7 +145,7 @@ fabric agent-gateway identities trust-policy set <id> --file trust-policy.json
 
 Good to know:
 
-- `set` refuses a bare policy before anything is sent.
+- `set` refuses a bare policy before the token or the policy is sent.
 - `set` replaces the stored policy as a whole, so send every component, not only the ones you change.
 - `get` answers with the gateway's built-in defaults for an identity that has never had a policy set, so a result does not prove one was configured.
 
@@ -156,7 +158,7 @@ Good to know:
 fabric agent-gateway identities deactivate <id>
 ```
 
-`deactivate` is the delete route, and it runs at once with no confirmation prompt. It appends a deactivation entry to the DID log, clears the identity's active flag, and keeps the record, which stays readable afterwards. A deactivated identity cannot be updated, rotated, transferred, or deactivated again.
+`deactivate` is the delete route, and it runs at once with no confirmation prompt. On Agent Stream, `fabric agent-stream identities rotate-keys`, `deactivate`, and `transfer` ask first; see [Identities that ask first](agent-stream/TEAMS.md#identities-that-ask-first). It appends a deactivation entry to the DID log, clears the identity's active flag, and keeps the record, which stays readable afterwards. A deactivated identity cannot be updated, rotated, transferred, or deactivated again.
 
 ## API keys
 
@@ -271,7 +273,7 @@ fabric agent-gateway tenant-ownership set surfaces <surface-id> --clear
 | `--clear` | Clear tenant ownership, making the resource globally owned. Can't be combined with `--tenant` |
 
 > [!IMPORTANT]
-> **Pass `--tenant` or `--clear`.** The gateway reads a request with no tenant in it as a request to clear ownership, so `--clear` has to be given outright. `set` with neither flag fails before anything is sent.
+> **Pass `--tenant` or `--clear`.** The gateway reads a request with no tenant in it as a request to clear ownership, so `--clear` has to be given outright. `set` with neither flag fails before the token or the change is sent.
 
 Good to know:
 
@@ -343,7 +345,7 @@ A key pair is:
 
 ### Trust policies
 
-`identities trust-policy set` takes the policy wrapped the same way the response carries it, and refuses a bare policy before anything is sent. `trust-policy get <id> --output json` produces the document to edit and send back (see [Read or set an identity's trust policy](#read-or-set-an-identitys-trust-policy)).
+`identities trust-policy set` takes the policy wrapped the same way the response carries it, and refuses a bare policy before the token or the policy is sent. `trust-policy get <id> --output json` produces the document to edit and send back (see [Read or set an identity's trust policy](#read-or-set-an-identitys-trust-policy)).
 
 ### JWKS sources
 
