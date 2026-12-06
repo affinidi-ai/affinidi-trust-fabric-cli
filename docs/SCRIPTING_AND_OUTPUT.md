@@ -189,6 +189,7 @@ The gateway builds these messages from the underlying apply or connection error,
 | A refusal, in the gateway's own words, that names the permission it needed | The gateway's wording, unchanged, for example `access token scope does not include 'access_tokens.view'` |
 | A refusal that names only the permission | `missing required scope '<permission>'` |
 | `401` | `gateway rejected the bearer token:` followed by the gateway's reason |
+| `401` to `identities transfer` with the error `Current owner authorization rejected` | That the transfer's `current_owner_authorization` was rejected, not the token, with how to check whether an earlier transfer went through and the gateway's reason; see [Transfer an identity](IDENTITY_AND_ACCESS.md#transfer-an-identity) |
 
 The gateway's own wording tells a role that lacks the permission apart from a personal access token whose scopes leave it out.
 
@@ -196,14 +197,14 @@ The gateway's own wording tells a role that lacks the permission apart from a pe
 
 | Variable | Used by | Effect |
 | --- | --- | --- |
-| `FABRIC_CONNECTION` | every command | Selects a saved connection, like `--connection` |
-| `FABRIC_HOST` | every command, `login` | Overrides the gateway host, like `--host` |
-| `FABRIC_TOKEN` | every command, `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line |
-| `FABRIC_PAT` | `login --pat` | Supplies the personal access token. Read only when `--pat` is given |
-| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` | HTTP Basic credentials for the Prometheus route. Set both or neither |
+| `FABRIC_CONNECTION` | every `fabric agent-gateway` command | Selects a saved Agent Gateway connection, like `--connection`. `fabric agent-stream` commands don't read it |
+| `FABRIC_HOST` | every command of both products, including `login` | Overrides the appliance host, like `--host` |
+| `FABRIC_TOKEN` | every command of both products, including `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line. Both products read it, and a token without a product prefix, such as a browser session token, goes to whichever host the command targets once that host answers as the right product, and for an Agent Gateway command also when the host's answer can't be read; see [A command aimed at the other product is stopped](AUTHENTICATION.md#a-command-aimed-at-the-other-product-is-stopped) |
+| `FABRIC_PAT` | `fabric agent-gateway login --pat` | Supplies the personal access token. Read only when `--pat` is given |
+| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` of both products | HTTP Basic credentials for the Prometheus route. Set both or neither. Both products read the same pair, so a password exported for one appliance goes to whichever host the command targets |
 
 > [!IMPORTANT]
-> With a saved connection selected, `FABRIC_HOST`, `FABRIC_TOKEN`, `--host`, and `--token` override its host or token for one command. With no saved connection selected, set **both** `FABRIC_HOST` and `FABRIC_TOKEN` and every command runs without `login` and without the OS credential store, which suits CI and Linux servers with no desktop session. With only one of them, a command fails with `no gateway connection configured`. See [Run without a saved connection](AUTHENTICATION.md#run-without-a-saved-connection).
+> With a saved connection selected, `FABRIC_HOST`, `FABRIC_TOKEN`, `--host`, and `--token` override its host or token for one command. With no saved connection selected, set **both** `FABRIC_HOST` and `FABRIC_TOKEN` and every command runs without `login` and without the OS credential store, which suits CI and Linux servers with no desktop session. With only one of them, an Agent Gateway command fails with `no Agent Gateway connection configured`, and an Agent Stream command with `no Agent Stream connection configured`. See [Run without a saved connection](AUTHENTICATION.md#run-without-a-saved-connection).
 
 A saved connection's host and token live in the configuration file and the OS credential store, described in [Authentication](AUTHENTICATION.md#tokens-live-in-the-os-credential-store).
 
