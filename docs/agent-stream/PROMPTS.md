@@ -65,7 +65,9 @@ A copy to edit with `update --file`, or to restore later, needs `--reveal`:
 fabric agent-stream prompts get support-greeter --reveal > template.json
 ```
 
-A copy made without `--reveal` holds the placeholder in place of the messages. `update --file`, `create --file` and `add-version --file` refuse a document that still holds it, before the token or the template is sent, since saving it would replace the messages with that text. `fabric agent-stream api` refuses a masked secret in the same way.
+A copy made without `--reveal` holds the placeholder in place of the messages. `update --file`, `create --file` and `add-version --file` refuse a document that still holds it, before the token or the template is sent, since saving it would replace the messages with that text. The refusal names the field that holds the placeholder. `fabric agent-stream api` refuses it too, before sending; use a `--reveal` copy there as well.
+
+The `--output json` of `create`, `update`, `add-version`, `set-default` and `remove-version`, and the `after` of a dry run's `--output json`, hide each version's messages the same way, with a note on standard error: ``note: hid each version's messages; read them with `fabric agent-stream prompts get <id> --reveal` ``. So a copy of that output is refused by `--file` too.
 
 ## Create a template
 
@@ -87,7 +89,7 @@ fabric agent-stream prompts create --file template.json
 | `--description` | What the template is for |
 | `--label` | Label of version 1 |
 | `--file` | A complete template document (`-` reads standard input). Can't be combined with the flags above. A file copied from `prompts get --reveal` carries `tenant_id`, `created_at` and `updated_at`: drop them. A copy from `prompts get` without `--reveal` is refused, since its messages are hidden. Agent Stream sets `created_at` and `updated_at` itself. It keeps a `tenant_id` from a browser session, so the copy would land in the original template's tenant, and refuses one from an access token that names another tenant or belongs to no tenant |
-| `--dry-run` | Print the template and send nothing. Needs no saved login |
+| `--dry-run` | Print the template, each version's messages hidden, and send nothing. Needs no saved login |
 
 Good to know:
 
@@ -121,9 +123,9 @@ If Agent Stream's answer to a save or a `create` is lost, after a timeout, a dro
 
 `--file` replaces the whole template, versions included, so a version left out of the file is removed. The CLI refuses a file with no versions, since Agent Stream would save it but could not render it; to remove every version, delete the template. The file must carry the template's current `updated_at`, so start from a fresh `prompts get --reveal`. A copy read before another save is refused, and so is a copy made without `--reveal`, whose messages are hidden. The other fields Agent Stream sets, `created_at` and `tenant_id`, are replaced with the stored ones, with a note for each that differed, as `members` and `teams` do.
 
-After a save, table output lists each change. A version shows as added, removed, or changed by its number, never by its messages. `--output json` prints the template Agent Stream answered the save with, which can go straight back to `--file`.
+After a save, table output lists each change. A version shows as added, removed, or changed by its number, never by its messages. `--output json` prints the template Agent Stream answered the save with, each version's messages hidden, so for a copy to edit use `prompts get --reveal`.
 
-`--dry-run` shows the changes and saves nothing. With `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`, where `after` is the whole template that would be sent. Agent Stream has no dry run of its own, so its own checks run only on a real save.
+`--dry-run` shows the changes and saves nothing. With `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`, where `after` is the whole template that would be sent, each version's messages hidden. Agent Stream has no dry run of its own, so its own checks run only on a real save.
 
 ## Add a version
 

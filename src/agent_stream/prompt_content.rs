@@ -70,6 +70,14 @@ pub enum Item {
 }
 
 impl Item {
+    /// What [`mask`] hides of the item, as a note names it.
+    pub fn hidden_part(self) -> &'static str {
+        match self {
+            Self::GovernanceRecord | Self::DriftRun => "the prompt content",
+            Self::PromptTemplate => "each version's messages",
+        }
+    }
+
     fn fields(self) -> &'static [&'static [&'static str]] {
         match self {
             Self::GovernanceRecord => RECORD_FIELDS,

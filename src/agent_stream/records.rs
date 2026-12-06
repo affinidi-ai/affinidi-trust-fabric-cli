@@ -14,9 +14,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
+use super::prompt_content::{self, Item};
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
-    commands::{Output, confirmation_line, entity_path},
+    commands::{MASKED_VALUE, Output, confirmation_line, entity_path},
     surface_validate::{self, Change},
     tables,
 };
@@ -79,10 +80,10 @@ pub struct Kind {
     /// output can go straight to `update --file`. `teams get` adds a members
     /// table, so a copy to edit needs `--output json`.
     pub get_prints_only_json: bool,
-    /// Whether `get` hides content of the record unless given `--reveal`, as
-    /// `prompts get` hides each version's messages, so a copy to edit needs
-    /// `--reveal`.
-    pub get_hides_content: bool,
+    /// The content `get` hides unless given `--reveal`, as `prompts get`
+    /// hides each version's messages, so a copy to edit needs `--reveal`. The
+    /// --output json of a save and of a dry run hides it too.
+    pub hidden_content: Option<Item>,
 }
 
 impl Kind {
@@ -117,12 +118,31 @@ impl Kind {
         } else {
             " --output json"
         };
-        let reveal = if self.get_hides_content {
+        let reveal = if self.hidden_content.is_some() {
             " --reveal"
         } else {
             ""
         };
         format!("fabric agent-stream {} get {id}{json}{reveal}", self.group)
+    }
+
+    /// The record `id` as a save or a dry run prints it with --output json:
+    /// with the [`Kind::hidden_content`] replaced with [`MASKED_VALUE`], and
+    /// a note on standard error saying how to read it, when it has any. A
+    /// copy of it given back to --file is refused, as a copy of a `get`
+    /// without `--reveal` is.
+    pub fn shown(
+        self,
+        record: &Value,
+        id: &str,
+    ) -> Value {
+        let mut shown = record.clone();
+        if let Some(item) = self.hidden_content
+            && prompt_content::mask(&mut shown, item, MASKED_VALUE) > 0
+        {
+            eprintln!("note: hid {}; read them with `{}`", item.hidden_part(), self.fresh_copy_command(id));
+        }
+        shown
     }
 
     /// Reads the record `id` as Agent Stream has it now.
@@ -530,7 +550,9 @@ pub async fn save_text(
 /// again and stops if it was saved by someone else since `before` was read,
 /// saying what to do as `retry` says, then sends the whole record. Agent
 /// Stream answers the save with the record as stored, `updated_at` included,
-/// so --output json prints that answer, which can go straight back to --file.
+/// so --output json prints that answer, which can go straight back to --file
+/// unless the kind has [`Kind::hidden_content`]: it is hidden there, as in a
+/// dry run's `after`, by [`Kind::shown`].
 #[allow(clippy::too_many_arguments)]
 pub async fn save_listed(
     client: &GatewayClient,
@@ -544,12 +566,16 @@ pub async fn save_listed(
     output: Output,
 ) -> Result<Option<String>> {
     if dry_run {
+        let after = match output {
+            Output::Json => kind.shown(&after, id),
+            Output::Table => after,
+        };
         return preview(changes, &after, output).map(Some);
     }
     if changes.is_empty() {
         eprintln!("{} '{id}' already matches, so nothing was sent.", capitalised(kind.noun));
         return match output {
-            Output::Json => pretty_json_for_terminal(before).map(Some),
+            Output::Json => pretty_json_for_terminal(&kind.shown(before, id)).map(Some),
             Output::Table => Ok(None),
         };
     }
@@ -570,7 +596,7 @@ pub async fn save_listed(
         Output::Table => {
             Ok(Some(format!("{}\n{}", change_summary(changes), confirmation_line("Updated", kind.noun, id))))
         }
-        Output::Json => pretty_json_for_terminal(&saved).map(Some),
+        Output::Json => pretty_json_for_terminal(&kind.shown(&saved, id)).map(Some),
     }
 }
 
@@ -889,7 +915,7 @@ pub(super) mod tests {
             limits: &[],
             set_by_agent_stream: &[],
             get_prints_only_json: false,
-            get_hides_content: false,
+            hidden_content: None,
         };
         assert_eq!(
             super::Retry::for_file(false).advice(team, "t-1"),
@@ -903,7 +929,7 @@ pub(super) mod tests {
         let template = super::Kind {
             group: "prompts",
             get_prints_only_json: true,
-            get_hides_content: true,
+            hidden_content: Some(super::Item::PromptTemplate),
             ..team
         };
         assert_eq!(template.fresh_copy_command("greeter"), "fabric agent-stream prompts get greeter --reveal");

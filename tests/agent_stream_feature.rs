@@ -2096,6 +2096,45 @@ fn prompts_get_with_reveal_shows_the_messages_and_warns_on_standard_error() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn prompts_set_default_as_json_hides_each_versions_messages_and_says_how_to_read_them() {
+    for extra in [&[][..], &["--dry-run"]] {
+        let (host, _) = host_answering(AGENT_STREAM_PERMISSIONS, PROMPT_TEMPLATE);
+        let mut words = vec!["--output", "json", "prompts", "set-default", "greeter", "1"];
+        words.extend_from_slice(extra);
+
+        let output = agent_stream_command(&host, &words);
+
+        assert!(output.status.success(), "{extra:?}: {}", stderr(&output));
+        let text = stdout(&output);
+        assert!(!text.contains("SECRET-PROMPT-TEXT"), "{extra:?}: {text}");
+        let shown: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let template = if extra.is_empty() {
+            &shown
+        } else {
+            &shown["after"]
+        };
+        assert_eq!(
+            template["versions"][0]["messages"],
+            serde_json::json!("<hidden; pass --reveal to show>"),
+            "{extra:?}"
+        );
+        assert_eq!(
+            template["versions"][1]["messages"],
+            serde_json::json!("<hidden; pass --reveal to show>"),
+            "{extra:?}"
+        );
+        assert!(
+            stderr(&output).contains(
+                "note: hid each version's messages; read them with `fabric agent-stream prompts get greeter --reveal`"
+            ),
+            "{extra:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn prompts_update_file_refuses_a_hidden_copy_from_standard_input_before_sending_the_token() {
     let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, PROMPT_TEMPLATE);
     let hidden = agent_stream_command(&host, &["prompts", "get", "greeter"]);
@@ -2106,7 +2145,7 @@ fn prompts_update_file_refuses_a_hidden_copy_from_standard_input_before_sending_
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("read the template with `fabric agent-stream prompts get <id> --reveal`"),
+        stderr(&output).contains("read the template with `fabric agent-stream prompts get greeter --reveal`"),
         "{}",
         stderr(&output)
     );

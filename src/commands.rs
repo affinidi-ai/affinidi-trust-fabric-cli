@@ -10163,8 +10163,14 @@ fn check_secret_update(
 /// placeholder as the credential itself, and the masked response would look
 /// exactly as it did before.
 fn reject_masked_values(value: &Value) -> Result<()> {
-    if placeholder_segments(value, MASKED_VALUE).is_some() {
-        return Err(MaskedPlaceholderError.into());
+    if let Some(segments) = placeholder_segments(value, MASKED_VALUE) {
+        return Err(MaskedPlaceholderError {
+            segments: segments
+                .iter()
+                .map(|segment| sanitize_for_terminal(segment))
+                .collect(),
+        }
+        .into());
     }
     if let Some(segments) = placeholder_segments(value, INTEGRATION_CREDENTIAL_PLACEHOLDER) {
         return Err(IntegrationPlaceholderError {
@@ -10241,11 +10247,17 @@ pub(crate) fn with_stored_value_hint(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// A request body still carries [`MASKED_VALUE`]. It reads as the refusal of
-/// a command that offers --reveal; [`without_reveal_hint`] rewords it for one
-/// that does not.
+/// A request body still carries [`MASKED_VALUE`], at the object keys
+/// `segments`, as [`placeholder_segments`] finds them, made safe for the
+/// terminal. It reads as the refusal of a command that offers --reveal;
+/// [`without_reveal_hint`] rewords it for one that does not.
 #[derive(Debug)]
-struct MaskedPlaceholderError;
+struct MaskedPlaceholderError {
+    /// Read only by Agent Stream's `prompts`, through
+    /// [`masked_placeholder_segments`].
+    #[cfg_attr(not(feature = "agent-stream"), allow(dead_code))]
+    segments: Vec<String>,
+}
 
 impl std::fmt::Display for MaskedPlaceholderError {
     fn fmt(
@@ -10278,14 +10290,16 @@ pub(crate) fn without_reveal_hint(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// Whether `error` is the refusal of a request body carrying
-/// [`MASKED_VALUE`], for a command that words it for what the placeholder
-/// hid, as `prompts` does for a template's messages.
+/// The object keys leading to the [`MASKED_VALUE`] a refused request body
+/// carries, such as `versions`, `messages`, made safe for the terminal, when
+/// `error` is that refusal, for a command that words it for what the
+/// placeholder hid, as `prompts` does for a template's messages. A
+/// placeholder that is the whole body has no keys.
 #[cfg(feature = "agent-stream")]
-pub(crate) fn is_masked_placeholder_refusal(error: &anyhow::Error) -> bool {
+pub(crate) fn masked_placeholder_segments(error: &anyhow::Error) -> Option<&[String]> {
     error
         .downcast_ref::<MaskedPlaceholderError>()
-        .is_some()
+        .map(|refusal| refusal.segments.as_slice())
 }
 
 /// The object keys leading to the first string `placeholder` in `value`, at

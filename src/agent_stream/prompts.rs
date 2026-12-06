@@ -26,7 +26,7 @@ use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_multiline, sanitize_whole},
     commands::{
         AtTheTerminal, MASKED_VALUE, Output, Prompter, ask_first, confirmation_line, describe_target,
-        is_masked_placeholder_refusal, print_list, print_outcome, read_json, refuse_without_terminal,
+        masked_placeholder_segments, print_list, print_outcome, read_json, refuse_without_terminal,
     },
     surface_validate,
     tables::{self, Scope},
@@ -45,7 +45,7 @@ const PROMPTS: Kind = Kind {
     limits: &[],
     set_by_agent_stream: &["created_at", "updated_at", "tenant_id"],
     get_prints_only_json: true,
-    get_hides_content: true,
+    hidden_content: Some(Item::PromptTemplate),
 };
 
 /// The top-level fields of an Agent Stream prompt template, as Agent Stream
@@ -120,7 +120,9 @@ pub enum PromptCommand {
     /// --dry-run prints the template and sends nothing, so it needs no saved
     /// login; with --output json it prints the same preview as `update
     /// --dry-run`. Table output prints the new template's id; --output json
-    /// prints the template Agent Stream answered with.
+    /// prints the template Agent Stream answered with. Each version's
+    /// messages are hidden in all of these, with a note on standard error;
+    /// read them with `prompts get --reveal`.
     #[command(after_long_help = CREATE_EXAMPLES)]
     Create(CreateArgs),
     /// Change a template's name, description, or status, or replace it with
@@ -138,9 +140,7 @@ pub enum PromptCommand {
     /// CLI, since Agent Stream would save it but could not render it. It must
     /// hold the `updated_at` the template has now, so start it from `prompts
     /// get --reveal`; a copy read before another save is refused, and so is
-    /// one from `prompts get` without --reveal, whose messages are hidden.
-    /// The other fields
-    /// Agent Stream sets, `created_at` and `tenant_id`, are replaced with the
+    /// one whose messages are hidden. The other fields Agent Stream sets, `created_at` and `tenant_id`, are replaced with the
     /// stored ones, with a note for each that differed. When someone else
     /// saved the template meanwhile, run a flag change again; for --file,
     /// start again from a fresh `prompts get --reveal`.
@@ -148,7 +148,9 @@ pub enum PromptCommand {
     /// Table output lists each changed field; --output json prints the
     /// template Agent Stream answered the save with. --dry-run shows the
     /// changes, or with --output json the changes and the whole new template,
-    /// and saves nothing.
+    /// and saves nothing. --output json hides each version's messages, with a
+    /// note on standard error, as `prompts get` does, so a copy to edit comes
+    /// from `prompts get --reveal`, not from that output.
     #[command(after_long_help = UPDATE_EXAMPLES)]
     Update(UpdateArgs),
     /// Delete a prompt template.
@@ -324,7 +326,8 @@ pub struct CreateArgs {
     /// JSON document of the template, or - for standard input. A file copied
     /// from `prompts get --reveal` carries `tenant_id`, `created_at`, and
     /// `updated_at`: drop them. A copy from `prompts get` without --reveal
-    /// holds a placeholder in place of the messages and is refused. Agent Stream sets `created_at` and `updated_at` itself. It
+    /// holds a placeholder in place of the messages and is refused. Agent
+    /// Stream sets `created_at` and `updated_at` itself. It
     /// keeps a `tenant_id` from a browser session, so the copy would land in
     /// the original template's tenant, and refuses one from an access token
     /// that names another tenant or belongs to no tenant.
@@ -465,9 +468,11 @@ async fn run_with(
     // Read before anything is sent, so a copy of a hidden `prompts get` is
     // refused before the token is.
     let document = match &command {
-        PromptCommand::Create(CreateArgs { file: Some(file), .. })
-        | PromptCommand::Update(UpdateArgs { file: Some(file), .. })
-        | PromptCommand::AddVersion(AddVersionArgs { file: Some(file), .. }) => Some(read_document(file)?),
+        PromptCommand::Create(CreateArgs { file: Some(file), .. }) => Some(read_document(file, None)?),
+        PromptCommand::Update(UpdateArgs { file: Some(file), id, .. })
+        | PromptCommand::AddVersion(AddVersionArgs { file: Some(file), id, .. }) => {
+            Some(read_document(file, Some(id.as_str()))?)
+        }
         _ => None,
     };
     let command = match command {
@@ -508,6 +513,10 @@ async fn run_with(
                 .request(Method::POST, PROMPTS.path, Some(template))
                 .await
                 .map_err(|error| records::unanswered_write(error, || records::lost_save_advice(PROMPTS, &id)))?;
+            let answer = match output {
+                Output::Json => PROMPTS.shown(&answer, &id),
+                Output::Table => answer,
+            };
             print_outcome(&answer, output, &confirmation_line("Created", "prompt template", &id))
         }
         PromptCommand::Update(args) => {
@@ -596,21 +605,53 @@ fn shown_template(
     }
 }
 
-/// The JSON document of a --file argument. [`read_json`] refuses one that
-/// still holds [`MASKED_VALUE`], as `agent-stream api` refuses a masked
-/// secret; here that is the placeholder `prompts get` shows in place of the
-/// messages, so the refusal says so.
-fn read_document(file: &Path) -> Result<Value> {
+/// The JSON document of a --file argument for the template `id`, or `None`
+/// for `create`, whose template has no id yet. [`read_json`] refuses one
+/// that still holds [`MASKED_VALUE`], as `agent-stream api` refuses a masked
+/// secret; the refusal here names the field that holds it, and says it
+/// stands for the messages when it sits in `messages`, where `prompts get`
+/// puts it.
+fn read_document(
+    file: &Path,
+    id: Option<&str>,
+) -> Result<Value> {
     read_json(file).map_err(|error| {
-        if !is_masked_placeholder_refusal(&error) {
+        let Some(segments) = masked_placeholder_segments(&error) else {
             return error;
-        }
-        anyhow!(
-            "the --file document still holds the placeholder {MASKED_VALUE} that `prompts get` shows in place of \
-             the messages, and saving it would replace them with that text; read the template with `fabric \
-             agent-stream prompts get <id> --reveal` and use that copy. Neither the token nor the template was sent"
-        )
+        };
+        hidden_copy_refusal(segments, id)
     })
+}
+
+/// The refusal of a --file document holding [`MASKED_VALUE`] at the object
+/// keys `segments`, for the template `id`, or `<id>` when it has none yet.
+fn hidden_copy_refusal(
+    segments: &[String],
+    id: Option<&str>,
+) -> anyhow::Error {
+    let get_reveal =
+        format!("fabric agent-stream prompts get {} --reveal", id.map_or_else(|| "<id>".to_owned(), sanitize_whole));
+    let field = if segments.is_empty() {
+        "as the whole document".to_owned()
+    } else {
+        format!("at `{}`", segments.join("."))
+    };
+    if segments
+        .iter()
+        .any(|segment| segment == "messages")
+    {
+        anyhow!(
+            "the --file document still holds the placeholder {MASKED_VALUE} {field}, which `prompts get` shows in \
+             place of the messages, and saving it would replace them with that text; read the template with \
+             `{get_reveal}` and use that copy. Neither the token nor the template was sent"
+        )
+    } else {
+        anyhow!(
+            "the --file document holds the placeholder {MASKED_VALUE} {field}, and saving it would store that text \
+             there; put the real value in its place, or start again from a copy read with `{get_reveal}`. Neither \
+             the token nor the template was sent"
+        )
+    }
 }
 
 /// The template `prompts create` sends: the --file `document`, or one built
@@ -640,14 +681,16 @@ fn create_body(
     Ok(template)
 }
 
-/// The --output json, or table output, of `create --dry-run`.
+/// The --output json, or table output, of `create --dry-run`: the template,
+/// with each version's messages hidden as [`Kind::shown`] hides them.
 fn preview_create(
     template: &Value,
     output: Output,
 ) -> Result<String> {
+    let shown = PROMPTS.shown(template, text_field(template, "id"));
     match output {
-        Output::Table => pretty_json_for_terminal(template),
-        Output::Json => records::preview(&listed_changes(&template_changes(&json!({}), template)), template, output),
+        Output::Table => pretty_json_for_terminal(&shown),
+        Output::Json => records::preview(&listed_changes(&template_changes(&json!({}), template)), &shown, output),
     }
 }
 
@@ -1637,11 +1680,19 @@ mod tests {
         copy
     }
 
-    /// The refusal of a --file document that still holds [`MASKED_VALUE`].
-    const HIDDEN_COPY_REFUSAL: &str = "the --file document still holds the placeholder <hidden; pass --reveal to show> \
-                                       that `prompts get` shows in place of the messages, and saving it would replace \
-                                       them with that text; read the template with `fabric agent-stream prompts get \
-                                       <id> --reveal` and use that copy. Neither the token nor the template was sent";
+    /// The refusal of a --file document that still holds [`MASKED_VALUE`]
+    /// at `field`, in `messages`, for the template `id`.
+    fn hidden_copy_refusal_text(
+        field: &str,
+        id: &str,
+    ) -> String {
+        format!(
+            "the --file document still holds the placeholder <hidden; pass --reveal to show> at `{field}`, which \
+             `prompts get` shows in place of the messages, and saving it would replace them with that text; read the \
+             template with `fabric agent-stream prompts get {id} --reveal` and use that copy. Neither the token nor \
+             the template was sent"
+        )
+    }
 
     #[tokio::test]
     async fn update_file_refuses_a_copy_with_hidden_messages_before_sending_anything() {
@@ -1651,7 +1702,7 @@ mod tests {
             vec![GET_STORED, PUT_OK],
         )
         .await;
-        assert_eq!(error_text(result), HIDDEN_COPY_REFUSAL);
+        assert_eq!(error_text(result), hidden_copy_refusal_text("versions.messages", "greeter"));
         assert!(start_lines(&requests).is_empty(), "{:?}", start_lines(&requests));
     }
 
@@ -1665,7 +1716,7 @@ mod tests {
             vec![GET_STORED],
         )
         .await;
-        assert_eq!(error_text(result), HIDDEN_COPY_REFUSAL);
+        assert_eq!(error_text(result), hidden_copy_refusal_text("versions.messages.content", "greeter"));
         assert!(start_lines(&requests).is_empty());
     }
 
@@ -1684,7 +1735,7 @@ mod tests {
             }
             let (result, requests) =
                 run_prompts(&words, vec![("POST /api/v1/prompts", "HTTP/1.1 200 OK", STORED)]).await;
-            assert_eq!(error_text(result), HIDDEN_COPY_REFUSAL, "dry run {dry_run}");
+            assert_eq!(error_text(result), hidden_copy_refusal_text("versions.messages", "<id>"), "dry run {dry_run}");
             assert!(start_lines(&requests).is_empty(), "dry run {dry_run}");
         }
     }
@@ -1697,8 +1748,37 @@ mod tests {
             vec![GET_STORED, PUT_OK],
         )
         .await;
-        assert_eq!(error_text(result), HIDDEN_COPY_REFUSAL);
+        assert_eq!(error_text(result), hidden_copy_refusal_text("messages", "greeter"));
         assert!(start_lines(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_file_with_the_placeholder_outside_the_messages_names_that_field() {
+        let mut copy: Value = serde_json::from_str(STORED).unwrap();
+        copy["description"] = json!(MASKED_VALUE);
+        let file = json_file(&copy.to_string());
+        let (result, requests) = run_prompts(
+            &["prompts", "update", "greeter", "--file", file.path().to_str().unwrap()],
+            vec![GET_STORED, PUT_OK],
+        )
+        .await;
+        assert_eq!(
+            error_text(result),
+            "the --file document holds the placeholder <hidden; pass --reveal to show> at `description`, and saving \
+             it would store that text there; put the real value in its place, or start again from a copy read with \
+             `fabric agent-stream prompts get greeter --reveal`. Neither the token nor the template was sent"
+        );
+        assert!(start_lines(&requests).is_empty());
+    }
+
+    #[test]
+    fn a_save_shows_the_template_with_each_versions_messages_hidden() {
+        let stored: Value = serde_json::from_str(STORED).unwrap();
+        let shown = PROMPTS.shown(&stored, "greeter");
+        let mut expected = stored.clone();
+        expected["versions"][0]["messages"] = json!(MASKED_VALUE);
+        expected["versions"][1]["messages"] = json!(MASKED_VALUE);
+        assert_eq!(shown, expected);
     }
 
     #[tokio::test]
