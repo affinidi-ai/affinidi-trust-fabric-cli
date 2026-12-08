@@ -4,6 +4,7 @@ use rustyline::{DefaultEditor, error::ReadlineError};
 
 use crate::{
     commands::{Cli, inline_secret_warnings, run as run_command},
+    error_output::error_text,
     product::remembering_probes,
 };
 
@@ -69,8 +70,9 @@ async fn read_lines(initial: Cli) -> Result<()> {
                                 }
                             }
                         }
+                        let output = cli.output();
                         if let Err(error) = run_command(cli).await {
-                            eprintln!("error: {error:#}");
+                            eprintln!("{}", error_text(&error, output));
                         }
                     }
                     Err(error) if matches!(error.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {

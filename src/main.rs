@@ -5,6 +5,7 @@ mod client;
 mod commands;
 mod config;
 mod credentials;
+mod error_output;
 mod expiry;
 mod features;
 mod integration_masking;
@@ -22,13 +23,17 @@ use commands::{Cli, exit_code, run};
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = execute().await {
-        eprintln!("error: {error:#}");
+    let cli = parse();
+    let output = cli.output();
+    if let Err(error) = execute(cli).await {
+        eprintln!("{}", error_output::error_text(&error, output));
         std::process::exit(exit_code(&error));
     }
 }
 
-async fn execute() -> Result<()> {
+/// The parsed command line. Invalid arguments end the run here, in clap's
+/// plain text, whatever --output says.
+fn parse() -> Cli {
     let args: Vec<String> = std::env::args().collect();
     for warning in commands::inline_secret_warnings(&args) {
         eprintln!("{warning}");
@@ -40,6 +45,10 @@ async fn execute() -> Result<()> {
     if let Some(note) = commands::env_token_and_host_note(&matches) {
         eprintln!("{note}");
     }
+    cli
+}
+
+async fn execute(cli: Cli) -> Result<()> {
     if cli.is_interactive() {
         interactive::run(cli).await
     } else {

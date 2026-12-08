@@ -157,6 +157,7 @@ An empty list prints a short line instead of a table:
 ### Standard error
 
 - Notes, warnings, and errors on standard error start with `note:`, `warning:`, or `error:`.
+- With `--output json`, the error of a failed command is one line holding a JSON object instead of the `error:` line, such as `{"error":"<message>","status":404}`. `status` is there only when the error came from an HTTP answer. Notes and warnings keep their `note:` and `warning:` lines. Argument errors (exit code `2`) stay plain text, because they are found before `--output` is read.
 - The browser sign-in instructions (opening the browser, the URL to visit) and confirmation prompts stay plain, and so does the confirmation line that moves to standard error when a secret is printed.
 
 ## How errors print
@@ -213,8 +214,8 @@ A saved connection's host and token live in the configuration file and the OS cr
 | Code | Meaning |
 | --- | --- |
 | `0` | The command succeeded |
-| `1` | The command failed. The reason is printed on standard error, starting with `error:` |
-| `2` | The arguments were invalid, for example an unknown flag or a missing required value |
+| `1` | The command failed. The reason is printed on standard error, starting with `error:`, or as one JSON object with `--output json` |
+| `2` | The arguments were invalid, for example an unknown flag or a missing required value. The reason is always plain text |
 | `3` | A `--dry-run` could only run the checks on this machine, because the gateway's checks could not run. Nothing was saved |
 
 `whoami` exits `0` even when the token is rejected; read its `authenticated` field (see [Check who you are signed in as](AUTHENTICATION.md#check-who-you-are-signed-in-as)).

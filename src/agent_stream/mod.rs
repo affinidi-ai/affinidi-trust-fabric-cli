@@ -552,6 +552,11 @@ impl Globals {
 }
 
 impl AgentStreamArgs {
+    /// The `--output` format of this command.
+    pub(crate) fn output(&self) -> Output {
+        self.output
+    }
+
     /// Whether this is `fabric agent-stream shell`.
     pub fn is_shell(&self) -> bool {
         matches!(self.command, AgentStreamCommand::Shell)

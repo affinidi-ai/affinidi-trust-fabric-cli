@@ -524,6 +524,26 @@ fn secrets_create_with_an_empty_value_stdin_is_refused_before_sending() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn with_output_json_an_agent_stream_error_prints_as_one_json_object() {
+    let (host, _) = agent_stream_stand_in(vec![]);
+
+    let failed = fabric_on_stream(&host, &["-o", "json", "surfaces", "get", "s-1"], "");
+
+    assert!(!failed.status.success());
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(stdout(&failed), "");
+    let stderr = stderr(&failed);
+    let last = stderr
+        .lines()
+        .last()
+        .expect("an error line");
+    let printed: serde_json::Value = serde_json::from_str(last).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    assert_eq!(printed["status"], 404);
+    assert!(!stderr.contains("error: "), "{stderr}");
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
     let (host, _) = agent_stream_stand_in(vec![
         ("PUT /api/v1/secrets/s-1", "200 OK", STORED_SECRET),

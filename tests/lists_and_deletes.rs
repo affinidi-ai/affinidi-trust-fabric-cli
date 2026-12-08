@@ -1003,6 +1003,60 @@ fn a_gateway_error_on_create_or_update_prints_no_confirmation_line() {
 }
 
 #[test]
+fn with_output_json_a_failed_command_prints_its_error_as_one_json_object() {
+    let (_dir, file) = request_file(r#"{"name":"Acme"}"#);
+    let failing = || vec![reply("POST", "/v1/issuers", "400 Bad Request", r#"{"error":"nope"}"#)];
+
+    let json = fabric(failing(), &["-o", "json", "issuers", "create", "--file", &file]);
+    let table = fabric(failing(), &["issuers", "create", "--file", &file]);
+
+    assert!(!json.success);
+    assert_eq!(json.stdout, "");
+    let last = json
+        .stderr
+        .lines()
+        .last()
+        .expect("an error line");
+    let printed: serde_json::Value = serde_json::from_str(last).expect("one JSON object");
+    assert_eq!(printed["status"], 400);
+    assert!(
+        printed["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("nope")),
+        "{printed}"
+    );
+    assert!(
+        !json
+            .stderr
+            .contains("error: "),
+        "{}",
+        json.stderr
+    );
+    assert!(
+        table
+            .stderr
+            .contains("error: "),
+        "{}",
+        table.stderr
+    );
+}
+
+#[test]
+fn with_output_json_an_argument_error_stays_plain_text() {
+    let refused = fabric(vec![], &["-o", "json", "issuers", "create", "--no-such-flag"]);
+
+    assert!(!refused.success);
+    assert!(
+        refused
+            .stderr
+            .starts_with("error: "),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.requests.is_empty(), "{:?}", refused.requests);
+}
+
+#[test]
 fn a_token_note_is_printed_in_json_mode_too_without_changing_standard_output() {
     let answer = r#"{"id":"t-1","token":"agpat_secret"}"#;
     let out = fabric(

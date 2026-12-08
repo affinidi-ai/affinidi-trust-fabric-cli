@@ -131,6 +131,16 @@ impl Cli {
         }
     }
 
+    /// The `--output` format of this command, which also decides how its
+    /// error prints.
+    pub(crate) fn output(&self) -> Output {
+        match &self.appliance {
+            Appliance::AgentGateway(gateway) => gateway.output,
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(stream) => stream.output(),
+        }
+    }
+
     /// Whether this is the `shell` command of an appliance, which opens the
     /// interactive shell.
     pub fn is_interactive(&self) -> bool {
