@@ -240,6 +240,11 @@ const VARIANT_FIELDS: [&str; 10] = [
 /// `enabled` is true.
 const COST_TRACKING: &str = "cost_tracking";
 
+/// The field of the OPA policy feature. Agent Stream reads a missing
+/// `enabled` as false (`PipeOpaConfig` in its `src/pipes/config.rs`), so the
+/// policy is checked only while `enabled` is true.
+const OPA_POLICY: &str = "opa_policy";
+
 /// The settings of `cost_tracking` that `add-feature` keeps from the stored
 /// ones when the settings given leave them out.
 const COST_TRACKING_KEPT: [&str; 3] = ["enabled", "input_price_per_1k", "output_price_per_1k"];
@@ -633,7 +638,8 @@ fn overriding_variants(
 /// with an `enabled` flag, else `set`, and the number of items of a list,
 /// with a note when its switch is off. Cost tracking that is off but has a
 /// price set shows `off (prices used)`, since Agent Stream prices calls with
-/// them whatever `enabled` says. `not set` when only variants set it.
+/// them whatever `enabled` says. An OPA policy with no `enabled` shows `off`,
+/// since Agent Stream reads it as false. `not set` when only variants set it.
 fn state(
     surface: &Value,
     feature: &Feature,
@@ -650,6 +656,7 @@ fn state(
             Some(true) => "on".to_owned(),
             Some(false) if feature.field == COST_TRACKING && has_price(value) => "off (prices used)".to_owned(),
             Some(false) => "off".to_owned(),
+            None if feature.field == OPA_POLICY => "off".to_owned(),
             None => "set".to_owned(),
         },
         Kind::List { .. } => {
@@ -1777,6 +1784,34 @@ mod tests {
         assert_eq!(state_of(json!({"enabled": false, "input_price_per_1k": null})), "off");
         assert_eq!(state_of(json!({"enabled": true, "input_price_per_1k": 0.002})), "on");
         assert_eq!(state(&surface, lookup("rate-limit").unwrap(), Some(&json!({"enabled": false}))), "off");
+    }
+
+    #[tokio::test]
+    async fn features_lists_an_attached_opa_policy_and_shows_it_off_without_enabled() {
+        const OPA_ON: &str = r#"{"id":"s-1","name":"Sales","pipe_type":{"type":"webhook"},"status":"enabled","opa_policy":{"enabled":true,"policy_definition_id":"pd-1"}}"#;
+        const OPA_NO_ENABLED: &str = r#"{"id":"s-1","name":"Sales","pipe_type":{"type":"webhook"},"status":"enabled","opa_policy":{"policy_definition_id":"pd-1"}}"#;
+        for (surface, shown) in [(OPA_ON, "on "), (OPA_NO_ENABLED, "off")] {
+            let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", surface)]).await;
+            let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
+
+            let table = on_surface(&client, "s-1", Output::Table)
+                .await
+                .expect("features s-1");
+
+            assert_eq!(
+                table
+                    .lines()
+                    .collect::<Vec<_>>(),
+                [
+                    "FEATURE     FIELD       STATE  VARIANTS  REMOVE WITH".to_owned(),
+                    format!(
+                        "opa-policy  opa_policy  {shown}    -         fabric agent-stream surfaces remove-feature s-1 \
+                         opa-policy"
+                    ),
+                ],
+                "{surface}"
+            );
+        }
     }
 
     #[tokio::test]

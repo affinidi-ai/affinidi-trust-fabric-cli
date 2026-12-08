@@ -3028,3 +3028,33 @@ fn prompts_update_file_refuses_a_member_field_a_template_does_not_have() {
         request_lines(&requests)
     );
 }
+
+/// Two `llm` surfaces that share a name and one `ide` surface.
+#[cfg(feature = "agent-stream")]
+const TWIN_SURFACES: &str = r#"[
+  {"id":"s-1","name":"Twin","route":"/a","status":"enabled","pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-x"}}},
+  {"id":"s-2","name":"Twin","route":"/b","status":"enabled","pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-y"}}},
+  {"id":"i-1","name":"Cursor","route":"/ide","status":"enabled","pipe_type":{"type":"ide_catalog","config":{"members":[]}}}
+]"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn surfaces_list_type_llm_shows_each_id_and_notes_an_unreadable_last_used() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/pipes", "200 OK", TWIN_SURFACES),
+        ("GET /api/v1/dashboard/stats", "403 Forbidden", r#"{"error":"forbidden"}"#),
+    ]);
+
+    let output = fabric_on_stream(&host, &["surfaces", "list", "--type", "llm"], "");
+
+    let errors = stderr(&output);
+    assert!(output.status.success(), "{errors}");
+    let table = stdout(&output);
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines.len(), 3, "{table}");
+    assert!(lines[0].starts_with("ID"), "{table}");
+    assert!(lines[1].starts_with("s-1") && lines[1].contains("/a"), "{table}");
+    assert!(lines[2].starts_with("s-2") && lines[2].contains("/b"), "{table}");
+    assert!(!table.contains("Cursor"), "only llm surfaces: {table}");
+    assert!(errors.contains("note: LAST USED shows -"), "{errors}");
+}

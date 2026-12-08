@@ -171,11 +171,13 @@ pub enum SurfaceCommand {
     /// List surfaces.
     ///
     /// Agent Stream leaves deleted surfaces out of the list. UPDATED is when
-    /// the surface was last saved. --type lists one kind with the columns of
-    /// its dashboard page: for `llm`, NAME, ACCESS POINT, PROVIDER, MODEL,
+    /// the surface was last saved. --type lists one kind with its ID, so a
+    /// name two surfaces share can be told apart, then the columns of its
+    /// dashboard page: for `llm`, ID, NAME, ACCESS POINT, PROVIDER, MODEL,
     /// STATUS, PROMPT GUARD, JUDGE, JURY, and LAST USED, which needs the
-    /// `dashboard.view` permission and shows `-` without it; for `ide`, NAME,
-    /// ROUTE, MODELS, and STATUS. Use --output json for the full surfaces.
+    /// `dashboard.view` permission and shows `-` without it; for `ide`, ID,
+    /// NAME, ROUTE, MODELS, and STATUS. Use --output json for the full
+    /// surfaces.
     List {
         /// List only `llm` or `ide` surfaces, with that kind's columns.
         #[arg(long = "type", value_name = "TYPE")]

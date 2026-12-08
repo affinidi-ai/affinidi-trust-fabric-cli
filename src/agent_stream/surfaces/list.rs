@@ -24,9 +24,7 @@ const LAST_USED_UNKNOWN_NOTE: &str = "note: LAST USED shows - because the usage 
                                       them needs the `dashboard.view` permission";
 
 /// Lists the surfaces of kind `kind`. --output json prints them whole. Table
-/// output shows the dashboard's columns for that kind; for `llm` the time each
-/// surface was last used comes from one read of [`STATS_PATH`], made only when
-/// there is a surface to show, and shows `-` when that read fails.
+/// output shows [`table`].
 pub(super) async fn of_type(
     client: &GatewayClient,
     kind: SurfaceType,
@@ -50,31 +48,63 @@ pub(super) async fn of_type(
     if let Output::Json = output {
         return print_list(&Value::Array(surfaces), output, &tables::AGENT_STREAM_SURFACES, Scope::All);
     }
-    let (rows, layout) = match kind {
+    let table = table(client, kind, &surfaces).await;
+    if let Some(note) = table.note {
+        eprintln!("{note}");
+    }
+    for line in table.lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What table output prints for a `surfaces list --type`.
+struct Table {
+    /// The lines for standard output.
+    lines: Vec<String>,
+    /// The note for standard error, if any.
+    note: Option<&'static str>,
+}
+
+/// The table of `surfaces`, all of kind `kind`, with the ID and the
+/// dashboard's columns for that kind. For `llm` the time each surface was last
+/// used comes from one read of [`STATS_PATH`], made only when there is a
+/// surface to show, and shows `-` with [`LAST_USED_UNKNOWN_NOTE`] when that
+/// read fails.
+async fn table(
+    client: &GatewayClient,
+    kind: SurfaceType,
+    surfaces: &[Value],
+) -> Table {
+    match kind {
         SurfaceType::Llm => {
             let last_used = if surfaces.is_empty() {
                 Some(HashMap::new())
             } else {
                 last_used(client).await
             };
-            if last_used.is_none() {
-                eprintln!("{LAST_USED_UNKNOWN_NOTE}");
-            }
-            let rows = surfaces
+            let rows: Vec<Value> = surfaces
                 .iter()
                 .map(|surface| llm_row(surface, last_used.as_ref()))
                 .collect();
-            (rows, &tables::AGENT_STREAM_LLM_SURFACES)
+            Table {
+                lines: tables::render_scoped(&tables::AGENT_STREAM_LLM_SURFACES, &rows, Scope::All),
+                note: last_used
+                    .is_none()
+                    .then_some(LAST_USED_UNKNOWN_NOTE),
+            }
         }
-        SurfaceType::Ide => (
-            surfaces
+        SurfaceType::Ide => {
+            let rows: Vec<Value> = surfaces
                 .iter()
                 .map(ide_row)
-                .collect(),
-            &tables::AGENT_STREAM_IDE_SURFACES,
-        ),
-    };
-    print_list(&Value::Array(rows), output, layout, Scope::All)
+                .collect();
+            Table {
+                lines: tables::render_scoped(&tables::AGENT_STREAM_IDE_SURFACES, &rows, Scope::All),
+                note: None,
+            }
+        }
+    }
 }
 
 /// When each surface was last used, by surface id, from the dashboard's
@@ -135,6 +165,7 @@ fn llm_row(
         .get("id")
         .and_then(Value::as_str);
     json!({
+        "id": id,
         "name": surface.get("name"),
         "route": surface.get("route"),
         "provider": provider.and_then(|provider| provider.get("provider_type")),
@@ -175,6 +206,7 @@ fn ide_row(surface: &Value) -> Value {
         format!("{exposed} exposed / {} total", members.len())
     };
     json!({
+        "id": surface.get("id"),
         "name": surface.get("name"),
         "route": surface.get("route"),
         "models": models,
@@ -245,6 +277,7 @@ mod tests {
             cells,
             [
                 vec![
+                    "ID",
                     "NAME",
                     "ACCESS POINT",
                     "PROVIDER",
@@ -255,8 +288,8 @@ mod tests {
                     "JURY",
                     "LAST USED"
                 ],
-                vec!["Support", "/support", "openai", "gpt-4o", "enabled", "yes", "yes", "no", LAST_USED],
-                vec!["Billing", "-", "azure_openai", "gpt4-eu", "disabled", "no", "no", "no", "-"],
+                vec!["s-1", "Support", "/support", "openai", "gpt-4o", "enabled", "yes", "yes", "no", LAST_USED],
+                vec!["s-2", "Billing", "-", "azure_openai", "gpt4-eu", "disabled", "no", "no", "no", "-"],
             ]
         );
     }
@@ -276,7 +309,10 @@ mod tests {
             .collect();
         assert_eq!(
             cells,
-            [vec!["NAME", "ROUTE", "MODELS", "STATUS"], vec!["Cursor", "/ide", "1 exposed / 2 total", "enabled"]]
+            [
+                vec!["ID", "NAME", "ROUTE", "MODELS", "STATUS"],
+                vec!["i-1", "Cursor", "/ide", "1 exposed / 2 total", "enabled"]
+            ]
         );
     }
 
@@ -335,5 +371,34 @@ mod tests {
         assert_eq!(last_used(&client).await, None);
         let row = llm_row(&surfaces()[0], None);
         assert_eq!(row["last_used"], Value::Null, "shown as -");
+    }
+
+    #[tokio::test]
+    async fn the_last_used_note_is_shown_only_when_the_usage_numbers_can_not_be_read() {
+        for (stats, note) in [
+            (("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#), Some(LAST_USED_UNKNOWN_NOTE)),
+            (("HTTP/1.1 200 OK", STATS), None),
+        ] {
+            let (host, _) =
+                scripted_agent_stream(vec![("GET /api/v1/dashboard/stats", stats.0, stats.1)]).await;
+
+            let table = table(&test_client(&host).unwrap(), SurfaceType::Llm, &surfaces()[..2]).await;
+
+            assert_eq!(table.note, note, "{}", stats.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_of_either_kind_says_there_are_none_yet() {
+        let (host, requests) = scripted_agent_stream(vec![]).await;
+        let client = test_client(&host).unwrap();
+
+        for (kind, empty) in [(SurfaceType::Llm, "No LLM surfaces yet."), (SurfaceType::Ide, "No IDE surfaces yet.")] {
+            let table = table(&client, kind, &[]).await;
+
+            assert_eq!(table.lines, [empty], "{kind:?}");
+            assert_eq!(table.note, None, "{kind:?}");
+        }
+        assert!(start_lines(&requests).is_empty());
     }
 }
