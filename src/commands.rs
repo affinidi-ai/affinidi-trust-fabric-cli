@@ -2348,12 +2348,14 @@ pub(crate) async fn run_shared_with(
 #[cfg(feature = "agent-stream")]
 pub(crate) trait Prompter {
     /// Asks the question `question` builds and returns whether the answer is
-    /// yes. `verb` and `id` name the action in a refusal.
+    /// yes. `verb` and `id` name the action in a refusal. When building the
+    /// question fails, for example because the target turns out not to exist,
+    /// nothing is asked and that error is returned.
     async fn ask(
         &mut self,
         verb: &str,
         id: &str,
-        question: impl std::future::Future<Output = String>,
+        question: impl std::future::Future<Output = Result<String>>,
     ) -> Result<bool>;
 
     /// Reports, in `line`, that the action was not taken because the answer
@@ -2383,7 +2385,7 @@ impl Prompter for AtTheTerminal {
         &mut self,
         verb: &str,
         id: &str,
-        question: impl std::future::Future<Output = String>,
+        question: impl std::future::Future<Output = Result<String>>,
     ) -> Result<bool> {
         confirm_action(verb, id, question).await
     }
@@ -2409,7 +2411,7 @@ pub(crate) async fn ask_first(
     yes: bool,
     verb: &str,
     id: &str,
-    question: impl std::future::Future<Output = String>,
+    question: impl std::future::Future<Output = Result<String>>,
     aborted: &str,
 ) -> Result<bool> {
     if yes
@@ -2560,33 +2562,34 @@ impl<'a> Confirmation<'a> {
     /// The question asked at the prompt, naming the target and the host, and
     /// followed by the warning, if any. When the grant list shows no grant of
     /// the user hash, the question still offers the revoke, since the revoke
-    /// itself decides what is removed.
+    /// itself decides what is removed. Fails, so nothing is asked, when the
+    /// target's own route answers 404.
     async fn question(
         &self,
         client: &GatewayClient,
-    ) -> String {
+    ) -> Result<String> {
         let question = self
             .bare_question(client)
-            .await;
-        match self.warning {
+            .await?;
+        Ok(match self.warning {
             Some(warning) => format!("{question} {warning}"),
             None => question,
-        }
+        })
     }
 
     async fn bare_question(
         &self,
         client: &GatewayClient,
-    ) -> String {
+    ) -> Result<String> {
         let host = sanitize_for_terminal(client.host());
         let id = sanitize_whole(self.id);
         let target = match &self.target {
-            Target::Entity(path) => describe_target(client, path, self.id).await,
+            Target::Entity(path) => describe_target(client, path, self.id).await?,
             Target::Listed { path, id_fields, wrapper } => {
                 describe_listed(client, path, id_fields, *wrapper, self.id).await
             }
             Target::Appliance => format!("on {host}"),
-            Target::UserGrants { count } => return self.grants_question(*count, &id, &host),
+            Target::UserGrants { count } => return Ok(self.grants_question(*count, &id, &host)),
         };
         // Every target names where a transfer goes, so a question can't leave
         // the destination out because of the target it reads the name from.
@@ -2595,7 +2598,7 @@ impl<'a> Confirmation<'a> {
             .as_deref()
             .map(|controller| format!(" to {controller}"))
             .unwrap_or_default();
-        format!("{} {target}{to}?", self.action)
+        Ok(format!("{} {target}{to}?", self.action))
     }
 
     /// The question of a revoke-user: the user hash, and how many of its
@@ -13739,12 +13742,12 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("revoke", &key_id, async {
-                    api_key_prompt(
+                    Ok(api_key_prompt(
                         client.product(),
                         ApiKeyAction::Revoke,
-                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await?,
                         &agent_id,
-                    )
+                    ))
                 })
                 .await?
             {
@@ -13762,12 +13765,12 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("rotate", &key_id, async {
-                    api_key_prompt(
+                    Ok(api_key_prompt(
                         client.product(),
                         ApiKeyAction::Rotate,
-                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await?,
                         &agent_id,
-                    )
+                    ))
                 })
                 .await?
             {
@@ -13785,12 +13788,12 @@ async fn run_api_keys(
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
             if !yes
                 && !confirm_action("delete", &key_id, async {
-                    api_key_prompt(
+                    Ok(api_key_prompt(
                         client.product(),
                         ApiKeyAction::Delete,
-                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await,
+                        &describe_target(client, &api_key_path(&agent_id, &key_id), &key_id).await?,
                         &agent_id,
-                    )
+                    ))
                 })
                 .await?
             {
@@ -14802,7 +14805,8 @@ mod identity_access_tests {
         assert_eq!(
             confirmation
                 .question(&client)
-                .await,
+                .await
+                .expect("an appliance target reads nothing"),
             "Transfer everything on http://localhost:9 to did:web:partner.example.com?"
         );
     }
@@ -15485,10 +15489,10 @@ pub(crate) async fn run_access_tokens(
         AccessTokenCommand::Revoke(args) => {
             if !args.yes
                 && !confirm_action("revoke", &args.id, async {
-                    format!(
+                    Ok(format!(
                         "Revoke access token {}?",
-                        describe_target(client, &entity_path("/v1/access-tokens", &args.id), &args.id).await
-                    )
+                        describe_target(client, &entity_path("/v1/access-tokens", &args.id), &args.id).await?
+                    ))
                 })
                 .await?
             {
@@ -15505,10 +15509,10 @@ pub(crate) async fn run_access_tokens(
         AccessTokenCommand::Rotate(args) => {
             if !args.yes
                 && !confirm_action("rotate", &args.id, async {
-                    format!(
+                    Ok(format!(
                         "Rotate access token {}? Its current secret will stop working immediately.",
-                        describe_target(client, &entity_path("/v1/access-tokens", &args.id), &args.id).await
-                    )
+                        describe_target(client, &entity_path("/v1/access-tokens", &args.id), &args.id).await?
+                    ))
                 })
                 .await?
             {
@@ -15585,18 +15589,23 @@ fn grantable_scopes(permissions: &Value) -> Vec<String> {
 
 /// Names what a prompt is about as `'name' (id) on host`, reading the name
 /// from the entity's own route. The name is left out when the gateway has none
-/// or cannot be asked, so the prompt still shows the id and host.
+/// or refuses the read, so the prompt still shows the id and host. When the
+/// route answers 404 there is nothing to act on, so its error is returned and
+/// the command stops before asking.
 pub(crate) async fn describe_target(
     client: &GatewayClient,
     path: &str,
     id: &str,
-) -> String {
-    let name = client
+) -> Result<String> {
+    let name = match client
         .request(Method::GET, path, None)
         .await
-        .ok()
-        .and_then(|entity| entity_name(&entity, &["name", "client_id"]));
-    named_on_host(client, name, id)
+    {
+        Ok(entity) => entity_name(&entity, &["name", "client_id"]),
+        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => return Err(error),
+        Err(_) => None,
+    };
+    Ok(named_on_host(client, name, id))
 }
 
 /// [`describe_target`], reading the name from the entity whose id, in one of
@@ -15635,7 +15644,7 @@ async fn describe_listed(
 
 /// The name a prompt shows for an entity: the first of `keys` that is set,
 /// made safe for a terminal.
-fn entity_name(
+pub(crate) fn entity_name(
     entity: &Value,
     keys: &[&str],
 ) -> Option<String> {
@@ -15649,7 +15658,7 @@ fn entity_name(
 }
 
 /// `'name' (id) on host`, or `id on host` without a name.
-fn named_on_host(
+pub(crate) fn named_on_host(
     client: &GatewayClient,
     name: Option<String>,
     id: &str,
@@ -15721,14 +15730,16 @@ pub(crate) fn no_terminal_refusal(
 /// standard error so a piped standard output never swallows it, and is only
 /// built (it may ask the gateway for a name) once a terminal is known to be
 /// there. Refuses instead of hanging when standard input is not a terminal,
-/// since the prompt could never be answered in that case.
+/// since the prompt could never be answered in that case, and returns the
+/// error, asking nothing, when building the prompt fails.
 pub(crate) async fn confirm_action(
     verb: &str,
     id: &str,
-    prompt: impl std::future::Future<Output = String>,
+    prompt: impl std::future::Future<Output = Result<String>>,
 ) -> Result<bool> {
     refuse_without_terminal(verb, id, false)?;
-    eprint!("{} [y/N] ", prompt.await);
+    let prompt = prompt.await?;
+    eprint!("{prompt} [y/N] ");
     io::Write::flush(&mut io::stderr()).context("flush the confirmation prompt")?;
     let mut answer = String::new();
     io::stdin()
@@ -22559,7 +22570,9 @@ mod tests {
         let (host, _) = recording_server(vec![ok_json(r#"{"name":"ci\nDelete 'prod' (x)"}"#)]).await;
         let client = GatewayClient::new(&host, "agpat_valid").unwrap();
 
-        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok\n1").await;
+        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok\n1")
+            .await
+            .expect("the name is read");
 
         assert_eq!(target, format!("'ci Delete 'prod' (x)' (tok 1) on {host}"));
     }
@@ -22665,7 +22678,9 @@ mod tests {
         let (host, requests) = recording_server(vec![ok_json(r#"{"name":"ci\u001b[2Jrunner"}"#)]).await;
         let client = GatewayClient::new(&host, "agpat_valid").unwrap();
 
-        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok-1").await;
+        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok-1")
+            .await
+            .expect("the name is read");
 
         assert_eq!(target, format!("'ci[2Jrunner' (tok-1) on {host}"));
         assert!(requests.lock().unwrap()[0].starts_with("GET /api/v1/access-tokens/tok-1"));
@@ -22673,12 +22688,32 @@ mod tests {
 
     #[tokio::test]
     async fn the_confirmation_still_names_id_and_host_when_the_name_cannot_be_read() {
-        let host = one_shot_server("HTTP/1.1 404 Not Found", "").await;
+        let host = one_shot_server("HTTP/1.1 403 Forbidden", "").await;
         let client = GatewayClient::new(&host, "agpat_valid").unwrap();
 
-        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok-1").await;
+        let target = describe_target(&client, "/v1/access-tokens/tok-1", "tok-1")
+            .await
+            .expect("a refused read still names the id");
 
         assert_eq!(target, format!("tok-1 on {host}"));
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_is_not_built_for_a_target_that_answers_not_found() {
+        let host = one_shot_server("HTTP/1.1 404 Not Found", r#"{"error":"Token not found"}"#).await;
+        let client = GatewayClient::new(&host, "agpat_valid").unwrap();
+
+        let error = describe_target(&client, "/v1/access-tokens/tok-1", "tok-1")
+            .await
+            .expect_err("there is nothing to ask about");
+
+        assert_eq!(response_status(&error), Some(StatusCode::NOT_FOUND));
+        assert!(
+            error
+                .to_string()
+                .contains("Token not found"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

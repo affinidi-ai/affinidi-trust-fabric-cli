@@ -1447,7 +1447,7 @@ async fn delete(
     if found.source == Source::Custom {
         refuse_blocking_entries(&built_in, &edited_custom(&found.custom, remove))?;
     }
-    let question = async { delete_question(client, &found, same_built_in.as_deref(), id) };
+    let question = async { Ok(delete_question(client, &found, same_built_in.as_deref(), id)) };
     let aborted = format!("Aborted. Provider '{}' was not deleted.", sanitize_whole(id));
     if !ask_first(prompter, yes, "delete", id, question, &aborted).await? {
         return Ok(());

@@ -370,7 +370,7 @@ pub async fn run(
         DriftCommand::Run(args) => {
             let surface = args.surface.clone();
             start_run(client, args, output, move |prompt| async move {
-                confirm_action("start a drift run on", &surface, async { prompt }).await
+                confirm_action("start a drift run on", &surface, async { Ok(prompt) }).await
             })
             .await
         }
@@ -504,7 +504,7 @@ async fn set_baseline(
             flatten(surface),
             describe_seconds(seconds)
         );
-        if !confirm_action("replace the drift baseline of", surface, async { prompt }).await? {
+        if !confirm_action("replace the drift baseline of", surface, async { Ok(prompt) }).await? {
             bail!("baseline not changed");
         }
     }

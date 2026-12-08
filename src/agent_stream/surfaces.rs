@@ -22,8 +22,8 @@ use crate::{
         sanitize_for_terminal, sanitize_whole,
     },
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
-        print_outcome, read_json, refuse_without_terminal, unix_now,
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_name, entity_path, named_on_host,
+        print_list, print_outcome, read_json, refuse_without_terminal, unix_now,
     },
     rfc3339::rfc3339_utc,
     surface_patch,
@@ -286,7 +286,8 @@ pub enum SurfaceCommand {
     /// question names the surface and how many of its API keys your login can
     /// list; the delete also removes keys your login can't see. Without a
     /// terminal the command refuses before sending anything unless --yes is
-    /// given.
+    /// given. When it asks, a surface that is already deleted, or that Agent
+    /// Stream doesn't have, is refused instead of asked about.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// ID or name of the surface (see `fabric agent-stream surfaces list`).
@@ -748,13 +749,30 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
 /// login can list. Agent Stream filters that list by the login's scope but
 /// deletes every key of the surface, unless a Fabric surface has the same id,
 /// so the keys are named even when the login lists none, and the number is
-/// left out when the list can't be read.
+/// left out when the list can't be read. Fails, so nothing is asked, when
+/// Agent Stream doesn't have the surface or already marks it deleted, which
+/// it would otherwise accept again and report as a fresh delete.
 async fn delete_question(
     client: &GatewayClient,
     path: &str,
     id: &str,
-) -> String {
-    let target = describe_target(client, path, id).await;
+) -> Result<String> {
+    let surface = match client
+        .request(Method::GET, path, None)
+        .await
+    {
+        Ok(surface) => Some(surface),
+        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => return Err(error),
+        Err(_) => None,
+    };
+    if surface
+        .as_ref()
+        .and_then(status_of)
+        == Some(STATUS_DELETED)
+    {
+        bail!("surface '{}' is already deleted", sanitize_whole(id));
+    }
+    let target = named_on_host(client, surface.and_then(|surface| entity_name(&surface, &["name"])), id);
     let keys = client
         .request(Method::GET, &entity_path(API_KEYS_PATH, id), None)
         .await
@@ -764,7 +782,7 @@ async fn delete_question(
         Some(count) => format!(" (your login lists {count})"),
         None => String::new(),
     };
-    format!("Delete surface {target} and its API keys{listed}, usage metrics, and drift data?")
+    Ok(format!("Delete surface {target} and its API keys{listed}, usage metrics, and drift data?"))
 }
 
 /// The API path of the surface `id`, once `id` follows Agent Stream's rules.
@@ -997,7 +1015,7 @@ async fn update(
     let changes_shown = asks && !changes.is_empty();
     if changes_shown {
         let question = update_prompt::question(&changes, &before, &id);
-        if !ask_first(prompter, false, "update", &id, async { question }, &update_prompt::aborted(&id)).await? {
+        if !ask_first(prompter, false, "update", &id, async { Ok(question) }, &update_prompt::aborted(&id)).await? {
             return Ok(None);
         }
     }
@@ -3021,6 +3039,19 @@ mod tests {
             assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not deleted."]);
             assert_eq!(past_lookup(&requests), [GET_LINE, KEYS_LINE]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_a_surface_already_deleted_is_refused_instead_of_asked() {
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) =
+            run_surfaces_answering(&["surfaces", "delete", "s-1"], vec![GET_DELETED, DELETE_OK], &mut prompter).await;
+
+        let error = result.expect_err("the surface is already deleted");
+        assert_eq!(error.to_string(), "surface 's-1' is already deleted");
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
