@@ -179,7 +179,6 @@ Token and API key `create` and `rotate` follow these rules for what they print o
 3. The same warning text prints once per run. Lines of the same kind become one line that lists the items.
 4. Lines about the run, such as where the token or host came from, print once per run, first.
 5. At most one hint line, printed last.
-6. A future `--quiet` flag may hide result facts and hints on standard error, but never `warning:` or `error:`.
 
 ## How errors print
 
