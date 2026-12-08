@@ -136,6 +136,7 @@ pub static TOKENS: Layout = Layout {
         col("SCOPES", &["scopes"]),
         col("CREATED", &["created_at"]),
         col("EXPIRES", &["expires_at"]),
+        col("LAST USED", &["last_used_at"]),
     ],
 };
 
@@ -202,6 +203,42 @@ pub static AGENT_STREAM_SURFACES: Layout = Layout {
         col("STATUS", &["status"]),
         col("ROUTE", &["route"]),
         col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The `llm` surfaces of an Agent Stream, as `fabric agent-stream surfaces
+/// list --type llm` shows them: the ID, so a name two surfaces share can be
+/// told apart, then the columns of the dashboard's LLM page, from rows its
+/// list module builds.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_LLM_SURFACES: Layout = Layout {
+    empty: "No LLM surfaces yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("ACCESS POINT", &["route"]),
+        col("PROVIDER", &["provider"]),
+        col("MODEL", &["model"]),
+        col("STATUS", &["status"]),
+        col("PROMPT GUARD", &["prompt_guard"]),
+        col("JUDGE", &["judge"]),
+        col("JURY", &["jury"]),
+        col("LAST USED", &["last_used"]),
+    ],
+};
+
+/// The `ide` surfaces of an Agent Stream, as `fabric agent-stream surfaces
+/// list --type ide` shows them: the ID, then the columns of the dashboard's
+/// IDE page.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_IDE_SURFACES: Layout = Layout {
+    empty: "No IDE surfaces yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("ROUTE", &["route"]),
+        col("MODELS", &["models"]),
+        col("STATUS", &["status"]),
     ],
 };
 

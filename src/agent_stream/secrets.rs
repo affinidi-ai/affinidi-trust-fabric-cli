@@ -63,8 +63,14 @@ pub enum SecretCommand {
     /// Delete a secret by its id, secret_id or name.
     ///
     /// The command asks for confirmation first unless you pass --yes, naming
-    /// the secret the id, secret_id or name matches. Agent Stream does not
-    /// check whether anything still refers to the secret.
+    /// the secret the id, secret_id or name matches. Before it asks, it names
+    /// the surfaces the token can see that hold the secret's id or secret_id
+    /// in a key or header reference, which stop working once it is deleted,
+    /// or says that none does. When the surface list can't be read, a
+    /// warning says the check did not run. Only surfaces are checked:
+    /// providers, integrations, and metrics settings are not, and Agent
+    /// Stream itself does not check whether anything still refers to the
+    /// secret. With --yes nothing is checked or asked.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// The secret's id, secret_id or name. A secret_id or name matching more
@@ -124,6 +130,7 @@ pub struct CreateArgs {
     value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
     /// is removed; use --file when a final newline matters, as in a PEM block.
+    /// Empty input is refused.
     #[arg(long)]
     value_stdin: bool,
     /// What the secret is for.
@@ -375,7 +382,10 @@ mod tests {
 
         assert_eq!(prompter.questions, [format!("Delete secret 'Stripe live' (s-1) on {host}?")]);
         assert_eq!(prompter.aborted, ["Aborted. Secret 's-1' was not deleted."]);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/secrets HTTP/1.1"]);
+        assert_eq!(
+            start_lines(&requests),
+            ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/secrets HTTP/1.1"]
+        );
     }
 
     #[tokio::test]
@@ -390,11 +400,17 @@ mod tests {
             .expect("delete");
 
         assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
-        // One read to resolve the name, one to name it in the question, then
-        // the delete of the id the question named, with no lookup in between.
+        // One read to resolve the name, one to find the surfaces that use
+        // the secret it matched, one to name it in the question, then the
+        // delete of the id the question named, with no lookup in between.
         assert_eq!(
             start_lines(&requests),
-            ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/secrets HTTP/1.1", "DELETE /api/v1/secrets/s-1 HTTP/1.1"]
+            [
+                "GET /api/v1/secrets HTTP/1.1",
+                "GET /api/v1/pipes HTTP/1.1",
+                "GET /api/v1/secrets HTTP/1.1",
+                "DELETE /api/v1/secrets/s-1 HTTP/1.1"
+            ]
         );
         assert!(
             !start_lines(&requests).contains(&"GET /api/v1/secrets/s-1 HTTP/1.1".to_owned()),

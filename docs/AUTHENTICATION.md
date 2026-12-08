@@ -200,6 +200,7 @@ fabric agent-gateway tokens get <token-id>
 | `STATUS` | `REVOKED` once the token has been revoked or has expired, `ACTIVE` otherwise |
 | `SCOPES` | Scope names joined with commas, up to 40 characters, ending with `+N more` for the ones that didn't fit. A name is never cut in half. A token created with `--full-role` shows `full role` |
 | `CREATED`, `EXPIRES` | Creation and expiry times |
+| `LAST USED` | When the token was last used, or `-` when it has not been used since it was created or last rotated. The time can be up to a minute behind |
 
 `get` prints the token's whole record as JSON. `get` and `--output json` show the full scope list.
 
@@ -224,7 +225,7 @@ fabric agent-gateway tokens create --file token.json
 | `--description` | What the token is for |
 | `--scope` | A scope to grant; repeat it for each scope. A token needs at least one, or `--full-role` |
 | `--full-role` | Carry your whole role instead of listed scopes. Can't be combined with `--scope` |
-| `--expires-at` | An RFC 3339 timestamp, such as `2027-01-01T00:00:00Z`. Defaults to 90 days from now |
+| `--expires-at` | An RFC 3339 timestamp with a time and an offset, such as `2027-01-01T00:00:00Z` or `2027-01-01T08:00:00+08:00`. A date alone, such as `2027-01-01`, is refused, and the error shows the start and the end of that day to pick from. A time or date before 1970 is refused as already past. Any other value, such as a time with no offset or a day that does not exist, is refused with both full forms. Defaults to 90 days from now |
 | `--required-header`, `--resource-pattern` | Narrow where the token works. See [Limit where a token works](#limit-where-a-token-works) |
 | `--file` | A complete creation document (`-` reads standard input). The other creation flags, except `--full-role`, are ignored. The document still needs scopes (or `--full-role`) |
 
@@ -232,13 +233,14 @@ The gateway keeps only a hash of the secret, so creation is the one time it is s
 
 | Output | Standard output | Standard error |
 | --- | --- | --- |
-| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | `Created access token '<id>'` and a `note:` about the secret |
+| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | A result block: `Created access token '<name>'`, then `  id:`, `  expires:`, and `  secret:` lines (see [Capture a new ID or secret](SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)) |
 | `--output json` | The whole response, secret included | The `note:` about the secret |
 
 Good to know:
 
-- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
-- In table mode, a secret containing control characters is not printed, even though the token has been created. The CLI tells you to revoke the token, or rotate it with `--output json` to get a new secret.
+- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The `expires:` line then ends with `in 90 days by default; --expires-at sets another`. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
+- When the answer has no name, the first line is `Created access token` with no name, and the ID still sits on the `id:` line.
+- In table mode, a secret containing control characters is not printed, even though the token has been created. The error names the token and its ID, such as `Created access token 'ci-read' (id: <id>) but its secret contains control characters and was not printed`, and tells you to revoke the token, or rotate it with `--output json` to get a new secret.
 
 <details>
 <summary>Why the gateway refuses a scope</summary>
@@ -287,7 +289,7 @@ When standard input isn't a terminal the prompt could never be answered, so `rev
 fabric agent-gateway tokens rotate <token-id> --yes
 ```
 
-`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively.
+`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively. It prints the new secret as `create` does, under `Rotated access token`, with the token's name when the answer has one, then the `id:` line.
 
 > [!CAUTION]
 > The old secret stops working immediately, and the new one is shown only once. Update every script that uses the token.

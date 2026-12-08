@@ -20,6 +20,8 @@ fabric agent-stream whoami
 
 Without `--token-stdin`, `login` reads piped standard input as the token, and at a terminal asks for it without echo. The connection is saved as `default`, apart from any Agent Gateway connection; see [Agent Stream](../AUTHENTICATION.md#agent-stream) in the authentication guide.
 
+`whoami` shows the user's `role`. With an access token it also prints a `note:` on standard error, because the token's scopes can be narrower than that role, so a command the role allows can still be refused.
+
 ## 2. Pick an LLM provider
 
 The Model catalog lists the LLM providers Agent Stream knows, with their models and prices:
@@ -68,8 +70,7 @@ jq '{audit_enabled: true, audit_categories: ((.audit_categories // {}) + {polici
 An LLM Surface fronts one provider and model, at a route on the Agent Stream:
 
 ```sh
-fabric agent-stream surfaces create --id quickstart --name "Quickstart" \
-  --set pipe_type.type=llm \
+fabric agent-stream surfaces create --id quickstart --name "Quickstart" --type llm \
   --set pipe_type.provider.provider_type=openai \
   --set pipe_type.provider.model=gpt-4o-mini \
   --set pipe_type.provider.api_key_secret=openai-key \
@@ -86,6 +87,7 @@ QUICKSTART_KEY=$(fabric agent-stream api-keys create quickstart --client-id quic
 
 - Add `--dry-run` to `surfaces create` first to see the document without sending it.
 - If `surfaces create` fails without a clear answer, such as a timeout, run `fabric agent-stream surfaces get quickstart` before you try again, because the surface may have been saved.
+- `fabric agent-stream surfaces list --type llm` lists your LLM surfaces with their ID, then the columns of the dashboard's LLM page: name, access point, provider, model, status, prompt guard, judge, jury, and when each was last used. LAST USED needs the `dashboard.view` permission. When the usage numbers can't be read, it shows `-` and a note on standard error says why: the missing permission for a 403, otherwise the status or error. `--type ide` lists IDE surfaces with their ID, name, route, models, and status. The ID tells apart two surfaces with the same name.
 - A surface id can't be used again, even after the surface is deleted. To run this quickstart again after cleaning up, use a new surface id in place of `quickstart` from this step on, in `agent_id` too.
 
 ## 5. Add a guardrail
@@ -131,6 +133,7 @@ jq '{audit_enabled, audit_categories}' settings-before.json \
 
 - Delete the surface before the policy, because a surface whose policy is gone refuses every request. Deleting the surface also deletes its API keys.
 - `surfaces delete`, `policies delete`, and `secrets delete` ask unless you pass `--yes`, and refuse to run without a terminal unless you do. Deleting the policy also deletes its saved versions.
+- Before `secrets delete` asks, it names the surfaces whose settings use the secret. Providers, integrations, and metrics settings are not checked, and a line on standard error says so.
 - The last command puts the audit log settings back as they were in `settings-before.json`.
 
 ## Next steps

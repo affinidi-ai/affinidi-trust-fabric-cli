@@ -573,17 +573,17 @@ fn config_list_prints_the_saved_connections_with_the_current_one_marked() {
 }
 
 #[test]
-fn tokens_list_uses_the_shared_table_with_status_and_a_scope_summary() {
+fn tokens_list_uses_the_shared_table_with_status_a_scope_summary_and_last_used() {
     let body = r#"{"access_tokens":[
-        {"id":"t-1","name":"ci","scopes":["surfaces.view","policies.view"],"created_at":"2026-09-01T00:00:00Z","expires_at":"2026-12-01T00:00:00Z"},
+        {"id":"t-1","name":"ci","scopes":["surfaces.view","policies.view"],"created_at":"2026-09-01T00:00:00Z","expires_at":"2026-12-01T00:00:00Z","last_used_at":"2026-09-02T10:00:00Z"},
         {"id":"t-2","name":"old\nbot","scopes":[],"created_at":"2026-08-01T00:00:00Z","revoked_at":"2026-08-02T00:00:00Z"}]}"#;
     let out = fabric(vec![reply("GET", "/v1/access-tokens", "200 OK", body)], &["tokens", "list"]);
 
     assert_eq!(
         out.stdout,
-        "NAME     ID   STATUS   SCOPES                       CREATED               EXPIRES\n\
-         ci       t-1  ACTIVE   surfaces.view,policies.view  2026-09-01T00:00:00Z  2026-12-01T00:00:00Z\n\
-         old bot  t-2  REVOKED  full role                    2026-08-01T00:00:00Z  never\n"
+        "NAME     ID   STATUS   SCOPES                       CREATED               EXPIRES               LAST USED\n\
+         ci       t-1  ACTIVE   surfaces.view,policies.view  2026-09-01T00:00:00Z  2026-12-01T00:00:00Z  2026-09-02T10:00:00Z\n\
+         old bot  t-2  REVOKED  full role                    2026-08-01T00:00:00Z  never                 -\n"
     );
 }
 
@@ -747,22 +747,87 @@ fn creating_an_access_token_prints_the_token_alone_and_the_confirmation_on_stand
     let json = fabric(routes(), &["-o", "json", "tokens", "create", "--name", "ci", "--scope", "surfaces.view"]);
 
     assert_eq!(table.stdout, "agpat_secret\n");
+    let lines: Vec<&str> = table.stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", table.stderr);
+    assert_eq!(lines[..2], ["Created access token 'ci'", "  id: t-1"]);
     assert!(
-        table
-            .stderr
-            .contains("Created access token 't-1'"),
+        lines[2].starts_with("  expires: ") && lines[2].ends_with(", in 90 days by default; --expires-at sets another"),
         "{}",
-        table.stderr
+        lines[2]
     );
-    assert!(
-        table
-            .stderr
-            .contains("note: this is the only time the access token secret is shown, so store it securely now."),
-        "{}",
-        table.stderr
-    );
+    assert_eq!(lines[3], SECRET_TO_FILE);
     let printed: serde_json::Value = serde_json::from_str(&json.stdout).expect("json");
     assert_eq!(printed["token"], "agpat_secret");
+    assert_eq!(json.stderr, format!("{TOKEN_SHOWN_ONCE}\n"));
+}
+
+/// The `secret:` line of the block when standard output is a file or pipe,
+/// as it is in these tests.
+const SECRET_TO_FILE: &str = "  secret: on standard output (your file or pipe), shown only this once; keep it safe";
+
+/// The one note `--output json` prints when the answer carries a token.
+const TOKEN_SHOWN_ONCE: &str =
+    "note: this is the only time the access token secret is shown, so store it securely now.";
+
+#[test]
+fn a_token_created_with_expires_at_says_how_far_away_it_is_with_no_hint() {
+    let answer = r#"{"id":"t-1","name":"ci","token":"agpat_secret"}"#;
+    let table = fabric(
+        vec![reply("POST", "/v1/access-tokens", "200 OK", answer)],
+        &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", "2099-01-31T00:00:00Z"],
+    );
+
+    let expires = table
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("  expires: "))
+        .expect("an expires line");
+    assert!(expires.starts_with("  expires: 2099-01-31T00:00:00Z, in "), "{expires}");
+    assert!(expires.ends_with(" days"), "{expires}");
+    assert!(!table.stderr.contains("note:"), "{}", table.stderr);
+}
+
+#[test]
+fn an_expires_at_with_no_offset_or_no_such_day_is_refused_before_sending() {
+    for value in ["2027-01-31T00:00:00", "2027-13-45"] {
+        let refused = fabric(
+            vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","token":"agpat_secret"}"#)],
+            &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", value],
+        );
+
+        assert!(!refused.success, "{value}");
+        assert!(refused.requests.is_empty(), "{value}: {:?}", refused.requests);
+        assert!(!refused.probed, "{value}");
+        assert!(
+            refused
+                .stderr
+                .contains("2027-01-31T08:00:00+08:00"),
+            "{value}: {}",
+            refused.stderr
+        );
+    }
+}
+
+#[test]
+fn a_date_alone_for_expires_at_is_refused_before_sending_with_both_full_forms() {
+    let refused = fabric(
+        vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","token":"agpat_secret"}"#)],
+        &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", "2027-01-31"],
+    );
+
+    assert!(!refused.success);
+    assert_eq!(refused.stdout, "");
+    assert!(refused.requests.is_empty(), "{:?}", refused.requests);
+    assert!(!refused.probed);
+    for full_form in ["2027-01-31T00:00:00Z", "2027-01-31T23:59:59Z"] {
+        assert!(
+            refused
+                .stderr
+                .contains(full_form),
+            "{}",
+            refused.stderr
+        );
+    }
 }
 
 #[test]
@@ -777,7 +842,7 @@ fn rotating_an_access_token_names_it_and_prints_the_new_token() {
     assert!(
         table
             .stderr
-            .contains("Rotated access token 't-1'"),
+            .contains("Rotated access token\n  id: t-1\n"),
         "{}",
         table.stderr
     );
@@ -785,7 +850,7 @@ fn rotating_an_access_token_names_it_and_prints_the_new_token() {
 
 #[test]
 fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_on_standard_error() {
-    let created = r#"{"key_id":"k-1","secret":"sk_live","status":"active"}"#;
+    let created = r#"{"key_id":"k-1","secret":"sk_live","agent_id":"s-1","client_id":"billing"}"#;
     let create_routes = || vec![reply("POST", "/v1/api-keys/s-1", "200 OK", created)];
     let rotate_routes = || vec![reply("POST", "/v1/api-keys/s-1/k-1/rotate", "200 OK", created)];
 
@@ -795,29 +860,11 @@ fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_
 
     assert_eq!(create.stdout, "sk_live\n");
     assert_eq!(rotate.stdout, "sk_live\n");
-    assert!(
-        create
-            .stderr
-            .contains("Created API key 'k-1'"),
-        "{}",
-        create.stderr
-    );
-    assert!(
-        rotate
-            .stderr
-            .contains("Rotated API key 'k-1'"),
-        "{}",
-        rotate.stderr
-    );
-    assert!(
-        create
-            .stderr
-            .contains("note: this is the only time the API key secret is shown, so store it securely now."),
-        "{}",
-        create.stderr
-    );
+    assert_eq!(create.stderr, format!("Created API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n"));
+    assert_eq!(rotate.stderr, format!("Rotated API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n"));
     let printed: serde_json::Value = serde_json::from_str(&json.stdout).expect("json");
     assert_eq!(printed["secret"], "sk_live");
+    assert_eq!(json.stderr, "note: this is the only time the API key secret is shown, so store it securely now.\n");
 }
 
 #[test]
@@ -981,6 +1028,60 @@ fn a_gateway_error_on_create_or_update_prints_no_confirmation_line() {
 }
 
 #[test]
+fn with_output_json_a_failed_command_prints_its_error_as_one_json_object() {
+    let (_dir, file) = request_file(r#"{"name":"Acme"}"#);
+    let failing = || vec![reply("POST", "/v1/issuers", "400 Bad Request", r#"{"error":"nope"}"#)];
+
+    let json = fabric(failing(), &["-o", "json", "issuers", "create", "--file", &file]);
+    let table = fabric(failing(), &["issuers", "create", "--file", &file]);
+
+    assert!(!json.success);
+    assert_eq!(json.stdout, "");
+    let last = json
+        .stderr
+        .lines()
+        .last()
+        .expect("an error line");
+    let printed: serde_json::Value = serde_json::from_str(last).expect("one JSON object");
+    assert_eq!(printed["status"], 400);
+    assert!(
+        printed["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("nope")),
+        "{printed}"
+    );
+    assert!(
+        !json
+            .stderr
+            .contains("error: "),
+        "{}",
+        json.stderr
+    );
+    assert!(
+        table
+            .stderr
+            .contains("error: "),
+        "{}",
+        table.stderr
+    );
+}
+
+#[test]
+fn with_output_json_an_argument_error_stays_plain_text() {
+    let refused = fabric(vec![], &["-o", "json", "issuers", "create", "--no-such-flag"]);
+
+    assert!(!refused.success);
+    assert!(
+        refused
+            .stderr
+            .starts_with("error: "),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.requests.is_empty(), "{:?}", refused.requests);
+}
+
+#[test]
 fn a_token_note_is_printed_in_json_mode_too_without_changing_standard_output() {
     let answer = r#"{"id":"t-1","token":"agpat_secret"}"#;
     let out = fabric(
@@ -1078,21 +1179,21 @@ fn an_api_key_line_names_the_key_even_when_the_answer_has_other_ids_inside() {
     assert!(
         create
             .stderr
-            .contains("Created API key 'k-1'"),
+            .contains("Created API key\n  id: k-1\n"),
         "{}",
         create.stderr
     );
     assert!(
         rotate
             .stderr
-            .contains("Rotated API key 'k-1'"),
+            .contains("Rotated API key\n  id: k-1\n"),
         "{}",
         rotate.stderr
     );
     assert!(
         token
             .stderr
-            .contains("Rotated access token 't-1'"),
+            .contains("Rotated access token\n  id: t-1\n"),
         "{}",
         token.stderr
     );
@@ -1101,7 +1202,7 @@ fn an_api_key_line_names_the_key_even_when_the_answer_has_other_ids_inside() {
 #[test]
 fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     let created = |secret: &str| {
-        vec![reply("POST", "/v1/access-tokens", "200 OK", format!(r#"{{"id":"t-1","token":"{secret}"}}"#))]
+        vec![reply("POST", "/v1/access-tokens", "200 OK", format!(r#"{{"id":"t-1","name":"ci","token":"{secret}"}}"#))]
     };
     let escape =
         fabric(created("agpat_\\u001b[31mred"), &["tokens", "create", "--name", "ci", "--scope", "surfaces.view"]);
@@ -1119,8 +1220,9 @@ fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     for out in [&escape, &bidi] {
         assert_eq!(out.stdout, "");
         assert!(
-            out.stderr
-                .contains("Created access token 't-1' but its secret contains control characters and was not printed"),
+            out.stderr.contains(
+                "Created access token 'ci' (id: t-1) but its secret contains control characters and was not printed"
+            ),
             "{}",
             out.stderr
         );
@@ -1135,7 +1237,7 @@ fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     assert!(
         rotated
             .stderr
-            .contains("Rotated access token 't-1' but its secret contains control characters"),
+            .contains("Rotated access token (id: t-1) but its secret contains control characters"),
         "{}",
         rotated.stderr
     );

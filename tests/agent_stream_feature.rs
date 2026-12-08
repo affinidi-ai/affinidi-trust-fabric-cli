@@ -485,6 +485,94 @@ fn secrets_get_create_and_update_hide_the_value_agent_stream_sends_unless_reveal
     assert!(stdout(&create).contains("<hidden; pass --reveal to show>"), "{}", stdout(&create));
     assert!(revealed.status.success(), "{}", stderr(&revealed));
     assert!(stdout(&revealed).contains("sk_live_do_not_print"), "{}", stdout(&revealed));
+    assert!(stderr(&revealed).ends_with(&format!("{REVEAL_WARNING}\n")), "{}", stderr(&revealed));
+    for (name, output) in [("get", &get), ("create", &create), ("update", &update)] {
+        assert!(!stderr(output).contains(REVEAL_WARNING), "{name}: {}", stderr(output));
+    }
+}
+
+/// What a `secrets` command with --reveal prints on standard error before a
+/// secret value.
+#[cfg(feature = "agent-stream")]
+const REVEAL_WARNING: &str = "warning: this output contains a secret value in plain text; do not share or log it";
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn secrets_create_with_an_empty_value_from_any_flag_is_refused_before_sending() {
+    let (host, requests) = agent_stream_stand_in(vec![("POST /api/v1/secrets/new", "201 Created", STORED_SECRET)]);
+
+    for piped in ["", "\n"] {
+        let create = fabric_on_stream(
+            &host,
+            &["secrets", "create", "--name", "Stripe live", "--secret-id", "stripe-live", "--value-stdin"],
+            piped,
+        );
+
+        assert!(!create.status.success(), "{piped:?}");
+        assert!(stderr(&create).contains("standard input was empty"), "{}", stderr(&create));
+    }
+    let document = r#"{"name":"Stripe live","secret_id":"stripe-live","value":""}"#;
+    for (args, piped) in [
+        (&["secrets", "create", "--name", "Stripe live", "--secret-id", "stripe-live", "--value", ""][..], ""),
+        (&["secrets", "create", "--file", "-"][..], document),
+    ] {
+        let create = fabric_on_stream(&host, args, piped);
+
+        assert!(!create.status.success(), "{args:?}");
+        assert!(stderr(&create).contains("the secret value is empty"), "{args:?}: {}", stderr(&create));
+    }
+    let sent = requests
+        .lock()
+        .expect("recorded requests");
+    assert!(
+        !sent
+            .iter()
+            .any(|request| request.starts_with("POST ")),
+        "{sent:?}"
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn secrets_update_with_an_empty_value_is_refused_before_any_secret_request() {
+    let (host, requests) = agent_stream_stand_in(vec![]);
+
+    let update = fabric_on_stream(
+        &host,
+        &["secrets", "update", "stripe-live", "--file", "-"],
+        r#"{"value":"","update_value":true}"#,
+    );
+
+    assert!(!update.status.success());
+    assert!(stderr(&update).contains("empty \"value\""), "{}", stderr(&update));
+    let sent = requests
+        .lock()
+        .expect("recorded requests");
+    assert!(
+        sent.iter()
+            .all(|request| request.starts_with("GET /api/v1/permissions/public ")),
+        "only the product probe is sent: {sent:?}"
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn with_output_json_an_agent_stream_error_prints_as_one_json_object() {
+    let (host, _) = agent_stream_stand_in(vec![]);
+
+    let failed = fabric_on_stream(&host, &["-o", "json", "surfaces", "get", "s-1"], "");
+
+    assert!(!failed.status.success());
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(stdout(&failed), "");
+    let stderr = stderr(&failed);
+    let last = stderr
+        .lines()
+        .last()
+        .expect("an error line");
+    let printed: serde_json::Value = serde_json::from_str(last).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    assert_eq!(printed["status"], 404);
+    assert!(!stderr.contains("error: "), "{stderr}");
 }
 
 #[cfg(feature = "agent-stream")]
@@ -583,7 +671,7 @@ fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() 
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_shown_once\n");
-    assert!(stderr(&output).contains("Created API key 'ak_1'"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Created API key 'billing'\n  id: ak_1\n"), "{}", stderr(&output));
     assert_eq!(
         sent_body(&requests, "POST /api/v1/api-keys/pipe-1"),
         serde_json::json!({"client_id": "billing", "labels": {"team": "ops"}})
@@ -645,6 +733,7 @@ fn secrets_get_with_reveal_says_why_agent_stream_sent_no_value() {
 
     assert!(revealed.status.success(), "{}", stderr(&revealed));
     assert!(stderr(&revealed).contains(WITHHELD_NOTE), "{}", stderr(&revealed));
+    assert!(!stderr(&revealed).contains(REVEAL_WARNING), "{}", stderr(&revealed));
     assert!(masked.status.success(), "{}", stderr(&masked));
     assert!(!stderr(&masked).contains(WITHHELD_NOTE), "{}", stderr(&masked));
 }
@@ -662,7 +751,7 @@ fn api_keys_rotate_prints_the_new_secret_alone_and_names_the_new_key() {
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_new_secret\n");
-    assert!(stderr(&output).contains("Rotated API key 'ak_2'"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Rotated API key 'billing'\n  id: ak_2\n"), "{}", stderr(&output));
     assert!(!stderr(&output).contains("ask_new_secret"), "{}", stderr(&output));
 }
 
@@ -837,13 +926,14 @@ fn stream_only_deletes_without_yes_and_with_a_typed_host_and_no_terminal_send_no
 #[cfg(feature = "agent-stream")]
 #[test]
 fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
-    for (words, route) in [
-        (&["surfaces", "delete", "s-1", "--yes"][..], "DELETE /api/v1/pipes/s-1"),
-        (&["members", "delete", "m-1", "-y"], "DELETE /api/v1/members/m-1"),
-        (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1"),
-        (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter"),
+    // `surfaces delete` lists the surfaces first, to take a name as well as an ID.
+    for (words, route, looked_up) in [
+        (&["surfaces", "delete", "s-1", "--yes"][..], "DELETE /api/v1/pipes/s-1", Some("GET /api/v1/pipes")),
+        (&["members", "delete", "m-1", "-y"], "DELETE /api/v1/members/m-1", None),
+        (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1", None),
+        (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter", None),
     ] {
-        let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", "")]);
+        let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", ""), SURFACE_LIST_ROUTE]);
 
         let output = fabric_on_stream(&host, words, "");
 
@@ -854,7 +944,11 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
                 .filter(|line| !line.contains("/api/v1/version") && !line.contains("/api/v1/permissions"))
                 .cloned()
                 .collect::<Vec<_>>(),
-            [format!("{route} HTTP/1.1")],
+            looked_up
+                .into_iter()
+                .chain([route])
+                .map(|start| format!("{start} HTTP/1.1"))
+                .collect::<Vec<_>>(),
             "{words:?}"
         );
     }
@@ -2463,7 +2557,9 @@ fn surfaces_against(
     words: &[&str],
     body: &'static str,
 ) -> (Output, Vec<String>) {
-    let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, body);
+    let probe = PROBE_REQUEST.trim_end_matches(" HTTP/1.1");
+    let (host, requests) =
+        host_replying(vec![(probe, "200 OK", AGENT_STREAM_PERMISSIONS), SURFACE_LIST_ROUTE], ("200 OK", body));
     let args: Vec<&str> = ["agent-stream"]
         .into_iter()
         .chain(words.iter().copied())
@@ -2509,7 +2605,7 @@ fn surfaces_features_of_a_surface_shows_each_set_feature_and_its_remove_command(
             "usage-limits  usage_limits  1 item  -         fabric agent-stream surfaces remove-feature s-1 usage-limits (--item <id> | --all)",
         ]
     );
-    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes/s-1 HTTP/1.1"]);
+    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/pipes/s-1 HTTP/1.1"]);
 }
 
 #[cfg(feature = "agent-stream")]
@@ -2525,7 +2621,7 @@ fn surfaces_budget_prints_the_spend_as_a_table_or_as_json() {
             .collect::<Vec<_>>(),
         ["MONTH    SPENT   LIMIT    USED   REMAINING  EXCEEDED", "2026-11  $12.50  $100.00  12.5%  $87.50     no"]
     );
-    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes/s-1/budget HTTP/1.1"]);
+    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/pipes/s-1/budget HTTP/1.1"]);
     assert!(json.status.success(), "{}", stderr(&json));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stdout(&json)).expect("JSON"),
@@ -2562,6 +2658,7 @@ fn surfaces_add_feature_reads_the_surface_twice_saves_it_and_lists_the_change() 
         requests,
         [
             PROBE_REQUEST,
+            "GET /api/v1/pipes HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "PUT /api/v1/pipes/s-1 HTTP/1.1"
@@ -2592,6 +2689,7 @@ fn surfaces_add_feature_with_output_json_prints_one_json_value_and_its_notes_on_
     let (host, requests) = agent_stream_stand_in(vec![
         ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
         ("PUT /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
+        SURFACE_LIST_ROUTE,
     ]);
 
     let output = fabric_on_stream(
@@ -2617,6 +2715,7 @@ fn surfaces_add_feature_with_output_json_prints_one_json_value_and_its_notes_on_
         request_lines(&requests),
         [
             PROBE_REQUEST,
+            "GET /api/v1/pipes HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "PUT /api/v1/pipes/s-1 HTTP/1.1",
@@ -2632,6 +2731,7 @@ fn a_surface_save_agent_stream_refuses_shows_its_reason_and_fails() {
     let (host, requests) = agent_stream_stand_in(vec![
         ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
         ("PUT /api/v1/pipes/s-1", "400 Bad Request", REFUSAL),
+        SURFACE_LIST_ROUTE,
     ]);
 
     let output = fabric_on_stream(
@@ -2651,6 +2751,10 @@ fn a_surface_save_agent_stream_refuses_shows_its_reason_and_fails() {
         Some("PUT /api/v1/pipes/s-1 HTTP/1.1")
     );
 }
+
+/// The surface list route for commands that look `s-1` up by ID or name.
+#[cfg(feature = "agent-stream")]
+const SURFACE_LIST_ROUTE: Reply = ("GET /api/v1/pipes", "200 OK", r#"[{"id":"s-1","name":"Sales"}]"#);
 
 /// An LLM surface on Anthropic, as `providers connect` reads it.
 #[cfg(feature = "agent-stream")]
@@ -2841,6 +2945,7 @@ fn providers_connect_hints_run_as_written() {
         let (host, requests) = agent_stream_stand_in(vec![
             ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_ON_ANTHROPIC),
             ("PUT /api/v1/pipes/s-1", "200 OK", "{}"),
+            SURFACE_LIST_ROUTE,
         ]);
         let run = fabric_on_stream(&host, &["surfaces", "update", "s-1", "--allow-new-field", "--set", set], "");
         assert!(run.status.success(), "{set}: {}", stderr(&run));
@@ -2966,4 +3071,34 @@ fn prompts_update_file_refuses_a_member_field_a_template_does_not_have() {
         "{:?}",
         request_lines(&requests)
     );
+}
+
+/// Two `llm` surfaces that share a name and one `ide` surface.
+#[cfg(feature = "agent-stream")]
+const TWIN_SURFACES: &str = r#"[
+  {"id":"s-1","name":"Twin","route":"/a","status":"enabled","pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-x"}}},
+  {"id":"s-2","name":"Twin","route":"/b","status":"enabled","pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-y"}}},
+  {"id":"i-1","name":"Cursor","route":"/ide","status":"enabled","pipe_type":{"type":"ide_catalog","config":{"members":[]}}}
+]"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn surfaces_list_type_llm_shows_each_id_and_notes_an_unreadable_last_used() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/pipes", "200 OK", TWIN_SURFACES),
+        ("GET /api/v1/dashboard/stats", "403 Forbidden", r#"{"error":"forbidden"}"#),
+    ]);
+
+    let output = fabric_on_stream(&host, &["surfaces", "list", "--type", "llm"], "");
+
+    let errors = stderr(&output);
+    assert!(output.status.success(), "{errors}");
+    let table = stdout(&output);
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines.len(), 3, "{table}");
+    assert!(lines[0].starts_with("ID"), "{table}");
+    assert!(lines[1].starts_with("s-1") && lines[1].contains("/a"), "{table}");
+    assert!(lines[2].starts_with("s-2") && lines[2].contains("/b"), "{table}");
+    assert!(!table.contains("Cursor"), "only llm surfaces: {table}");
+    assert!(errors.contains("note: LAST USED shows -"), "{errors}");
 }

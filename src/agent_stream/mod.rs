@@ -32,6 +32,7 @@ mod prompts;
 mod providers;
 mod records;
 mod request;
+pub(crate) mod secret_usage;
 mod secrets;
 mod settings;
 mod surfaces;
@@ -207,7 +208,12 @@ enum AgentStreamCommand {
     /// Manage surfaces.
     ///
     /// Agent Stream's API calls a surface a pipe and serves surfaces at
-    /// `/v1/pipes`.
+    /// `/v1/pipes`, so reading surfaces needs the `pipes.view` permission,
+    /// creating and changing them `pipes.edit`, and deleting them
+    /// `pipes.delete`. The `surfaces.view`, `surfaces.edit`, and
+    /// `surfaces.delete` scopes do not cover them. `surfaces budget` needs
+    /// `metrics.view`, and `pipes.view` too when given a name, because the
+    /// name is looked up in the surface list.
     Surfaces {
         #[command(subcommand)]
         command: surfaces::SurfaceCommand,
@@ -548,6 +554,11 @@ impl Globals {
 }
 
 impl AgentStreamArgs {
+    /// The `--output` format of this command.
+    pub(crate) fn output(&self) -> Output {
+        self.output
+    }
+
     /// Whether this is `fabric agent-stream shell`.
     pub fn is_shell(&self) -> bool {
         matches!(self.command, AgentStreamCommand::Shell)

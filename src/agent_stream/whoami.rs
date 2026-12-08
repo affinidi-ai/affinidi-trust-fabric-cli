@@ -36,21 +36,27 @@ const TABLE_ORDER: &[&str] = &[
     "error",
 ];
 
+/// The standard error line `whoami` adds when an access token's user has a
+/// role: the role is the user's, and the token may carry fewer scopes.
+const ACCESS_TOKEN_ROLE_NOTE: &str = "note: `role` is the user's role; this access token's scopes can be narrower, \
+                                      so a command the role allows can still be refused";
+
 /// The fields of the caller's profile that `whoami` shows.
 const PROFILE_FIELDS: [&str; 6] = ["username", "role", "email", "user_id", "first_name", "last_name"];
 
 /// Reports the connection a command would use, its host, the Agent Stream's
 /// version, and the user behind the token, checked live. A warning about a
-/// version that could not be read goes to standard error, so the JSON on
-/// standard output stays clean.
+/// version that could not be read, and the note that an access token's scopes
+/// can be narrower than the role shown, go to standard error before the
+/// answer, so the JSON on standard output stays clean.
 pub async fn whoami(
     saved: &Config,
     credentials: &impl CredentialStore,
     globals: &Globals,
 ) -> Result<()> {
-    let (info, version_warning) = whoami_info(saved, credentials, globals).await?;
-    if let Some(warning) = version_warning {
-        eprintln!("{warning}");
+    let (info, notices) = whoami_info(saved, credentials, globals).await?;
+    for notice in notices {
+        eprintln!("{notice}");
     }
     match globals.output {
         Output::Json => println!("{}", pretty_json_for_terminal(&info)?),
@@ -63,16 +69,18 @@ pub async fn whoami(
     Ok(())
 }
 
-/// The JSON object `whoami` prints, and the warning for standard error when
-/// the version could not be read for a reason worth reporting. The version is
-/// asked for alongside the token check, with or without a token, and is `null`
-/// when the Agent Stream does not give one. No token id or scopes are shown:
-/// Agent Stream has no route that says which token is in use.
+/// The JSON object `whoami` prints, and the lines for standard error: a
+/// warning when the version could not be read for a reason worth reporting,
+/// and [`ACCESS_TOKEN_ROLE_NOTE`] when an access token's user has a role. The
+/// version is asked for alongside the token check, with or without a token,
+/// and is `null` when the Agent Stream does not give one. No token id or
+/// scopes are shown: Agent Stream has no route that says which token is in
+/// use.
 async fn whoami_info(
     saved: &Config,
     credentials: &impl CredentialStore,
     globals: &Globals,
-) -> Result<(Value, Option<String>)> {
+) -> Result<(Value, Vec<String>)> {
     let CommandTarget {
         connection,
         host,
@@ -110,14 +118,22 @@ async fn whoami_info(
         }
     };
     let (version, ()) = tokio::join!(client.gateway_version(), login);
-    let version_warning = match version {
+    let mut notices: Vec<String> = match version {
         Ok(version) => {
             fields.insert(VERSION_KEY.to_owned(), json!(version));
-            None
+            Vec::new()
         }
-        Err(error) => version_warning(&error),
+        Err(error) => version_warning(&error)
+            .into_iter()
+            .collect(),
     };
-    Ok((info, version_warning))
+    let access_token = token
+        .as_deref()
+        .is_some_and(|token| product::token_product(token).is_some());
+    if access_token && fields.contains_key("role") {
+        notices.push(ACCESS_TOKEN_ROLE_NOTE.to_owned());
+    }
+    Ok((info, notices))
 }
 
 /// The standard error line for a failed version lookup, or `None` for a 404,
@@ -217,12 +233,13 @@ mod tests {
     );
 
     /// The `whoami` answer for the connection `default` at a scripted Agent
-    /// Stream answering `routes`, with `token` saved for it, and the start
-    /// lines of the requests it sent, in order.
+    /// Stream answering `routes`, with `token` saved for it, the start lines
+    /// of the requests it sent, sorted, and the lines `whoami` prints on
+    /// standard error.
     async fn whoami_with_saved(
         routes: Vec<Route>,
         token: &str,
-    ) -> (Value, Vec<String>) {
+    ) -> (Value, Vec<String>, Vec<String>) {
         let (host, requests) = scripted_agent_stream(routes).await;
         let mut saved = Config {
             current: Some("default".to_owned()),
@@ -246,21 +263,40 @@ mod tests {
             output: Output::Json,
         };
 
-        let (info, warning) = whoami_info(&saved, &credentials, &globals)
+        let (info, notices) = whoami_info(&saved, &credentials, &globals)
             .await
             .expect("whoami");
 
-        assert_eq!(warning, None);
         let mut lines = start_lines(&requests);
         lines.sort();
-        (info, lines)
+        (info, lines, notices)
+    }
+
+    #[tokio::test]
+    async fn an_access_token_with_a_role_gets_a_note_that_its_scopes_can_be_narrower() {
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
+
+        assert_eq!(info["role"], "administrator");
+        assert_eq!(notices, [ACCESS_TOKEN_ROLE_NOTE]);
+    }
+
+    #[tokio::test]
+    async fn a_session_or_an_access_token_without_a_role_gets_no_scope_note() {
+        let signed_in = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":true,"username":"ada"}"#);
+        let (_, _, session_notices) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
+        let no_role = ("GET /api/v1/profile", "HTTP/1.1 200 OK", r#"{"username":"ada"}"#);
+        let (_, _, no_role_notices) = whoami_with_saved(vec![VERSION, no_role], ACCESS_TOKEN).await;
+
+        assert!(session_notices.is_empty(), "{session_notices:?}");
+        assert!(no_role_notices.is_empty(), "{no_role_notices:?}");
     }
 
     #[tokio::test]
     async fn an_access_token_is_shown_with_its_user_and_the_agent_stream_version_but_no_token_details() {
-        let (info, requests) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
 
         assert_eq!(requests, ["GET /api/v1/profile HTTP/1.1", "GET /api/v1/version HTTP/1.1"]);
+        assert_eq!(notices, [ACCESS_TOKEN_ROLE_NOTE], "no version warning");
         assert_eq!(info["connection"], "default");
         assert_eq!(info[VERSION_KEY], "1.0.2");
         assert_eq!(info["token_stored"], true);
@@ -282,12 +318,13 @@ mod tests {
     async fn a_session_is_checked_with_auth_check_and_then_reads_the_profile() {
         let signed_in = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":true,"username":"ada"}"#);
 
-        let (info, requests) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
 
         assert_eq!(
             requests,
             ["GET /api/auth/check HTTP/1.1", "GET /api/v1/profile HTTP/1.1", "GET /api/v1/version HTTP/1.1"]
         );
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], true);
         assert_eq!(info["email"], "ada@example.test");
     }
@@ -302,8 +339,9 @@ mod tests {
         let terms_pending =
             ("GET /api/v1/profile", "HTTP/1.1 403 Forbidden", r#"{"code":"TERMS_ACCEPTANCE_REQUIRED"}"#);
 
-        let (info, _) = whoami_with_saved(vec![VERSION, signed_in, terms_pending], SESSION_TOKEN).await;
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, signed_in, terms_pending], SESSION_TOKEN).await;
 
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], true);
         assert_eq!(info["username"], "ada");
         assert_eq!(
@@ -317,9 +355,10 @@ mod tests {
     async fn a_session_that_has_ended_shows_authenticated_false_without_reading_the_profile() {
         let ended = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":false,"username":null}"#);
 
-        let (info, requests) = whoami_with_saved(vec![VERSION, ended, PROFILE], SESSION_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, ended, PROFILE], SESSION_TOKEN).await;
 
         assert_eq!(requests, ["GET /api/auth/check HTTP/1.1", "GET /api/v1/version HTTP/1.1"]);
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], false);
         assert!(info.get("username").is_none(), "{info}");
     }
@@ -328,8 +367,9 @@ mod tests {
     async fn a_refused_access_token_shows_the_error_and_authenticated_false() {
         let refused = ("GET /api/v1/profile", "HTTP/1.1 401 Unauthorized", "");
 
-        let (info, _) = whoami_with_saved(vec![VERSION, refused], ACCESS_TOKEN).await;
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, refused], ACCESS_TOKEN).await;
 
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], false);
         let error = info["error"]
             .as_str()
@@ -355,11 +395,11 @@ mod tests {
             output: Output::Json,
         };
 
-        let (info, warning) = whoami_info(&saved, &MemoryCredentials::default(), &globals)
+        let (info, notices) = whoami_info(&saved, &MemoryCredentials::default(), &globals)
             .await
             .expect("whoami");
 
-        assert_eq!(warning, None);
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(start_lines(&requests), ["GET /api/v1/version HTTP/1.1"]);
         assert_eq!(info["connection"], "default");
         assert_eq!(info[VERSION_KEY], "1.0.2");

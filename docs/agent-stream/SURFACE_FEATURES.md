@@ -1,18 +1,18 @@
 # Agent Stream surface features
 
-Set the cost and safety features of an Agent Stream surface: rate limits, cost tracking and budgets, usage limits and alerts, prompt guard, judge, jury, decider, expert witnesses, routing rules, canary, load balancing, failover, circuit breaker, and retry. Then read the surface's spend against its monthly budget.
+Set the cost and safety features of an Agent Stream surface: rate limits, cost tracking and budgets, usage limits and alerts, prompt guard, judge, jury, decider, expert witnesses, routing rules, canary, load balancing, failover, circuit breaker, retry, and OPA policy. Then read the surface's spend against its monthly budget.
 
 ## Commands at a glance
 
 | Command | What it does |
 | --- | --- |
 | [`surfaces features`](#list-the-features) | List every feature a surface can have. Needs no saved connection |
-| [`surfaces features <id>`](#see-the-features-of-a-surface) | Show the features a surface has, the variants that override each, and how to remove each |
-| [`surfaces add-feature <id> <feature>`](#add-or-change-a-feature) | Add a feature, replace its settings, or add one item to a list feature |
-| [`surfaces remove-feature <id> <feature>`](#remove-a-feature) | Remove a feature, one item of a list feature, or a whole list |
-| [`surfaces budget <id>`](#read-the-budget) | Show this month's spend against the monthly budget |
+| [`surfaces features <id-or-name>`](#see-the-features-of-a-surface) | Show the features a surface has, the variants that override each, and how to remove each |
+| [`surfaces add-feature <id-or-name> <feature>`](#add-or-change-a-feature) | Add a feature, replace its settings, or add one item to a list feature |
+| [`surfaces remove-feature <id-or-name> <feature>`](#remove-a-feature) | Remove a feature, one item of a list feature, or a whole list |
+| [`surfaces budget <id-or-name>`](#read-the-budget) | Show this month's spend against the monthly budget |
 
-All commands start with `fabric agent-stream`. Reading a surface needs the `pipes.view` permission, and `add-feature` and `remove-feature` need `pipes.edit` as well, since they read the surface before they save it. `surfaces budget` needs `metrics.view`.
+All commands start with `fabric agent-stream`. Each command that names a surface takes its ID or its name, which is looked up in the surface list; a name two surfaces share is refused with their IDs. Reading a surface needs the `pipes.view` permission, and `add-feature` and `remove-feature` need `pipes.edit` as well, since they read the surface before they save it. `surfaces budget` needs `metrics.view`.
 
 ## Features
 
@@ -35,10 +35,11 @@ On Agent Stream each feature is one field of the surface, not a route of its own
 | `failover` | | `failover` | setting | Retries a failed request on backup providers in order |
 | `circuit-breaker` | | `circuit_breaker` | setting | Stops calling a failing provider for a while |
 | `retry` | | `retry_policy` | setting | Retries a failed call with backoff |
+| `opa-policy` | `opa` | `opa_policy` | setting | Checks each request against stored Rego policies by id; off unless `enabled` |
 
 A setting is one JSON object. A list holds items, and `usage_limits` and `expert_witnesses` items each have an `id`, while routing rules and usage alerts have none.
 
-Other surface fields, such as `cache`, `source_auth`, and `opa_policy`, are not features here. Change them with `surfaces update --set`.
+Other surface fields, such as `cache` and `source_auth`, are not features here. Change them with `surfaces update --set`.
 
 ### Switches
 
@@ -165,7 +166,7 @@ fabric agent-stream surfaces remove-feature s-1a2b3c4d5e6f usage-limits --all
 
 ## Variants
 
-A surface variant can set its own value of `prompt_guard`, `judge`, `jury`, `expert_witnesses`, `rate_limit`, `circuit_breaker`, `retry_policy`, `cost_tracking`, and `usage_alerts`. A variant with `complete` set takes all of them from itself, an empty one included, so it overrides every one the base surface has.
+A surface variant can set its own value of `prompt_guard`, `judge`, `jury`, `expert_witnesses`, `rate_limit`, `circuit_breaker`, `retry_policy`, `cost_tracking`, `usage_alerts`, and `opa_policy`. A variant with `complete` set takes all of them from itself, an empty one included, so it overrides every one the base surface has.
 
 `features <id>`, `add-feature`, and `remove-feature` read and change only the base surface. When a variant overrides the feature being changed, a note names it: calls through that variant do not see the change. To change a variant's own value, edit its `overrides` in the surface document and save it with `surfaces update --file`.
 
@@ -212,6 +213,8 @@ When the send fails, the error depends on how far it got:
 
 In the last three cases, check the surface with `surfaces get <id>` or `surfaces features <id>` before running the command again, because a second `add-feature` or `remove-feature` can fail on the change the first one already made. `surfaces update` saves the same way, so its errors follow this table too.
 
-After a save, table output lists each changed field with its old and new value, and `--output json` prints the surface as Agent Stream has it after the save. `--dry-run` shows the changes and saves nothing; with `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`. Agent Stream has no dry run of its own, so its checks only run on a real save: a route another surface uses and the drift block on any surface, and those on failover targets, canary splits, and usage limits only on an `llm` surface.
+`surfaces update` also asks before it saves, when you run it at a terminal with table output. It lists each changed field with its old and new value, then asks `Save these changes to surface '<name>' (<id>)? [y/N]`, or names only `'<id>'` when the surface has no name. Any answer other than yes saves nothing. The question comes before step 3, so a save by someone else while you answer still stops the command. It does not ask with `--yes`, `--dry-run`, `--output json`, or `--file -`, when nothing changes, or when standard input or standard error is not a terminal, such as in CI or with `2>file`. Then it saves without asking, so scripts keep working. A script you run from your own terminal does get the question, so pass `--yes` there. `add-feature` and `remove-feature` do not ask.
+
+After a save, table output lists each changed field with its old and new value, or only the `Updated surface` line when the question already showed them, and `--output json` prints the surface as Agent Stream has it after the save. `--dry-run` shows the changes and saves nothing; with `--output json` it prints `{ "dry_run": true, "changes": [...], "after": {...} }`. Agent Stream has no dry run of its own, so its checks only run on a real save: a route another surface uses and the drift block on any surface, and those on failover targets, canary splits, and usage limits only on an `llm` surface.
 
 Notes go to standard error, so `--output json` stays one JSON document.
