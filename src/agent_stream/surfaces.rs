@@ -32,6 +32,7 @@ use crate::{
 
 mod features;
 mod lookup;
+mod update_prompt;
 
 /// Where Agent Stream serves its surfaces.
 pub(super) const SURFACES_PATH: &str = "/v1/pipes";
@@ -552,6 +553,11 @@ pub struct UpdateArgs {
     /// Show what would change, and save nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Save without asking. At a terminal with table output, update lists
+    /// the changes and asks before it saves; with no terminal, --output json,
+    /// or --file -, it saves without asking.
+    #[arg(long)]
+    yes: bool,
 }
 
 /// The kinds of surface the dashboard shows on pages of their own, which
@@ -583,7 +589,9 @@ impl SurfaceType {
 /// <id>`, and `budget` take a surface's ID or name, which
 /// [`lookup::surface_id`] turns into the ID after connecting. A `delete`
 /// without --yes asks at the terminal first, and is refused before anything
-/// is sent when there is no terminal to ask at.
+/// is sent when there is no terminal to ask at. An `update` without --yes
+/// asks at a terminal with table output, and saves without asking when there
+/// is no terminal.
 pub async fn run(
     command: SurfaceCommand,
     output: Output,
@@ -625,7 +633,8 @@ fn permissions_needed(command: &SurfaceCommand) -> Option<&'static str> {
     }
 }
 
-/// [`run`], with the confirmation of a `delete` answered by `prompter`.
+/// [`run`], with the confirmation of a `delete` or `update` answered by
+/// `prompter`.
 async fn run_with(
     command: SurfaceCommand,
     output: Output,
@@ -654,7 +663,7 @@ async fn run_with(
             Ok(())
         }
         SurfaceCommand::Create(args) => create(&connect().await?, args, output).await,
-        SurfaceCommand::Update(args) => print_change(update(&connect().await?, args, output).await?),
+        SurfaceCommand::Update(args) => print_change(update(&connect().await?, args, output, prompter).await?),
         SurfaceCommand::Delete { id, yes } => {
             let client = connect().await?;
             let id = lookup::surface_id(&client, &id).await?;
@@ -938,12 +947,18 @@ fn check_status_value(surface: &Value) -> Result<()> {
 /// Changes the surface `args` names by ID or name and returns the text to
 /// print, if any: the changes in table mode, and with --output json the
 /// surface read back after the save, or the stored one when nothing changed.
-/// The flags are checked before the surface is looked up or read.
+/// The flags are checked before the surface is looked up or read. When
+/// [`update_prompt::asks`] and something changes, `prompter` is shown the
+/// changes and asked before the save, so the save still reads the surface
+/// again after the answer; an answer other than yes saves nothing, and a yes
+/// prints only the confirmation line, since the changes were already shown.
 async fn update(
     client: &GatewayClient,
     args: UpdateArgs,
     output: Output,
+    prompter: &mut impl Prompter,
 ) -> Result<Option<String>> {
+    let asks = update_prompt::asks(&args, output, prompter);
     let paths = surface_patch::flag_paths(&args.set, &args.unset, &args.add, &args.remove);
     check_flag_paths(&paths, &FIXED_ON_UPDATE)?;
     check_status_flags(&paths)?;
@@ -972,6 +987,14 @@ async fn update(
         }
     };
     check_pipe_type(&after, pipe_type_of(&before), UPDATE_PIPE_TYPE_HINT)?;
+    let changes = surface_validate::changes(&before, &after);
+    let changes_shown = asks && !changes.is_empty();
+    if changes_shown {
+        let question = update_prompt::question(&changes, &id);
+        if !ask_first(prompter, false, "update", &id, async { question }, &update_prompt::aborted(&id)).await? {
+            return Ok(None);
+        }
+    }
     save(
         client,
         &Edit {
@@ -984,6 +1007,10 @@ async fn update(
         output,
     )
     .await
+    .map(|printed| match printed {
+        Some(_) if changes_shown => Some(confirmation_line("Updated", "surface", &id)),
+        printed => printed,
+    })
 }
 
 /// Changes surface `id` the way `surfaces update` does, for a command outside
@@ -1720,7 +1747,7 @@ mod tests {
             panic!("{words:?} is not `surfaces update`");
         };
         let client = GatewayClient::for_agent_stream(host, ACCESS_TOKEN)?;
-        update(&client, args, output).await
+        update(&client, args, output, &mut ScriptedPrompter::without_terminal()).await
     }
 
     /// What a dry run of `create` prints for `fabric agent-stream <words>`.
@@ -3093,5 +3120,70 @@ mod tests {
         assert!(prompter.questions[0].ends_with(&format!(
             "(s-1) on {host} and its API keys (your login lists 0), usage metrics, and drift data?"
         )));
+    }
+
+    const RENAME_QUESTION: &str = "Changes:\n  name: \"Sales\" -> \"Renamed\"\nSave these changes to surface 's-1'?";
+
+    #[tokio::test]
+    async fn a_declined_update_shows_the_changes_and_saves_nothing() {
+        let mut prompter = ScriptedPrompter::answering(false);
+
+        let (result, requests, _) = run_surfaces_answering(
+            &["surfaces", "update", "s-1", "--set", "name=Renamed"],
+            vec![GET_STORED, PUT_SAVED],
+            &mut prompter,
+        )
+        .await;
+
+        result.expect("a declined update is not an error");
+        assert_eq!(prompter.questions, [RENAME_QUESTION]);
+        assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not changed."]);
+        assert_eq!(past_lookup(&requests), [GET_LINE], "no second read and no PUT");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_update_reads_again_after_the_answer_then_prints_only_the_confirmation() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let SurfaceCommand::Update(args) = surface_command(&["surfaces", "update", "s-1", "--set", "name=Renamed"])
+        else {
+            unreachable!()
+        };
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let printed = update(&test_client(&host).unwrap(), args, Output::Table, &mut prompter)
+            .await
+            .expect("a confirmed update");
+
+        assert_eq!(prompter.questions, [RENAME_QUESTION]);
+        assert_eq!(printed.as_deref(), Some("Updated surface 's-1'"));
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+    }
+
+    #[tokio::test]
+    async fn an_update_does_not_ask_with_yes_without_a_terminal_or_when_nothing_changes() {
+        for (words, mut prompter, expected) in [
+            (
+                vec!["surfaces", "update", "s-1", "--set", "name=Renamed", "--yes"],
+                ScriptedPrompter::answering(false),
+                vec![GET_LINE, GET_LINE, PUT_LINE],
+            ),
+            (
+                vec!["surfaces", "update", "s-1", "--set", "name=Renamed"],
+                ScriptedPrompter::without_terminal(),
+                vec![GET_LINE, GET_LINE, PUT_LINE],
+            ),
+            (
+                vec!["surfaces", "update", "s-1", "--set", "name=Sales"],
+                ScriptedPrompter::answering(false),
+                vec![GET_LINE],
+            ),
+        ] {
+            let (result, requests, _) =
+                run_surfaces_answering(&words, vec![GET_STORED, PUT_SAVED], &mut prompter).await;
+
+            result.unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+            assert!(prompter.questions.is_empty(), "{words:?} asked {:?}", prompter.questions);
+            assert_eq!(past_lookup(&requests), expected, "{words:?}");
+        }
     }
 }

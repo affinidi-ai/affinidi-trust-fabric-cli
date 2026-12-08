@@ -369,20 +369,33 @@ pub fn json_file(contents: &str) -> tempfile::NamedTempFile {
 }
 
 /// A [`Prompter`] that answers every question with one answer and records
-/// each question and each `Aborted.` line, so a test needs no terminal.
+/// each question and each `Aborted.` line, so a test needs no terminal. It
+/// stands for a terminal unless made with [`ScriptedPrompter::without_terminal`].
 pub struct ScriptedPrompter {
     answer: bool,
+    at_terminal: bool,
     pub questions: Vec<String>,
     pub aborted: Vec<String>,
 }
 
 impl ScriptedPrompter {
-    /// A prompter whose answer to every question is `answer`, yes or no.
+    /// A prompter at a terminal whose answer to every question is `answer`,
+    /// yes or no.
     pub fn answering(answer: bool) -> Self {
         Self {
             answer,
+            at_terminal: true,
             questions: Vec::new(),
             aborted: Vec::new(),
+        }
+    }
+
+    /// A prompter for a run with no terminal, such as CI, which a command
+    /// that asks only when it can does not ask.
+    pub fn without_terminal() -> Self {
+        Self {
+            at_terminal: false,
+            ..Self::answering(false)
         }
     }
 }
@@ -405,6 +418,10 @@ impl Prompter for ScriptedPrompter {
     ) {
         self.aborted
             .push(line.to_owned());
+    }
+
+    fn can_ask(&self) -> bool {
+        self.at_terminal
     }
 }
 

@@ -2361,11 +2361,17 @@ pub(crate) trait Prompter {
         &mut self,
         line: &str,
     );
+
+    /// Whether a question can be answered here. A command that saves as it
+    /// always has when nobody can answer, such as `surfaces update`, asks
+    /// only when this is true.
+    fn can_ask(&self) -> bool;
 }
 
 /// The [`Prompter`] of a real run: it asks on standard error, reads the answer
-/// from a terminal through [`confirm_action`], and prints the line saying the
-/// action was not taken on standard output.
+/// from a terminal through [`confirm_action`], prints the line saying the
+/// action was not taken on standard output, and can ask only when standard
+/// input is a terminal.
 #[cfg(feature = "agent-stream")]
 pub(crate) struct AtTheTerminal;
 
@@ -2385,6 +2391,10 @@ impl Prompter for AtTheTerminal {
         line: &str,
     ) {
         println!("{line}");
+    }
+
+    fn can_ask(&self) -> bool {
+        io::stdin().is_terminal()
     }
 }
 
