@@ -2170,8 +2170,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_save_whose_answer_is_cut_off_says_it_may_have_been_saved() {
-        let (host, requests) =
-            scripted_surfaces(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", CUT_OFF, STORED)]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", CUT_OFF, STORED)]).await;
 
         let error = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Table)
             .await
@@ -2939,8 +2938,7 @@ mod tests {
     #[tokio::test]
     async fn a_terms_gate_failure_on_a_surface_route_gets_the_terms_hint_once() {
         let body = r#"{"code":"TERMS_OPERATIONAL_FAILURE"}"#;
-        let (host, _) =
-            scripted_surfaces(vec![("GET /api/v1/pipes", "HTTP/1.1 503 Service Unavailable", body)]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes", "HTTP/1.1 503 Service Unavailable", body)]).await;
 
         let error = run_surfaces(&host, &["surfaces", "list"])
             .await

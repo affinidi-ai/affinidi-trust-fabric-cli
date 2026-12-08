@@ -253,7 +253,9 @@ mod tests {
         let error = format!("{:#}", error.expect_err("names need the list"));
         assert!(error.starts_with("list surfaces to find 'Support bot'"), "{error}");
         assert!(
-            error.ends_with("if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's ID instead"),
+            error.ends_with(
+                "if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's ID instead"
+            ),
             "{error}"
         );
     }

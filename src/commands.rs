@@ -10202,7 +10202,11 @@ fn secret_create_body(args: SecretCreateArgs) -> Result<Value> {
 /// --value-stdin, or --file, so the same empty value gets the same answer
 /// from every flag.
 fn refuse_empty_secret_value(body: &Value) -> Result<()> {
-    if body.get("value").and_then(Value::as_str) == Some("") {
+    if body
+        .get("value")
+        .and_then(Value::as_str)
+        == Some("")
+    {
         bail!(
             "the secret value is empty, so there is nothing to store; give the value with --value, \
              --value-stdin, or as \"value\" in --file"

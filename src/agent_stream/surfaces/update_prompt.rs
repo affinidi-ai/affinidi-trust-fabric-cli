@@ -64,9 +64,7 @@ mod tests {
 
     use super::{
         super::{
-            tests::{
-                GET_LINE, GET_STORED, PUT_LINE, PUT_SAVED, past_lookup, run_surfaces_answering, surface_command,
-            },
+            tests::{GET_LINE, GET_STORED, PUT_LINE, PUT_SAVED, past_lookup, run_surfaces_answering, surface_command},
             update,
         },
         *,
@@ -160,7 +158,8 @@ mod tests {
         assert!(aborted(id).starts_with("Aborted. Surface 's-"));
     }
 
-    const RENAME_QUESTION: &str = "Changes:\n  name: \"Sales\" -> \"Renamed\"\nSave these changes to surface 'Sales' (s-1)?";
+    const RENAME_QUESTION: &str =
+        "Changes:\n  name: \"Sales\" -> \"Renamed\"\nSave these changes to surface 'Sales' (s-1)?";
 
     #[tokio::test]
     async fn a_declined_update_shows_the_changes_and_saves_nothing() {

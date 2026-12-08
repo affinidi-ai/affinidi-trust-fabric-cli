@@ -13,7 +13,10 @@ use super::pipe_type_of;
 /// when it holds a `type`, so `--set 'pipe_type={"provider":{...}}'` still
 /// works with --type.
 pub(super) fn check_type_flag_alone(patch: &Value) -> Result<()> {
-    if patch.pointer("/pipe_type/type").is_some() {
+    if patch
+        .pointer("/pipe_type/type")
+        .is_some()
+    {
         bail!("--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type");
     }
     Ok(())

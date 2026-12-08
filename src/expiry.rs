@@ -19,7 +19,8 @@ pub fn expires_at(value: &str) -> Result<String, String> {
              day or {value}T23:59:59Z for its end (both UTC)"
         ));
     }
-    Err("pass a full time with its offset, such as 2027-01-31T00:00:00Z for UTC or 2027-01-31T08:00:00+08:00".to_owned())
+    Err("pass a full time with its offset, such as 2027-01-31T00:00:00Z for UTC or 2027-01-31T08:00:00+08:00"
+        .to_owned())
 }
 
 /// Whether `value` is a real calendar date shaped `YYYY-MM-DD` with nothing

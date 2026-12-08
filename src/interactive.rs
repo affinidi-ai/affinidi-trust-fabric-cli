@@ -68,7 +68,8 @@ async fn read_lines(initial: Cli) -> Result<()> {
                                     continue;
                                 }
                                 Err(error) => {
-                                    let message = format!("could not read the {} without echo: {error}", text.token_name);
+                                    let message =
+                                        format!("could not read the {} without echo: {error}", text.token_name);
                                     eprintln!("{}", shell_error(message, cli.output()));
                                     continue;
                                 }

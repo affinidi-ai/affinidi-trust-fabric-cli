@@ -384,11 +384,7 @@ mod tests {
         assert_eq!(prompter.aborted, ["Aborted. Secret 's-1' was not deleted."]);
         assert_eq!(
             start_lines(&requests),
-            [
-                "GET /api/v1/secrets HTTP/1.1",
-                "GET /api/v1/pipes HTTP/1.1",
-                "GET /api/v1/secrets HTTP/1.1"
-            ]
+            ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/secrets HTTP/1.1"]
         );
     }
 

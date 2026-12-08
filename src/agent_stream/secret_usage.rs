@@ -223,10 +223,8 @@ mod tests {
 
         assert_eq!(
             lines_before_delete(&client(host), "sec-2", Some(&unused)).await,
-            [
-                "note: no surface this token can see uses secret 'unused'; providers, integrations, and metrics \
-                 settings are not checked"
-            ]
+            ["note: no surface this token can see uses secret 'unused'; providers, integrations, and metrics \
+                 settings are not checked"]
         );
     }
 
@@ -237,10 +235,7 @@ mod tests {
 
         let lines = lines_before_delete(&client(host), ID, Some(&no_secret_id)).await;
 
-        assert_eq!(
-            lines[0],
-            format!("warning: 2 surfaces use secret '{ID}', and stop working once it is deleted:")
-        );
+        assert_eq!(lines[0], format!("warning: 2 surfaces use secret '{ID}', and stop working once it is deleted:"));
     }
 
     #[tokio::test]

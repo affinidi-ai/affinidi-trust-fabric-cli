@@ -894,12 +894,7 @@ pub async fn remove(
     removal: FeatureRemoval,
     output: Output,
 ) -> Result<Option<String>> {
-    let FeatureRemoval {
-        id,
-        feature,
-        item,
-        dry_run,
-    } = removal;
+    let FeatureRemoval { id, feature, item, dry_run } = removal;
     let path = surface_path(&id)?;
     let before = read_live_surface(client, &path, &id).await?;
     let changed = with_feature_removed(feature, &before, item.as_deref(), &id)?;
@@ -1058,8 +1053,8 @@ mod tests {
             super::{
                 AgentStreamCommand,
                 test_support::{
-                    HANG_UP, Route, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-                    scripted_surfaces, start_lines, stream_args,
+                    HANG_UP, Route, UnusedKeyring, json_file, request_body, run_stream, saved_login, scripted_surfaces,
+                    start_lines, stream_args,
                 },
             },
             DRY_RUN_UPDATE_NOTE, SURFACE_FIELDS, SurfaceCommand,
@@ -1871,8 +1866,7 @@ mod tests {
 
     #[tokio::test]
     async fn budget_with_no_spend_this_month_says_what_agent_stream_counts() {
-        let (host, _) =
-            scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", NO_SPEND)]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", NO_SPEND)]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let printed = budget(&client, "s-1", Output::Table)
@@ -1888,8 +1882,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_budget_refused_with_no_reason_names_the_permission_it_needs() {
-        let (host, _) =
-            scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", "")]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", "")]).await;
 
         let error = run_surfaces(&host, &["surfaces", "budget", "s-1"])
             .await
@@ -1909,8 +1902,7 @@ mod tests {
     #[tokio::test]
     async fn a_budget_refused_for_the_terms_says_so_and_does_not_blame_the_permission() {
         let (host, _) =
-            scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", TERMS_REQUIRED)])
-                .await;
+            scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", TERMS_REQUIRED)]).await;
 
         let error = run_surfaces(&host, &["surfaces", "budget", "s-1"])
             .await

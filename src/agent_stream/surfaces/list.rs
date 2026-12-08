@@ -379,8 +379,7 @@ mod tests {
             (("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#), Some(LAST_USED_UNKNOWN_NOTE)),
             (("HTTP/1.1 200 OK", STATS), None),
         ] {
-            let (host, _) =
-                scripted_agent_stream(vec![("GET /api/v1/dashboard/stats", stats.0, stats.1)]).await;
+            let (host, _) = scripted_agent_stream(vec![("GET /api/v1/dashboard/stats", stats.0, stats.1)]).await;
 
             let table = table(&test_client(&host).unwrap(), SurfaceType::Llm, &surfaces()[..2]).await;
 

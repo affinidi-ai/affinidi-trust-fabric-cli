@@ -798,7 +798,13 @@ fn an_expires_at_with_no_offset_or_no_such_day_is_refused_before_sending() {
         assert!(!refused.success, "{value}");
         assert!(refused.requests.is_empty(), "{value}: {:?}", refused.requests);
         assert!(!refused.probed, "{value}");
-        assert!(refused.stderr.contains("2027-01-31T08:00:00+08:00"), "{value}: {}", refused.stderr);
+        assert!(
+            refused
+                .stderr
+                .contains("2027-01-31T08:00:00+08:00"),
+            "{value}: {}",
+            refused.stderr
+        );
     }
 }
 
@@ -854,14 +860,8 @@ fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_
 
     assert_eq!(create.stdout, "sk_live\n");
     assert_eq!(rotate.stdout, "sk_live\n");
-    assert_eq!(
-        create.stderr,
-        format!("Created API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n")
-    );
-    assert_eq!(
-        rotate.stderr,
-        format!("Rotated API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n")
-    );
+    assert_eq!(create.stderr, format!("Created API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n"));
+    assert_eq!(rotate.stderr, format!("Rotated API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n"));
     let printed: serde_json::Value = serde_json::from_str(&json.stdout).expect("json");
     assert_eq!(printed["secret"], "sk_live");
     assert_eq!(json.stderr, "note: this is the only time the API key secret is shown, so store it securely now.\n");
