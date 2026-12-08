@@ -1621,6 +1621,27 @@ fn certificates_credential_providers_jwt_strategies_and_grants_print_the_agent_g
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn a_space_in_a_typed_id_is_sent_as_percent_twenty_not_plus() {
+    let (host, requests) = agent_stream_stand_in(vec![(
+        "GET /api/v1/jwt-verification-strategies/Partner%20IdP",
+        "200 OK",
+        r#"{"id":"Partner IdP","name":"Partner IdP"}"#,
+    )]);
+
+    let output = fabric_on_stream(&host, &["jwt-verification-strategies", "get", "Partner IdP"], "");
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        request_lines(&requests)
+            .iter()
+            .any(|line| line == "GET /api/v1/jwt-verification-strategies/Partner%20IdP HTTP/1.1"),
+        "{:?}",
+        request_lines(&requests)
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn user_settings_terms_notifications_and_tenant_ownership_print_the_agent_gateway_tables_and_lines() {
     let (host, _) = agent_stream_stand_in(vec![
         (

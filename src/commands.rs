@@ -2700,7 +2700,7 @@ impl SharedCommand {
                 "revoke",
                 id,
                 "Revoke grant",
-                Target::Entity(encoded_path(DELEGATION_VAULT_PATH, id)),
+                Target::Entity(entity_path(DELEGATION_VAULT_PATH, id)),
                 format!("Aborted. Grant '{}' was not revoked.", sanitize_whole(id)),
             )),
             Self::DelegationVault {
@@ -9997,7 +9997,7 @@ async fn delete_secret(
     output: Output,
 ) -> Result<Option<Value>> {
     let value = client
-        .request(Method::DELETE, &encoded_path(SECRETS_PATH, id), None)
+        .request(Method::DELETE, &entity_path(SECRETS_PATH, id), None)
         .await?;
     Ok(confirm_empty(value, &confirmation_line("Deleted", "secret", id), output))
 }
@@ -10020,7 +10020,7 @@ async fn run_secrets(
                 .await?
         }
         SecretCommand::List { tag: Some(tag) } => {
-            let path = encoded_path(&format!("{SECRETS_PATH}/tag"), &tag);
+            let path = entity_path(&format!("{SECRETS_PATH}/tag"), &tag);
             client
                 .request(Method::GET, &path, None)
                 .await?
@@ -10028,7 +10028,7 @@ async fn run_secrets(
         SecretCommand::Get { secret } => {
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
             let value = client
-                .request(Method::GET, &encoded_path(SECRETS_PATH, &id), None)
+                .request(Method::GET, &entity_path(SECRETS_PATH, &id), None)
                 .await?;
             if reveal && client.product() == Product::AgentStream && value.get("value").is_none() {
                 eprintln!("{SECRET_VALUE_WITHHELD_NOTE}");
@@ -10053,7 +10053,7 @@ async fn run_secrets(
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
             updated = Some(id.clone());
             client
-                .request(Method::PUT, &encoded_path(SECRETS_PATH, &id), Some(body))
+                .request(Method::PUT, &entity_path(SECRETS_PATH, &id), Some(body))
                 .await?
         }
         SecretCommand::Delete { secret } => {
@@ -10116,19 +10116,19 @@ async fn run_delegation_vault(
         DelegationVaultCommand::List => read_grants(client, DELEGATION_VAULT_PATH)
             .await
             .map(Some),
-        DelegationVaultCommand::Get { id } => read_grants(client, &encoded_path(DELEGATION_VAULT_PATH, &id))
+        DelegationVaultCommand::Get { id } => read_grants(client, &entity_path(DELEGATION_VAULT_PATH, &id))
             .await
             .map(Some),
         DelegationVaultCommand::Revoke { id } => {
             let value = client
-                .request(Method::DELETE, &encoded_path(DELEGATION_VAULT_PATH, &id), None)
+                .request(Method::DELETE, &entity_path(DELEGATION_VAULT_PATH, &id), None)
                 .await?;
             Ok(confirm_empty(value, &confirmation_line("Revoked", "grant", &id), output))
         }
         // A mass revoke answers with `{"revoked": N}`. Table output says how
         // many went in one line and `--output json` keeps the answer.
         DelegationVaultCommand::RevokeUser { user_hash } => {
-            let path = encoded_path(&format!("{DELEGATION_VAULT_PATH}/by-user"), &user_hash);
+            let path = entity_path(&format!("{DELEGATION_VAULT_PATH}/by-user"), &user_hash);
             let value = client
                 .request(Method::DELETE, &path, None)
                 .await?;
@@ -10439,16 +10439,6 @@ fn strip_one_line_ending(value: String) -> String {
             .to_owned(),
         None => value,
     }
-}
-
-/// Joins a single path segment onto a base path. `urlencoding` follows the
-/// form-encoding rules, where a space becomes `+` and a URL path reads that
-/// back as a literal plus, so spaces are re-encoded as `%20` here.
-fn encoded_path(
-    base: &str,
-    segment: &str,
-) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), urlencoding(segment).replace('+', "%20"))
 }
 
 /// Finds the one `id` the entity routes accept for a reference the caller may
@@ -12194,12 +12184,16 @@ mod secrets_certs_tests {
 
     #[test]
     fn path_segments_encode_spaces_as_percent_twenty() {
-        assert_eq!(encoded_path("/v1/secrets/tag", "my tag"), "/v1/secrets/tag/my%20tag");
+        assert_eq!(entity_path("/v1/secrets/tag", "my tag"), "/v1/secrets/tag/my%20tag");
         assert_eq!(
-            encoded_path("/v1/delegation-vault/by-user", "sha256:a+b"),
+            entity_path("/v1/delegation-vault/by-user", "sha256:a+b"),
             "/v1/delegation-vault/by-user/sha256%3Aa%2Bb"
         );
-        assert_eq!(encoded_path("/v1/secrets/", "s-1"), "/v1/secrets/s-1");
+        assert_eq!(entity_path("/v1/secrets/", "s-1"), "/v1/secrets/s-1");
+        assert_eq!(
+            entity_path("/v1/jwt-verification-strategies", "My strategy"),
+            "/v1/jwt-verification-strategies/My%20strategy"
+        );
     }
 
     #[test]
@@ -14403,7 +14397,7 @@ mod identity_access_tests {
 
     #[test]
     fn identity_action_appends_the_verb_to_an_encoded_id() {
-        assert_eq!(identity_action("a b", "rotate-keys"), "/v1/identities/a+b/rotate-keys");
+        assert_eq!(identity_action("a b", "rotate-keys"), "/v1/identities/a%20b/rotate-keys");
     }
 
     #[test]
@@ -14453,7 +14447,7 @@ mod identity_access_tests {
 
     #[test]
     fn api_key_path_joins_both_identifiers() {
-        assert_eq!(api_key_path("surface 1", "atgk_1"), "/v1/api-keys/surface+1/atgk_1");
+        assert_eq!(api_key_path("surface 1", "atgk_1"), "/v1/api-keys/surface%201/atgk_1");
     }
 
     /// Two keys on two surfaces, as `GET /v1/api-keys` reports them.
@@ -14947,7 +14941,7 @@ mod identity_access_tests {
     fn ownership_path_uses_the_gateway_family_name() {
         assert_eq!(
             ownership_path(OwnershipKind::JwtVerificationStrategies.as_str(), "s 1"),
-            "/v1/tenant-ownership/jwt-verification-strategies/s+1"
+            "/v1/tenant-ownership/jwt-verification-strategies/s%201"
         );
     }
 
@@ -19623,15 +19617,23 @@ fn checked_body(body: Value) -> Result<Value> {
     Ok(body)
 }
 
+/// Joins one path segment, such as an id or a name the caller typed, onto a
+/// base path, percent-encoded.
 pub(crate) fn entity_path(
     base: &str,
-    id: &str,
+    segment: &str,
 ) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), urlencoding(id))
+    format!("{}/{}", base.trim_end_matches('/'), path_segment(segment))
 }
 
-fn urlencoding(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+/// `segment` percent-encoded for a URL path. Form encoding turns a space into
+/// `+`, which a URL path reads back as a literal plus, so `My strategy` would
+/// reach the appliance as `My+strategy`; each `+` is sent as `%20` instead. A
+/// `+` the caller typed is already `%2B` by then, so it is left alone.
+fn path_segment(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
 }
 
 fn slugify(value: &str) -> String {
