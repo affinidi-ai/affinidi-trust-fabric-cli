@@ -1,15 +1,22 @@
 //! `fabric agent-stream surfaces list --type`: the surfaces of one kind, with
-//! the columns the dashboard shows on that kind's own page.
+//! the columns the dashboard shows on that kind's own page. Checked against
+//! Agent Stream commit 7e289c4: the `llm` columns copy
+//! `www/default/src/pages/PipesPage.tsx` (the model from `model`, `name`, or
+//! `deployment_name`, prompt guard on when it has a request or response rule,
+//! judge and jury from `enabled`, and LAST USED from
+//! `metrics.pipe_stats[].last_activity`), and the `ide` columns copy
+//! `www/default/src/pages/IdeSurfacesPage.tsx` (MODELS counts the catalog
+//! members with a `pipe_id`, and those whose `expose` is not false).
 
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{SURFACES_PATH, SurfaceType};
 use crate::{
-    client::GatewayClient,
+    client::{GatewayClient, response_status, sanitize_for_terminal},
     commands::{Output, print_list},
     tables::{self, Scope},
 };
@@ -18,10 +25,9 @@ use crate::{
 /// surface was last used.
 const STATS_PATH: &str = "/v1/dashboard/stats";
 
-/// Printed on standard error when the LAST USED column is empty because the
-/// dashboard's numbers could not be read.
-const LAST_USED_UNKNOWN_NOTE: &str = "note: LAST USED shows - because the usage numbers could not be read; reading \
-                                      them needs the `dashboard.view` permission";
+/// How the note on standard error starts when the LAST USED column is empty
+/// because the dashboard's numbers could not be read; the reason follows.
+const LAST_USED_UNKNOWN_NOTE: &str = "note: LAST USED shows - because the usage numbers could not be read";
 
 /// Lists the surfaces of kind `kind`. --output json prints them whole. Table
 /// output shows [`table`].
@@ -34,7 +40,7 @@ pub(super) async fn of_type(
         .request(Method::GET, SURFACES_PATH, None)
         .await?;
     let Value::Array(surfaces) = listed else {
-        bail!("Agent Stream answered the surface list with something other than a list");
+        bail!("Agent Stream's surface list is not a JSON array");
     };
     let surfaces: Vec<Value> = surfaces
         .into_iter()
@@ -63,14 +69,14 @@ struct Table {
     /// The lines for standard output.
     lines: Vec<String>,
     /// The note for standard error, if any.
-    note: Option<&'static str>,
+    note: Option<String>,
 }
 
 /// The table of `surfaces`, all of kind `kind`, with the ID and the
 /// dashboard's columns for that kind. For `llm` the time each surface was last
 /// used comes from one read of [`STATS_PATH`], made only when there is a
-/// surface to show, and shows `-` with [`LAST_USED_UNKNOWN_NOTE`] when that
-/// read fails.
+/// surface to show, and shows `-` with a note naming why when that read
+/// fails.
 async fn table(
     client: &GatewayClient,
     kind: SurfaceType,
@@ -79,19 +85,17 @@ async fn table(
     match kind {
         SurfaceType::Llm => {
             let last_used = if surfaces.is_empty() {
-                Some(HashMap::new())
+                Ok(HashMap::new())
             } else {
                 last_used(client).await
             };
             let rows: Vec<Value> = surfaces
                 .iter()
-                .map(|surface| llm_row(surface, last_used.as_ref()))
+                .map(|surface| llm_row(surface, last_used.as_ref().ok()))
                 .collect();
             Table {
                 lines: tables::render_scoped(&tables::AGENT_STREAM_LLM_SURFACES, &rows, Scope::All),
-                note: last_used
-                    .is_none()
-                    .then_some(LAST_USED_UNKNOWN_NOTE),
+                note: last_used.err(),
             }
         }
         SurfaceType::Ide => {
@@ -108,29 +112,44 @@ async fn table(
 }
 
 /// When each surface was last used, by surface id, from the dashboard's
-/// numbers, or `None` when they can't be read or are not shaped as expected.
-async fn last_used(client: &GatewayClient) -> Option<HashMap<String, String>> {
-    let stats = client
+/// numbers. When they can't be read or are not shaped as expected, the error
+/// is the note for standard error: it names the `dashboard.view` permission
+/// only for a 403, and otherwise gives the status, the request error, or the
+/// missing field.
+async fn last_used(client: &GatewayClient) -> Result<HashMap<String, String>, String> {
+    let stats = match client
         .request(Method::GET, STATS_PATH, None)
         .await
-        .ok()?;
-    let pipe_stats = stats
-        .pointer("/metrics/pipe_stats")?
-        .as_array()?;
-    Some(
-        pipe_stats
-            .iter()
-            .filter_map(|entry| {
-                let id = entry
-                    .get("pipe_id")?
-                    .as_str()?;
-                let at = entry
-                    .get("last_activity")?
-                    .as_str()?;
-                Some((id.to_owned(), at.to_owned()))
-            })
-            .collect(),
-    )
+    {
+        Ok(stats) => stats,
+        Err(error) => {
+            return Err(match response_status(&error) {
+                Some(StatusCode::FORBIDDEN) => {
+                    format!("{LAST_USED_UNKNOWN_NOTE}; reading them needs the `dashboard.view` permission")
+                }
+                Some(status) => format!("{LAST_USED_UNKNOWN_NOTE}: Agent Stream answered {status}"),
+                None => format!("{LAST_USED_UNKNOWN_NOTE}: {}", sanitize_for_terminal(&format!("{error:#}"))),
+            });
+        }
+    };
+    let Some(pipe_stats) = stats
+        .pointer("/metrics/pipe_stats")
+        .and_then(Value::as_array)
+    else {
+        return Err(format!("{LAST_USED_UNKNOWN_NOTE}: the answer has no `metrics.pipe_stats` list"));
+    };
+    Ok(pipe_stats
+        .iter()
+        .filter_map(|entry| {
+            let id = entry
+                .get("pipe_id")?
+                .as_str()?;
+            let at = entry
+                .get("last_activity")?
+                .as_str()?;
+            Some((id.to_owned(), at.to_owned()))
+        })
+        .collect())
 }
 
 /// One row of the `llm` table: the model is the provider's `model`, else its
@@ -332,7 +351,7 @@ mod tests {
         assert_eq!(start_lines(&requests), [PIPES_LINE, STATS_LINE]);
         assert_eq!(
             last_used(&client).await,
-            Some(HashMap::from([("s-1".to_owned(), LAST_USED.to_owned())])),
+            Ok(HashMap::from([("s-1".to_owned(), LAST_USED.to_owned())])),
             "an entry with no last_activity is left out"
         );
     }
@@ -368,23 +387,59 @@ mod tests {
             .expect("the list still prints");
 
         assert_eq!(start_lines(&requests), [PIPES_LINE, STATS_LINE]);
-        assert_eq!(last_used(&client).await, None);
+        assert!(
+            last_used(&client)
+                .await
+                .is_err()
+        );
         let row = llm_row(&surfaces()[0], None);
         assert_eq!(row["last_used"], Value::Null, "shown as -");
     }
 
     #[tokio::test]
-    async fn the_last_used_note_is_shown_only_when_the_usage_numbers_can_not_be_read() {
+    async fn the_last_used_note_names_dashboard_view_only_for_a_403() {
         for (stats, note) in [
-            (("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#), Some(LAST_USED_UNKNOWN_NOTE)),
+            (
+                ("HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+                Some(
+                    "note: LAST USED shows - because the usage numbers could not be read; reading them needs the \
+                     `dashboard.view` permission",
+                ),
+            ),
+            (
+                ("HTTP/1.1 500 Internal Server Error", ""),
+                Some(
+                    "note: LAST USED shows - because the usage numbers could not be read: Agent Stream answered 500 \
+                     Internal Server Error",
+                ),
+            ),
+            (
+                ("HTTP/1.1 200 OK", r#"{"metrics":{}}"#),
+                Some(
+                    "note: LAST USED shows - because the usage numbers could not be read: the answer has no \
+                     `metrics.pipe_stats` list",
+                ),
+            ),
             (("HTTP/1.1 200 OK", STATS), None),
         ] {
             let (host, _) = scripted_agent_stream(vec![("GET /api/v1/dashboard/stats", stats.0, stats.1)]).await;
 
             let table = table(&test_client(&host).unwrap(), SurfaceType::Llm, &surfaces()[..2]).await;
 
-            assert_eq!(table.note, note, "{}", stats.0);
+            assert_eq!(table.note.as_deref(), note, "{}", stats.0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stats_answer_that_is_not_json_gives_the_error_without_naming_a_permission() {
+        let (host, _) =
+            scripted_agent_stream(vec![("GET /api/v1/dashboard/stats", "HTTP/1.1 200 OK", "not json")]).await;
+
+        let table = table(&test_client(&host).unwrap(), SurfaceType::Llm, &surfaces()[..2]).await;
+
+        let note = table.note.expect("a note");
+        assert!(note.starts_with(&format!("{LAST_USED_UNKNOWN_NOTE}: ")), "{note}");
+        assert!(!note.contains("dashboard.view"), "{note}");
     }
 
     #[tokio::test]

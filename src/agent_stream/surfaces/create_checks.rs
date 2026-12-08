@@ -23,8 +23,10 @@ pub(super) fn check_type_flag_alone(patch: &Value) -> Result<()> {
 }
 
 /// Refuses a new surface without the `pipe_type` settings Agent Stream's
-/// `PipeType` deserializer (`src/pipes/config.rs`) needs for its type: a
-/// `provider` object for `llm`, and a `config` object for `ide_catalog`.
+/// `PipeType` deserializer needs for its type: a `provider` object for `llm`,
+/// and a `config` object for `ide_catalog`. Checked against Agent Stream
+/// commit 7e289c4, `src/pipes/config.rs`, where the deserializer refuses a
+/// missing `provider` or `config` with a missing-field error.
 pub(super) fn check_type_settings(surface: &Value) -> Result<()> {
     let is_object = |pointer: &str| {
         surface

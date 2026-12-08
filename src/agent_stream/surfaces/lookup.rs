@@ -1,5 +1,6 @@
 //! Finds the surface a command names by its ID or by its name, so `surfaces
-//! get`, `update`, `delete`, `features`, and `budget` take either.
+//! get`, `update`, `delete`, `features`, `add-feature`, `remove-feature`, and
+//! `budget` take either.
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
@@ -11,21 +12,25 @@ use crate::{
     tables,
 };
 
-/// The ID of the surface `reference` names, with the same rules and wording
-/// as `resolve_id` in `commands.rs`. An exact ID in the surface list wins,
-/// then a surface whose `name` is `reference`. A name that more than one
+/// The ID of the surface `reference` names. An exact ID in the surface list
+/// wins, then a surface whose `name` is `reference`. A name that more than one
 /// surface has is refused with each one's ID and name, so the command never
 /// acts on the wrong one.
 ///
 /// Agent Stream leaves deleted surfaces out of the list, so a reference that
-/// matches nothing listed is read as an ID and the surface is read once by
-/// that ID: a deleted surface still opens, and an unknown one gets an error
-/// that points to `surfaces list` instead of Agent Stream's "Pipe not found".
+/// matches nothing listed is read once as an ID: a deleted surface still
+/// opens, and an unknown one gets an error that points to `surfaces list`
+/// instead of Agent Stream's "Pipe not found".
+///
 /// When Agent Stream refuses the list with a 403, for example because the
-/// token lacks `pipes.view`, a reference shaped like an ID is used as typed,
-/// since an ID needs no list; any other reference is refused, since only the
-/// list can turn a name into an ID. Any other failed list read, and a list
-/// that is not a JSON array, are refused.
+/// token lacks `pipes.view`, any reference that `check_id` accepts is used as
+/// typed, since an ID needs no list. Agent Stream surface IDs are any letters,
+/// digits, `-`, and `_` up to 128 characters, not UUIDs, so an ID can't be
+/// told apart from a one-word name: with a 403, a one-word name such as
+/// `Sales` is sent as an ID, and Agent Stream's answer to that request is
+/// what the user sees. Any other reference is refused with a hint to pass the
+/// surface's ID, since only the list can turn a name into an ID. Any other
+/// failed list read, and a list that is not a JSON array, are refused.
 pub(super) async fn surface_id(
     client: &GatewayClient,
     reference: &str,

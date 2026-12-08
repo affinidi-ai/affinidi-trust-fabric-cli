@@ -225,7 +225,7 @@ fabric agent-gateway tokens create --file token.json
 | `--description` | What the token is for |
 | `--scope` | A scope to grant; repeat it for each scope. A token needs at least one, or `--full-role` |
 | `--full-role` | Carry your whole role instead of listed scopes. Can't be combined with `--scope` |
-| `--expires-at` | An RFC 3339 timestamp with a time and an offset, such as `2027-01-01T00:00:00Z` or `2027-01-01T08:00:00+08:00`. A date alone, such as `2027-01-01`, is refused, and the error shows the start and the end of that day to pick from. Any other value, such as a time with no offset or a day that does not exist, is refused with both full forms. Defaults to 90 days from now |
+| `--expires-at` | An RFC 3339 timestamp with a time and an offset, such as `2027-01-01T00:00:00Z` or `2027-01-01T08:00:00+08:00`. A date alone, such as `2027-01-01`, is refused, and the error shows the start and the end of that day to pick from. A time or date before 1970 is refused as already past. Any other value, such as a time with no offset or a day that does not exist, is refused with both full forms. Defaults to 90 days from now |
 | `--required-header`, `--resource-pattern` | Narrow where the token works. See [Limit where a token works](#limit-where-a-token-works) |
 | `--file` | A complete creation document (`-` reads standard input). The other creation flags, except `--full-role`, are ignored. The document still needs scopes (or `--full-role`) |
 

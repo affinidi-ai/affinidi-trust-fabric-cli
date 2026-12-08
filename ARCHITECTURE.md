@@ -624,10 +624,11 @@ override the feature (`VARIANT_FIELDS`), and say when a feature does nothing on 
 or `ide_catalog` surface. Both then go through `update`'s own `save`: the stale check, the
 dry run, the no-change case, and the output. Names inside an object the surface already
 has are checked as `update` checks them, `--allow-new-field` included. The feature name,
-the surface id, the shape of the settings, and the `--item` or `--all` flags are checked
-once, before a connection is resolved, by `AddFeatureArgs::checked` and
-`RemoveFeatureArgs::checked`, which return the `FeatureAddition` or `FeatureRemoval` that
-`add` and `remove` take, and `features` with no id needs no connection. When the send of a
+the shape of the settings, and the `--item` or `--all` flags are checked once, before a
+connection is resolved, by `AddFeatureArgs::checked` and `RemoveFeatureArgs::checked`,
+which return the `FeatureAddition` or `FeatureRemoval` that `add` and `remove` take. The
+surface's ID or name is looked up in the surface list by `surfaces/lookup.rs` once
+connected, and `features` with no id needs no connection. When the send of a
 save fails, `SaveFailure` in `surfaces.rs` sorts the error: never sent (a connect
 `reqwest::Error`) and refused (a status below 500) print as they are, a
 success answer that is not JSON says it could not be read, a server error says the surface
@@ -672,7 +673,7 @@ Every file in [`src/`](src/) and what it owns.
 | [`error_output.rs`](src/error_output.rs) | How a failed command prints its error: an `error:` line, or one JSON object with `--output json`. |
 | [`issued.rs`](src/issued.rs) | The result block a token or API key `create` or `rotate` prints on standard error: name, ID, expiry, and where the secret went. |
 | [`expiry.rs`](src/expiry.rs) | The check on `tokens create --expires-at`, shared by both products. |
-| [`rfc3339.rs`](src/rfc3339.rs) | Reading RFC 3339 times, shared by the commands that take a time and those that show how far away one is. |
+| [`rfc3339.rs`](src/rfc3339.rs) | Reading and writing RFC 3339 times, shared by the commands that take a time, those that show how far away one is, and those that send one. |
 | [`features.rs`](src/features.rs) | The surface feature registry and feature merge patches. |
 | [`surface_patch.rs`](src/surface_patch.rs) | The `surfaces update` path syntax and merge patch builder. |
 | [`surface_validate.rs`](src/surface_validate.rs) | Local merge patch application and the required-field check. |

@@ -233,19 +233,10 @@ mod tests {
     );
 
     /// The `whoami` answer for the connection `default` at a scripted Agent
-    /// Stream answering `routes`, with `token` saved for it, and the start
-    /// lines of the requests it sent, sorted.
+    /// Stream answering `routes`, with `token` saved for it, the start lines
+    /// of the requests it sent, sorted, and the lines `whoami` prints on
+    /// standard error.
     async fn whoami_with_saved(
-        routes: Vec<Route>,
-        token: &str,
-    ) -> (Value, Vec<String>) {
-        let (info, lines, _) = whoami_with_saved_and_notices(routes, token).await;
-        (info, lines)
-    }
-
-    /// [`whoami_with_saved`], plus the lines `whoami` prints on standard
-    /// error.
-    async fn whoami_with_saved_and_notices(
         routes: Vec<Route>,
         token: &str,
     ) -> (Value, Vec<String>, Vec<String>) {
@@ -283,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_access_token_with_a_role_gets_a_note_that_its_scopes_can_be_narrower() {
-        let (info, _, notices) = whoami_with_saved_and_notices(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
 
         assert_eq!(info["role"], "administrator");
         assert_eq!(notices, [ACCESS_TOKEN_ROLE_NOTE]);
@@ -292,10 +283,9 @@ mod tests {
     #[tokio::test]
     async fn a_session_or_an_access_token_without_a_role_gets_no_scope_note() {
         let signed_in = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":true,"username":"ada"}"#);
-        let (_, _, session_notices) =
-            whoami_with_saved_and_notices(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
+        let (_, _, session_notices) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
         let no_role = ("GET /api/v1/profile", "HTTP/1.1 200 OK", r#"{"username":"ada"}"#);
-        let (_, _, no_role_notices) = whoami_with_saved_and_notices(vec![VERSION, no_role], ACCESS_TOKEN).await;
+        let (_, _, no_role_notices) = whoami_with_saved(vec![VERSION, no_role], ACCESS_TOKEN).await;
 
         assert!(session_notices.is_empty(), "{session_notices:?}");
         assert!(no_role_notices.is_empty(), "{no_role_notices:?}");
@@ -303,9 +293,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_access_token_is_shown_with_its_user_and_the_agent_stream_version_but_no_token_details() {
-        let (info, requests) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, PROFILE], ACCESS_TOKEN).await;
 
         assert_eq!(requests, ["GET /api/v1/profile HTTP/1.1", "GET /api/v1/version HTTP/1.1"]);
+        assert_eq!(notices, [ACCESS_TOKEN_ROLE_NOTE], "no version warning");
         assert_eq!(info["connection"], "default");
         assert_eq!(info[VERSION_KEY], "1.0.2");
         assert_eq!(info["token_stored"], true);
@@ -327,12 +318,13 @@ mod tests {
     async fn a_session_is_checked_with_auth_check_and_then_reads_the_profile() {
         let signed_in = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":true,"username":"ada"}"#);
 
-        let (info, requests) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, signed_in, PROFILE], SESSION_TOKEN).await;
 
         assert_eq!(
             requests,
             ["GET /api/auth/check HTTP/1.1", "GET /api/v1/profile HTTP/1.1", "GET /api/v1/version HTTP/1.1"]
         );
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], true);
         assert_eq!(info["email"], "ada@example.test");
     }
@@ -347,8 +339,9 @@ mod tests {
         let terms_pending =
             ("GET /api/v1/profile", "HTTP/1.1 403 Forbidden", r#"{"code":"TERMS_ACCEPTANCE_REQUIRED"}"#);
 
-        let (info, _) = whoami_with_saved(vec![VERSION, signed_in, terms_pending], SESSION_TOKEN).await;
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, signed_in, terms_pending], SESSION_TOKEN).await;
 
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], true);
         assert_eq!(info["username"], "ada");
         assert_eq!(
@@ -362,9 +355,10 @@ mod tests {
     async fn a_session_that_has_ended_shows_authenticated_false_without_reading_the_profile() {
         let ended = ("GET /api/auth/check", "HTTP/1.1 200 OK", r#"{"authenticated":false,"username":null}"#);
 
-        let (info, requests) = whoami_with_saved(vec![VERSION, ended, PROFILE], SESSION_TOKEN).await;
+        let (info, requests, notices) = whoami_with_saved(vec![VERSION, ended, PROFILE], SESSION_TOKEN).await;
 
         assert_eq!(requests, ["GET /api/auth/check HTTP/1.1", "GET /api/v1/version HTTP/1.1"]);
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], false);
         assert!(info.get("username").is_none(), "{info}");
     }
@@ -373,8 +367,9 @@ mod tests {
     async fn a_refused_access_token_shows_the_error_and_authenticated_false() {
         let refused = ("GET /api/v1/profile", "HTTP/1.1 401 Unauthorized", "");
 
-        let (info, _) = whoami_with_saved(vec![VERSION, refused], ACCESS_TOKEN).await;
+        let (info, _, notices) = whoami_with_saved(vec![VERSION, refused], ACCESS_TOKEN).await;
 
+        assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(info["authenticated"], false);
         let error = info["error"]
             .as_str()

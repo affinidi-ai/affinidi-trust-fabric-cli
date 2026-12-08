@@ -534,6 +534,29 @@ fn secrets_create_with_an_empty_value_from_any_flag_is_refused_before_sending() 
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn secrets_update_with_an_empty_value_is_refused_before_any_secret_request() {
+    let (host, requests) = agent_stream_stand_in(vec![]);
+
+    let update = fabric_on_stream(
+        &host,
+        &["secrets", "update", "stripe-live", "--file", "-"],
+        r#"{"value":"","update_value":true}"#,
+    );
+
+    assert!(!update.status.success());
+    assert!(stderr(&update).contains("empty \"value\""), "{}", stderr(&update));
+    let sent = requests
+        .lock()
+        .expect("recorded requests");
+    assert!(
+        sent.iter()
+            .all(|request| request.starts_with("GET /api/v1/permissions/public ")),
+        "only the product probe is sent: {sent:?}"
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn with_output_json_an_agent_stream_error_prints_as_one_json_object() {
     let (host, _) = agent_stream_stand_in(vec![]);
 

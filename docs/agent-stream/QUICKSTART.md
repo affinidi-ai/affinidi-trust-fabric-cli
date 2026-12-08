@@ -87,7 +87,7 @@ QUICKSTART_KEY=$(fabric agent-stream api-keys create quickstart --client-id quic
 
 - Add `--dry-run` to `surfaces create` first to see the document without sending it.
 - If `surfaces create` fails without a clear answer, such as a timeout, run `fabric agent-stream surfaces get quickstart` before you try again, because the surface may have been saved.
-- `fabric agent-stream surfaces list --type llm` lists your LLM surfaces with their ID, then the columns of the dashboard's LLM page: name, access point, provider, model, status, prompt guard, judge, jury, and when each was last used. LAST USED needs the `dashboard.view` permission, and shows `-` without it. `--type ide` lists IDE surfaces with their ID, name, route, models, and status. The ID tells apart two surfaces with the same name.
+- `fabric agent-stream surfaces list --type llm` lists your LLM surfaces with their ID, then the columns of the dashboard's LLM page: name, access point, provider, model, status, prompt guard, judge, jury, and when each was last used. LAST USED needs the `dashboard.view` permission. When the usage numbers can't be read, it shows `-` and a note on standard error says why: the missing permission for a 403, otherwise the status or error. `--type ide` lists IDE surfaces with their ID, name, route, models, and status. The ID tells apart two surfaces with the same name.
 - A surface id can't be used again, even after the surface is deleted. To run this quickstart again after cleaning up, use a new surface id in place of `quickstart` from this step on, in `agent_id` too.
 
 ## 5. Add a guardrail

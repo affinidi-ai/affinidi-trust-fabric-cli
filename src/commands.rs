@@ -20,6 +20,7 @@ use crate::{
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
     issued::{Expiry, Issued, SecretTo},
     product::{self, Given, Product},
+    rfc3339::rfc3339_utc,
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
     tool_gate_preview::{self, Conditions, Gating, Preview, ToolPreview, Verdict},
@@ -10048,6 +10049,7 @@ async fn run_secrets(
         SecretCommand::Update { secret, file } => {
             let body = read_json(&file)?;
             check_secret_update(client.product(), &body)?;
+            refuse_empty_secret_update(&body)?;
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
             updated = Some(id.clone());
             client
@@ -10210,6 +10212,23 @@ fn refuse_empty_secret_value(body: &Value) -> Result<()> {
         bail!(
             "the secret value is empty, so there is nothing to store; give the value with --value, \
              --value-stdin, or as \"value\" in --file"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a secret update document whose `value` is empty text while
+/// `update_value` is true. Agent Gateway and Agent Stream both store that
+/// empty value as the new secret, so every caller using it would fail.
+fn refuse_empty_secret_update(body: &Value) -> Result<()> {
+    if body.get("update_value") == Some(&Value::Bool(true))
+        && body
+            .get("value")
+            .and_then(Value::as_str)
+            == Some("")
+    {
+        bail!(
+            "the update document sets an empty \"value\" with \"update_value\": true, so the stored secret would be blanked; give the new value, or drop \"value\" and \"update_value\" to keep the stored one"
         );
     }
     Ok(())
@@ -11560,13 +11579,14 @@ mod secrets_certs_tests {
         assert_eq!(request_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "PUT /api/v1/secrets/s-1 HTTP/1.1"]);
     }
 
-    /// Both document guards run before the lookup, so a refused document never
+    /// Every document guard runs before the lookup, so a refused document never
     /// reaches the gateway at all, not even as a list request.
     #[tokio::test]
     async fn secret_update_by_name_keeps_the_document_guards() {
         for (contents, expected) in [
             (r#"{"value":"sk_live_2"}"#.to_owned(), "\"update_value\": true"),
             (format!(r#"{{"value":"{MASKED_VALUE}","update_value":true}}"#), "--reveal"),
+            (r#"{"value":"","update_value":true}"#.to_owned(), "empty \"value\""),
         ] {
             let document = json_file(&contents);
             let (host, requests) = scripted_server(&[(OK, SECRET_LIST), (OK, r#"{"id":"s-1"}"#)]).await;
@@ -11997,6 +12017,19 @@ mod secrets_certs_tests {
                 .to_string()
                 .contains("--value or --value-stdin")
         );
+    }
+
+    #[test]
+    fn an_empty_update_value_is_refused_only_when_update_value_is_true() {
+        assert!(refuse_empty_secret_update(&json!({"value": "", "update_value": true})).is_err());
+        for kept in [
+            json!({"value": "", "update_value": false}),
+            json!({"value": " ", "update_value": true}),
+            json!({"value": "sk_live_2", "update_value": true}),
+            json!({"description": "Billing"}),
+        ] {
+            assert!(refuse_empty_secret_update(&kept).is_ok(), "{kept}");
+        }
     }
 
     #[test]
@@ -15777,32 +15810,6 @@ fn require_scopes_and_expiry_of(
     let expires_at = rfc3339_utc(now + DEFAULT_TOKEN_LIFETIME_DAYS * 86_400);
     object.insert("expires_at".to_owned(), json!(expires_at));
     Ok(Some(expires_at))
-}
-
-/// `seconds` since the Unix epoch as an RFC 3339 UTC timestamp.
-pub(crate) fn rfc3339_utc(seconds: u64) -> String {
-    let days = (seconds / 86_400) as i64;
-    let remainder = seconds % 86_400;
-    // Civil date from a day count (Howard Hinnant's algorithm).
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        remainder / 3_600,
-        remainder % 3_600 / 60,
-        remainder % 60
-    )
 }
 
 fn access_token_body(args: AccessTokenCreateArgs) -> Result<Value> {
@@ -22340,14 +22347,6 @@ mod tests {
     #[test]
     fn a_token_request_that_is_not_an_object_is_refused() {
         assert!(require_scopes_and_expiry(&mut json!(["x"]), true, 0).is_err());
-    }
-
-    #[test]
-    fn rfc3339_formats_known_moments() {
-        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(rfc3339_utc(4_102_444_799), "2099-12-31T23:59:59Z");
     }
 
     #[test]

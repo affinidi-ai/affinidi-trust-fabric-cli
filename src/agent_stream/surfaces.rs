@@ -23,8 +23,9 @@ use crate::{
     },
     commands::{
         AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
-        print_outcome, read_json, refuse_without_terminal, rfc3339_utc, unix_now,
+        print_outcome, read_json, refuse_without_terminal, unix_now,
     },
+    rfc3339::rfc3339_utc,
     surface_patch,
     surface_validate::{self, Change},
     tables::{self, Scope},
@@ -509,7 +510,8 @@ pub struct CreateArgs {
     #[arg(long, conflicts_with = "file")]
     description: Option<String>,
     /// The kind of surface: `llm` serves model calls and needs a
-    /// `pipe_type.provider` object, such as --set
+    /// `pipe_type.provider` object with a provider type and that provider's
+    /// fields, such as --set pipe_type.provider.provider_type=openai --set
     /// pipe_type.provider.model=gpt-4o-mini, and `ide` lists other surfaces'
     /// models for an IDE (Agent Stream's `ide_catalog`) and needs a
     /// `pipe_type.config` object, such as --set

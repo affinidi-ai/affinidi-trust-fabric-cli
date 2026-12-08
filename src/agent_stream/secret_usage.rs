@@ -15,13 +15,18 @@ pub(crate) const NOT_CHECKED_NOTE: &str = "note: only surfaces this token can se
 /// The most surfaces named before the rest are counted.
 const MOST_NAMED: usize = 20;
 
-/// The surface fields that hold a secret reference, at any depth, so the base
-/// surface and every variant count: the `api_key_secret` of a provider, an LLM
-/// target, a guardrail, a detector, or an embedder, the `engine_secret` of web
-/// search, and the `secret_id` of an upstream or target header. These are the
-/// fields Agent Stream's `secret_bindings` reads, in
-/// `src/identity/handlers/pipe_secret_bindings.rs`.
-const REFERENCE_FIELDS: [&str; 3] = ["api_key_secret", "engine_secret", "secret_id"];
+/// The surface fields that hold a secret reference Agent Stream resolves when
+/// a request comes in, matched at any depth so the base surface and every
+/// variant count: the `api_key_secret` of a provider, an LLM target, a
+/// guardrail, a detector, or an embedder, the `auth_secret` of a custom
+/// provider, the `engine_secret` of web search, and the `secret_id` of an
+/// upstream header, a target header, or API key source auth. Checked against
+/// Agent Stream commit 7e289c4: outbound keys are resolved by
+/// `SurfaceSecrets::resolve` in `src/secrets/mod.rs`, reached through
+/// `get_api_key` in `src/pipes/types/llm_provider_ext.rs` for a provider, and
+/// the source auth key by `get_cached_secret` in
+/// `src/source_auth/middleware.rs`.
+const REFERENCE_FIELDS: [&str; 4] = ["api_key_secret", "auth_secret", "engine_secret", "secret_id"];
 
 /// The standard error lines shown before `secrets delete` asks about the
 /// secret with the id `id`, whose record in the secret list is `secret`.
@@ -197,6 +202,18 @@ mod tests {
             ]
         );
         assert_eq!(start_lines(&requests), ["GET /api/v1/pipes HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_custom_provider_auth_secret_naming_the_secret_is_a_use() {
+        let surface = json!({
+            "pipe_type": {"type": "llm", "provider": {
+                "provider_type": "custom", "name": "m", "endpoint": "https://llm.example",
+                "auth_header": "x-key", "auth_secret": SECRET_ID,
+            }},
+        });
+
+        assert!(uses(&surface, ID, Some(SECRET_ID)));
     }
 
     #[test]
