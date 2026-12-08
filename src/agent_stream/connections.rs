@@ -16,15 +16,15 @@ pub enum ConnectionCommand {
     /// `disabled`, or `failed`. --output json prints every field Agent Stream
     /// sends, including `runtime_status`, the connection health only the list
     /// answer may carry; `get` prints the stored record. Any signed-in user
-    /// can read Trust Fabric connections; an access token with its own scope
-    /// list needs gateways.view.
+    /// can read Trust Fabric connections; on Agent Stream after v1.0.2, an
+    /// access token with its own scope list needs gateways.view.
     List,
     /// Get a Trust Fabric connection by ID.
     ///
     /// The ID is the ID column of `fabric agent-stream connections list`. It
     /// is sent as given: a name is not looked up. Any signed-in user can read
-    /// Trust Fabric connections; an access token with its own scope list
-    /// needs gateways.view.
+    /// Trust Fabric connections; on Agent Stream after v1.0.2, an access
+    /// token with its own scope list needs gateways.view.
     Get {
         /// Trust Fabric connection ID, as `list` prints it.
         id: String,

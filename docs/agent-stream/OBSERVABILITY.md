@@ -131,12 +131,14 @@ Good to know:
 ### Test an OTLP endpoint
 
 ```sh
-fabric agent-stream metrics test-endpoint https://otel.example.com:4318
+fabric agent-stream metrics test-endpoint https://<your-collector>:4318
 ```
+
+A collector that accepts the connection answers:
 
 ```json
 {
-  "message": "Reached the collector at otel.example.com:4318. This checks that it accepts connections, not that it speaks OTLP.",
+  "message": "Reached the collector at <your-collector>:4318. This checks that it accepts connections, not that it speaks OTLP.",
   "success": true
 }
 ```
@@ -146,7 +148,7 @@ Agent Stream only opens a TCP connection, with a 5-second timeout, and sends no 
 Agent Stream refuses:
 
 - A scheme other than `http` or `https`: `Endpoint must be an http:// or https:// URL with a host`.
-- An address that is not public, unless it is the endpoint the saved metrics configuration exports to while export is on: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`. A host name that doesn't resolve, such as the `otel.example.com` above, gets the same refusal at once.
+- An address that is not public, unless it is the endpoint the saved metrics configuration exports to while export is on: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`. A host name that doesn't resolve gets the same refusal at once. The saved export endpoint skips this check, so when its host doesn't resolve, the answer is `Could not reach the collector` after the 5 seconds.
 
 ### Delete old metrics
 

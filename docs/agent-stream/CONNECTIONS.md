@@ -75,7 +75,7 @@ fabric agent-stream mediators list
 fabric agent-stream mediators get <id>
 ```
 
-`list` prints `NAME  ID  STATUS  DID  DESCRIPTION`. With none, it reads `No mediators yet.` `get` and `--output json` print every field Agent Stream sends. `get` takes the ID only.
+`list` prints `NAME  ID  STATUS  DID  DESCRIPTION`. With none, it reads `No mediators yet.` `get` and `--output json` print every field Agent Stream sends. `get` takes the ID only. Any signed-in user can read mediators. An access token with its own scope list needs `mediators.view` on Agent Stream after v1.0.2. On v1.0.2 and earlier, any access token can read them.
 
 ### Add a mediator
 

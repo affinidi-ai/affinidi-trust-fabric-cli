@@ -18,9 +18,10 @@ pub enum UserSettingsCommand {
     /// `appliance_id`, always come from the appliance settings. Pass
     /// --overrides to see only what is stored for your account, the view to
     /// start a `set` document from. Agent Stream blanks
-    /// `prometheus_auth_password_hash`, and the CLI leaves it out. An access
-    /// token with its own scope list needs settings.view for the effective
-    /// document, and nothing more for --overrides.
+    /// `prometheus_auth_password_hash`, and the CLI leaves it out. On Agent
+    /// Stream after v1.0.2, an access token with its own scope list needs
+    /// settings.view for the effective document, and nothing more for
+    /// --overrides.
     Show {
         /// Show only this user's stored overrides, without appliance defaults
         /// merged in.
@@ -36,8 +37,8 @@ pub enum UserSettingsCommand {
     ///
     /// A plain `show` document is refused without --force, because sending it
     /// would save the current value of every per-user field and flag as a
-    /// personal override. Agent Stream refuses an access token with its own
-    /// scope list here: use a session, or a token without one.
+    /// personal override. Agent Stream after v1.0.2 refuses an access token
+    /// with its own scope list here: use a session, or a token without one.
     #[command(after_long_help = SET_EXAMPLES)]
     Set(SetArgs),
     /// Clear every personal override and show the resulting settings.
@@ -45,7 +46,8 @@ pub enum UserSettingsCommand {
     /// Runs without a prompt and needs no --force. It deletes only this
     /// account's overrides and touches no appliance setting or other account.
     /// A `show --overrides` copy taken beforehand restores them through `set`.
-    /// Agent Stream refuses an access token with its own scope list here.
+    /// Agent Stream after v1.0.2 refuses an access token with its own scope
+    /// list here.
     #[command(after_long_help = RESET_EXAMPLES)]
     Reset,
 }

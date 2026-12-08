@@ -12,15 +12,15 @@ pub enum MediatorCommand {
     /// List mediators.
     ///
     /// `get` and --output json print every field Agent Stream sends. Any
-    /// signed-in user can read mediators; an access token with its own scope
-    /// list needs mediators.view.
+    /// signed-in user can read mediators; on Agent Stream after v1.0.2, an
+    /// access token with its own scope list needs mediators.view.
     List,
     /// Get a mediator by ID.
     ///
     /// The ID is the ID column of `fabric agent-stream mediators list`. It is
     /// sent as given: a name is not looked up. Any signed-in user can read
-    /// mediators; an access token with its own scope list needs
-    /// mediators.view.
+    /// mediators; on Agent Stream after v1.0.2, an access token with its own
+    /// scope list needs mediators.view.
     Get {
         /// Mediator ID, as `list` prints it.
         id: String,

@@ -44,7 +44,9 @@ pub enum UserCommand {
     /// Stream keeps the record, disabled, and refuses their sign-ins through
     /// that provider. Table output then says `Disabled user` instead of
     /// `Deleted user`. With --output json the answer's `outcome` is `removed`
-    /// or `kept`. Agent Stream refuses to delete an administrator or your own
+    /// or `kept`. Both need Agent Stream after v1.0.2: v1.0.2 and earlier send
+    /// no outcome, so table output always says `Deleted user` and --output
+    /// json prints `null`. Agent Stream refuses to delete an administrator or your own
     /// account. The ID `integrations` is refused: it is a reserved route, not
     /// a user.
     #[command(after_long_help = DELETE_EXAMPLES)]
