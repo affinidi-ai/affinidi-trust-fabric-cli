@@ -766,6 +766,28 @@ fn creating_an_access_token_prints_the_token_alone_and_the_confirmation_on_stand
 }
 
 #[test]
+fn a_date_alone_for_expires_at_is_refused_before_sending_with_both_full_forms() {
+    let refused = fabric(
+        vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","token":"agpat_secret"}"#)],
+        &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", "2027-01-31"],
+    );
+
+    assert!(!refused.success);
+    assert_eq!(refused.stdout, "");
+    assert!(refused.requests.is_empty(), "{:?}", refused.requests);
+    assert!(!refused.probed);
+    for full_form in ["2027-01-31T00:00:00Z", "2027-01-31T23:59:59Z"] {
+        assert!(
+            refused
+                .stderr
+                .contains(full_form),
+            "{}",
+            refused.stderr
+        );
+    }
+}
+
+#[test]
 fn rotating_an_access_token_names_it_and_prints_the_new_token() {
     let answer = r#"{"token":"agpat_new"}"#;
     let table = fabric(

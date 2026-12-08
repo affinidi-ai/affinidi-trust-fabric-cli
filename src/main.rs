@@ -5,6 +5,7 @@ mod client;
 mod commands;
 mod config;
 mod credentials;
+mod expiry;
 mod features;
 mod integration_masking;
 mod interactive;
