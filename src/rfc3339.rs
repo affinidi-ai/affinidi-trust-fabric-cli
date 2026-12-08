@@ -103,3 +103,51 @@ fn days_from_civil(
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_rfc3339_times_as_unix_seconds() {
+        for (text, expected) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("2023-11-14T22:13:20Z", 1_700_000_000),
+            ("2023-11-14T22:13:20.123456Z", 1_700_000_000),
+            ("2023-11-15T06:13:20+08:00", 1_700_000_000),
+            ("2023-11-14T17:13:20-05:00", 1_700_000_000),
+            ("2099-12-31T23:59:59Z", 4_102_444_799),
+        ] {
+            assert_eq!(rfc3339_seconds(text), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_time_with_no_offset_a_bad_offset_a_day_that_does_not_exist_or_one_before_1970() {
+        for text in [
+            "",
+            "2023-11-14",
+            "2023-11-14T22:13:20",
+            "2023-02-30T00:00:00Z",
+            "2023-11-14T25:00:00Z",
+            "2023-11-14T22:13:20+0800",
+            "2023-11-14T22:13:20+-1:00",
+            "2023-11-14T22:13:20+0-:00",
+            "2023-11-14T22:13:20+01:-1",
+            "2023-11-14T22:13:20.Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(rfc3339_seconds(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn days_in_month_knows_leap_years() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+    }
+}

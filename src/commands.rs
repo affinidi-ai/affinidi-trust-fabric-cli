@@ -2825,14 +2825,14 @@ impl SharedCommand {
                 reveal,
                 ask_first: true,
             } => {
-                let resolved = resolve_entity(client, &SECRET_LOOKUP, &secret).await?;
+                let (id, entity) = resolve_entity(client, &SECRET_LOOKUP, &secret).await?;
                 Ok((
                     Self::Secrets {
-                        command: SecretCommand::Delete { secret: resolved.id },
+                        command: SecretCommand::Delete { secret: id },
                         reveal,
                         ask_first: true,
                     },
-                    resolved.entity,
+                    entity,
                 ))
             }
             command => Ok((command, None)),
@@ -10447,23 +10447,16 @@ async fn resolve_id(
 ) -> Result<String> {
     resolve_entity(client, lookup, reference)
         .await
-        .map(|resolved| resolved.id)
+        .map(|(id, _)| id)
 }
 
-/// The id [`resolve_id`] finds, and the listed entity it found it in.
-struct Resolved {
-    id: String,
-    /// The entity as the list has it, or `None` when the list was refused
-    /// and the UUID typed was taken as it is.
-    entity: Option<Value>,
-}
-
-/// [`resolve_id`], keeping the listed entity the id belongs to.
+/// The id [`resolve_id`] finds, and the entity the list has for it, or
+/// `None` when the list was refused and the UUID typed was taken as it is.
 async fn resolve_entity(
     client: &GatewayClient,
     lookup: &Lookup,
     reference: &str,
-) -> Result<Resolved> {
+) -> Result<(String, Option<Value>)> {
     let Lookup {
         base,
         noun,
@@ -10483,10 +10476,7 @@ async fn resolve_entity(
         Err(error) => {
             let forbidden = response_status(&error) == Some(StatusCode::FORBIDDEN);
             if forbidden && is_uuid(reference) {
-                return Ok(Resolved {
-                    id: reference.to_owned(),
-                    entity: None,
-                });
+                return Ok((reference.to_owned(), None));
             }
             let error = error.context(format!("list {noun}s to find '{shown}'"));
             // The gateway also answers a bare 403 for a resource-scope or tenant
@@ -10506,10 +10496,7 @@ async fn resolve_entity(
         .iter()
         .find(|entity| string_field(entity, id_field) == Some(reference))
     {
-        return Ok(Resolved {
-            id: reference.to_owned(),
-            entity: Some(entity.clone()),
-        });
+        return Ok((reference.to_owned(), Some(entity.clone())));
     }
     let mut matches: Vec<(&str, &Value)> = Vec::new();
     let mut without_id = 0;
@@ -10555,10 +10542,7 @@ async fn resolve_entity(
                 product.command()
             )
         }
-        [(id, entity)] => Ok(Resolved {
-            id: (*id).to_owned(),
-            entity: Some((*entity).clone()),
-        }),
+        [(id, entity)] => Ok(((*id).to_owned(), Some((*entity).clone()))),
         _ => {
             let candidates = matches
                 .iter()

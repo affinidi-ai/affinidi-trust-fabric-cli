@@ -3,7 +3,7 @@ use clap::{CommandFactory, Parser, error::ErrorKind};
 use rustyline::{DefaultEditor, error::ReadlineError};
 
 use crate::{
-    commands::{Cli, inline_secret_warnings, run as run_command},
+    commands::{Cli, Output, inline_secret_warnings, run as run_command},
     error_output::error_text,
     product::remembering_probes,
 };
@@ -55,7 +55,10 @@ async fn read_lines(initial: Cli) -> Result<()> {
                                 Ok(entry) => {
                                     let token = entry.trim().to_owned();
                                     if token.is_empty() {
-                                        eprintln!("error: {} must not be empty", text.token_name);
+                                        eprintln!(
+                                            "{}",
+                                            shell_error(format!("{} must not be empty", text.token_name), cli.output())
+                                        );
                                         continue;
                                     }
                                     cli.set_login_token(token);
@@ -65,7 +68,8 @@ async fn read_lines(initial: Cli) -> Result<()> {
                                     continue;
                                 }
                                 Err(error) => {
-                                    eprintln!("error: could not read the {} without echo: {error}", text.token_name);
+                                    let message = format!("could not read the {} without echo: {error}", text.token_name);
+                                    eprintln!("{}", shell_error(message, cli.output()));
                                     continue;
                                 }
                             }
@@ -89,6 +93,15 @@ async fn read_lines(initial: Cli) -> Result<()> {
     Ok(())
 }
 
+/// The error line the shell prints itself for `message`, in the `output` of
+/// the line typed, the same way a failed command prints its error.
+fn shell_error(
+    message: String,
+    output: Output,
+) -> String {
+    error_text(&anyhow::Error::msg(message), output)
+}
+
 fn parse_line(
     prefix: &[String],
     line: &str,
@@ -110,6 +123,26 @@ mod tests {
         Cli::try_parse_from(["fabric", "agent-gateway", "shell"])
             .expect("shell should parse")
             .interactive_prefix()
+    }
+
+    #[test]
+    fn a_line_typed_with_output_json_reports_its_error_as_one_json_object() {
+        let cli = parse_line(&shell_prefix(), "surfaces get s-1 --output json").unwrap();
+        let failure = anyhow::Error::msg("surface not found");
+
+        assert_eq!(error_text(&failure, cli.output()), r#"{"error":"surface not found"}"#);
+    }
+
+    #[test]
+    fn the_shells_own_errors_follow_the_output_of_the_line() {
+        assert_eq!(
+            shell_error("access token must not be empty".to_owned(), Output::Json),
+            r#"{"error":"access token must not be empty"}"#
+        );
+        assert_eq!(
+            shell_error("access token must not be empty".to_owned(), Output::Table),
+            "error: access token must not be empty"
+        );
     }
 
     #[test]
