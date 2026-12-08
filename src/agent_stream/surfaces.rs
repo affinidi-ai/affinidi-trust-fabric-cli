@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod features;
+mod lookup;
 
 /// Where Agent Stream serves its surfaces.
 const SURFACES_PATH: &str = "/v1/pipes";
@@ -166,12 +167,15 @@ pub enum SurfaceCommand {
     /// Agent Stream leaves deleted surfaces out of the list. UPDATED is when
     /// the surface was last saved. Use --output json for the full surfaces.
     List,
-    /// Get a surface by ID, as the whole JSON document Agent Stream keeps.
+    /// Get a surface by ID or name, as the whole JSON document Agent Stream
+    /// keeps.
     ///
-    /// A deleted surface is still returned, with `status` set to `deleted`,
-    /// because Agent Stream keeps it for its usage history.
+    /// A name is looked up in `surfaces list`, and a name more than one
+    /// surface has is refused with their IDs. A deleted surface, which the
+    /// list leaves out, is still returned by its ID, with `status` set to
+    /// `deleted`, because Agent Stream keeps it for its usage history.
     Get {
-        /// ID of the surface (see `fabric agent-stream surfaces list`).
+        /// ID or name of the surface (see `fabric agent-stream surfaces list`).
         id: String,
     },
     /// Create a surface from flags or a complete JSON document.
@@ -259,7 +263,7 @@ pub enum SurfaceCommand {
     /// given.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
-        /// ID of the surface (see `fabric agent-stream surfaces list`).
+        /// ID or name of the surface (see `fabric agent-stream surfaces list`).
         id: String,
         /// Skip the confirmation prompt. Required when running non-interactively.
         #[arg(short, long)]
@@ -283,7 +287,7 @@ pub enum SurfaceCommand {
     /// variants.
     #[command(after_long_help = FEATURES_EXAMPLES)]
     Features {
-        /// ID of the surface (see `fabric agent-stream surfaces list`).
+        /// ID or name of the surface (see `fabric agent-stream surfaces list`).
         id: Option<String>,
     },
     /// Add a feature to a surface, or replace its settings.
@@ -367,7 +371,7 @@ pub enum SurfaceCommand {
     /// permission. --output json prints Agent Stream's answer.
     #[command(after_long_help = BUDGET_EXAMPLES)]
     Budget {
-        /// ID of the surface (see `fabric agent-stream surfaces list`).
+        /// ID or name of the surface (see `fabric agent-stream surfaces list`).
         id: String,
     },
 }
@@ -508,7 +512,7 @@ pub struct CreateArgs {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("change").required(true).multiple(true).args(["file", "set", "unset", "add", "remove"])))]
 pub struct UpdateArgs {
-    /// ID of the surface (see `fabric agent-stream surfaces list`).
+    /// ID or name of the surface (see `fabric agent-stream surfaces list`).
     id: String,
     /// Complete surface JSON that replaces the stored surface, or - for
     /// standard input. Start from a fresh `surfaces get`, or from the
@@ -568,12 +572,13 @@ impl SurfaceType {
 /// Runs one `surfaces` command. `connect` gives the client of the Agent
 /// Stream to talk to. It is called only for a command that sends something,
 /// and only once the checks that need no connection pass, so `create
-/// --dry-run` and `features` with no id need no saved connection. `features
-/// <id>`, `budget`, `add-feature`, and `remove-feature` refuse a bad id,
-/// feature name, or feature flag before one is made; `get`, `update`, and
-/// `delete` check the id after connecting. A `delete` without --yes asks at
-/// the terminal first, and is refused before anything is sent when there is
-/// no terminal to ask at.
+/// --dry-run` and `features` with no id need no saved connection.
+/// `add-feature` and `remove-feature` refuse a bad id, feature name, or
+/// feature flag before one is made. `get`, `update`, `delete`, `features
+/// <id>`, and `budget` take a surface's ID or name, which
+/// [`lookup::surface_id`] turns into the ID after connecting. A `delete`
+/// without --yes asks at the terminal first, and is refused before anything
+/// is sent when there is no terminal to ask at.
 pub async fn run(
     command: SurfaceCommand,
     output: Output,
@@ -608,14 +613,17 @@ async fn run_with(
             print_list(&surfaces, output, &tables::AGENT_STREAM_SURFACES, Scope::All)
         }
         SurfaceCommand::Get { id } => {
-            println!("{}", get(&connect().await?, &id).await?);
+            let client = connect().await?;
+            let id = lookup::surface_id(&client, &id).await?;
+            println!("{}", get(&client, &id).await?);
             Ok(())
         }
         SurfaceCommand::Create(args) => create(&connect().await?, args, output).await,
         SurfaceCommand::Update(args) => print_change(update(&connect().await?, args, output).await?),
         SurfaceCommand::Delete { id, yes } => {
-            let path = surface_path(&id)?;
             let client = connect().await?;
+            let id = lookup::surface_id(&client, &id).await?;
+            let path = surface_path(&id)?;
             let aborted = format!("Aborted. Surface '{}' was not deleted.", sanitize_whole(&id));
             if !ask_first(prompter, yes, "delete", &id, delete_question(&client, &path, &id), &aborted).await? {
                 return Ok(());
@@ -630,8 +638,9 @@ async fn run_with(
             Ok(())
         }
         SurfaceCommand::Features { id: Some(id) } => {
-            check_id(&id)?;
-            println!("{}", features::on_surface(&connect().await?, &id, output).await?);
+            let client = connect().await?;
+            let id = lookup::surface_id(&client, &id).await?;
+            println!("{}", features::on_surface(&client, &id, output).await?);
             Ok(())
         }
         SurfaceCommand::AddFeature(args) => {
@@ -643,8 +652,9 @@ async fn run_with(
             print_change(features::remove(&connect().await?, removal, output).await?)
         }
         SurfaceCommand::Budget { id } => {
-            check_id(&id)?;
-            println!("{}", features::budget(&connect().await?, &id, output).await?);
+            let client = connect().await?;
+            let id = lookup::surface_id(&client, &id).await?;
+            println!("{}", features::budget(&client, &id, output).await?);
             Ok(())
         }
     }
@@ -873,23 +883,25 @@ fn check_status_value(surface: &Value) -> Result<()> {
     }
 }
 
-/// Changes the surface and returns the text to print, if any: the changes in
-/// table mode, and with --output json the surface read back after the save,
-/// or the stored one when nothing changed.
+/// Changes the surface `args` names by ID or name and returns the text to
+/// print, if any: the changes in table mode, and with --output json the
+/// surface read back after the save, or the stored one when nothing changed.
+/// The flags are checked before the surface is looked up or read.
 async fn update(
     client: &GatewayClient,
     args: UpdateArgs,
     output: Output,
 ) -> Result<Option<String>> {
-    let path = surface_path(&args.id)?;
     let paths = surface_patch::flag_paths(&args.set, &args.unset, &args.add, &args.remove);
     check_flag_paths(&paths, &FIXED_ON_UPDATE)?;
     check_status_flags(&paths)?;
     check_null_sets(&args.set, "update")?;
-    let before = read_live_surface(client, &path, &args.id).await?;
+    let id = lookup::surface_id(client, &args.id).await?;
+    let path = surface_path(&id)?;
+    let before = read_live_surface(client, &path, &id).await?;
     let after = match args.file {
         Some(file) => {
-            let replaced = replacement(read_json(&file)?, &before, &args.id, args.allow_new_field)?;
+            let replaced = replacement(read_json(&file)?, &before, &id, args.allow_new_field)?;
             for note in &replaced.notes {
                 eprintln!("{note}");
             }
@@ -901,7 +913,7 @@ async fn update(
             let mut after = before.clone();
             surface_validate::merge(&mut after, &patch);
             if status_of(&after) == Some(STATUS_DELETED) {
-                bail!("--set can't delete a surface; run `fabric agent-stream surfaces delete {}`", args.id);
+                bail!("--set can't delete a surface; run `fabric agent-stream surfaces delete {id}`");
             }
             check_status_value(&after)?;
             after
@@ -912,7 +924,7 @@ async fn update(
         client,
         &Edit {
             path: &path,
-            id: &args.id,
+            id: &id,
             before: &before,
             dry_run: args.dry_run,
         },
@@ -1611,13 +1623,30 @@ mod tests {
         run_stream(words, saved, &credentials).await
     }
 
-    /// The JSON body of the recorded request at `index`.
+    /// The surface list a command reads to look up a surface by name.
+    const LIST_LINE: &str = "GET /api/v1/pipes HTTP/1.1";
+
+    /// The start lines of the recorded requests, leaving out the surface list
+    /// read by the name lookup, which `lookup`'s own tests cover.
+    fn past_lookup(requests: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        start_lines(requests)
+            .into_iter()
+            .filter(|line| line != LIST_LINE)
+            .collect()
+    }
+
+    /// The JSON body of the recorded request at `index`, counted as
+    /// [`past_lookup`] counts them.
     fn sent_json(
         requests: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         index: usize,
     ) -> Value {
         let requests = requests.lock().unwrap();
-        serde_json::from_str(request_body(&requests[index])).expect("a JSON body")
+        let sent: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.lines().next() != Some(LIST_LINE))
+            .collect();
+        serde_json::from_str(request_body(sent[index])).expect("a JSON body")
     }
 
     /// The `surfaces` command of `fabric agent-stream <words>`.
@@ -1666,7 +1695,7 @@ mod tests {
             .await
             .expect("surfaces list");
 
-        assert_eq!(start_lines(&requests), ["GET /api/v1/pipes HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), [LIST_LINE]);
         assert!(sends_bearer(&requests.lock().unwrap()[0], ACCESS_TOKEN));
     }
 
@@ -2025,7 +2054,7 @@ mod tests {
                 .contains(&json!({"path": "name", "before": null, "after": "Sales"})),
             "a new surface lists each field from absent: {created}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE], "a dry run reads once and sends no PUT");
+        assert_eq!(past_lookup(&requests), [GET_LINE], "a dry run reads once and sends no PUT");
     }
 
     #[tokio::test]
@@ -2037,7 +2066,7 @@ mod tests {
             .expect("surfaces update");
 
         assert_eq!(printed.as_deref(), Some("Changes:\n  name: \"Sales\" -> \"Renamed\"\nUpdated surface 's-1'"));
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let sent = sent_json(&requests, 2);
         let mut expected: Value = serde_json::from_str(STORED).unwrap();
         expected["name"] = json!("Renamed");
@@ -2059,7 +2088,7 @@ mod tests {
             serde_json::from_str::<Value>(READ_BACK).unwrap(),
             "the read-back copy, not the PUT answer"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2076,7 +2105,7 @@ mod tests {
                 .contains("surface 's-1' was saved, but reading it back failed"),
             "{error}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2089,7 +2118,7 @@ mod tests {
 
         let text = format!("{error:#}");
         assert!(text.starts_with(MAY_HAVE_BEEN_SAVED), "{text}");
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
     }
 
     #[tokio::test]
@@ -2103,7 +2132,7 @@ mod tests {
 
         let text = format!("{error:#}");
         assert!(text.starts_with(MAY_HAVE_BEEN_SAVED), "{text}");
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
     }
 
     #[tokio::test]
@@ -2119,7 +2148,7 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.starts_with(ANSWER_UNREADABLE), "{text}");
         assert!(!text.contains("gave no answer"), "{text}");
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
     }
 
     #[tokio::test]
@@ -2159,7 +2188,7 @@ mod tests {
                 .contains("was saved by someone else after it was read"),
             "{error}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2171,7 +2200,7 @@ mod tests {
             .expect_err("the surface was deleted after the first read");
 
         assert_eq!(error.to_string(), "surface 's-1' is deleted, so it can't be changed");
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2189,7 +2218,7 @@ mod tests {
                 .contains("changed since you read it"),
             "{error}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2201,7 +2230,7 @@ mod tests {
             .expect_err("a deleted surface can't change");
 
         assert_eq!(error.to_string(), "surface 's-1' is deleted, so it can't be changed");
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2219,7 +2248,7 @@ mod tests {
             .await
             .expect("surfaces update --file");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let sent = sent_json(&requests, 2);
         let mut expected: Value = serde_json::from_str(STORED).unwrap();
         expected["name"] = json!("Renamed");
@@ -2303,7 +2332,7 @@ mod tests {
                 "{words:?}: {error}"
             );
         }
-        assert_eq!(start_lines(&requests), [GET_LINE; 6], "each reads once and sends no PUT");
+        assert_eq!(past_lookup(&requests), [GET_LINE; 6], "each reads once and sends no PUT");
     }
 
     #[tokio::test]
@@ -2321,7 +2350,7 @@ mod tests {
                 "{value}: {error}"
             );
         }
-        assert_eq!(start_lines(&requests), [GET_LINE; 4], "each reads once and sends no PUT");
+        assert_eq!(past_lookup(&requests), [GET_LINE; 4], "each reads once and sends no PUT");
     }
 
     #[tokio::test]
@@ -2363,7 +2392,7 @@ mod tests {
             .await
             .expect("the stored type is kept");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["pipe_type"]["type"], "mcp");
     }
 
@@ -2400,7 +2429,7 @@ mod tests {
             .await
             .expect("surfaces get");
 
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2421,7 +2450,7 @@ mod tests {
                 "{words:?}"
             );
         }
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2462,7 +2491,7 @@ mod tests {
             .await
             .expect("--set status=disabled");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["status"], "disabled");
     }
 
@@ -2482,7 +2511,7 @@ mod tests {
             printed.as_deref(),
             Some(format!("Changes:\n  judge.enabled: true -> false\n{DRY_RUN_UPDATE_NOTE}").as_str())
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2496,7 +2525,7 @@ mod tests {
             .await
             .expect("a dry run of --file");
 
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[test]
@@ -2524,7 +2553,7 @@ mod tests {
             "`judeg` is not a surface field Agent Stream knows, and it would drop it without an error; did you mean \
              `judge`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2540,7 +2569,7 @@ mod tests {
             "`judge.strictnes` is not in the surface as read; pass --allow-new-field to add it as a new field; did \
              you mean `judge.strictness`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2556,7 +2585,7 @@ mod tests {
             "`judge.llm.modle` is not in the surface as read; pass --allow-new-field to add it as a new field; did \
              you mean `judge.llm.model`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2570,7 +2599,7 @@ mod tests {
         .await
         .expect("the new field is allowed");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["judge"]["confidence_threshold"], 0.8);
     }
 
@@ -2598,7 +2627,7 @@ mod tests {
             absent_parent.to_string(),
             "`rate_limit.requests_per_minute` is not in the surface as read, so --unset has nothing to remove"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2609,7 +2638,7 @@ mod tests {
             .await
             .expect("rate_limit is a known field the surface does not have yet");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
     }
 
     #[tokio::test]
@@ -2627,7 +2656,7 @@ mod tests {
             .await
             .expect("the same field in --file");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["shadow_mode"], true);
         assert_eq!(sent_json(&requests, 5)["shadow_mode"], true);
     }
@@ -2648,7 +2677,7 @@ mod tests {
             "`rate_limt` is not a surface field Agent Stream knows, and it would drop it without an error; did you \
              mean `rate_limit`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2670,7 +2699,7 @@ mod tests {
             "`judge.llm.modle` in --file is not in the surface as read; pass --allow-new-field to keep it as a new \
              field; did you mean `judge.llm.model`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 3)["judge"]["llm"]["modle"], "m-2");
     }
 
@@ -2712,7 +2741,7 @@ mod tests {
                 .contains("`fabric agent-stream surfaces delete s-1`"),
             "{error}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
@@ -2729,7 +2758,7 @@ mod tests {
 
         assert_eq!(table, None, "table mode prints nothing on standard output");
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), serde_json::from_str::<Value>(STORED).unwrap());
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -2741,27 +2770,68 @@ mod tests {
             .await
             .expect("surfaces delete");
 
-        assert_eq!(start_lines(&requests), ["DELETE /api/v1/pipes/s-1 HTTP/1.1"]);
+        assert_eq!(past_lookup(&requests), ["DELETE /api/v1/pipes/s-1 HTTP/1.1"]);
     }
 
     #[tokio::test]
-    async fn get_update_and_delete_refuse_a_bad_id_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+    async fn a_reference_no_surface_has_that_breaks_the_id_rules_is_never_sent_in_a_path() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
 
         for words in [
             vec!["surfaces", "get", "../access-tokens"],
             vec!["surfaces", "update", "s.1", "--set", "name=x"],
             vec!["surfaces", "delete", "s 1", "--yes"],
+            vec!["surfaces", "features", "s 1"],
+            vec!["surfaces", "budget", "../access-tokens"],
+        ] {
+            let error = run_surfaces(&host, &words)
+                .await
+                .expect_err("no surface has that ID or name");
+            assert!(error.to_string().starts_with("no surface has the ID or name"), "{words:?}: {error}");
+        }
+        assert_eq!(start_lines(&requests), [LIST_LINE; 5]);
+    }
+
+    #[tokio::test]
+    async fn get_update_delete_features_and_budget_take_a_surface_name() {
+        let named = r#"[{"id":"s-1","name":"Sales bot","pipe_type":{"type":"webhook"},"status":"enabled"}]"#;
+        let budget = ("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", "{}");
+        let keys = ("GET /api/v1/api-keys/s-1", "HTTP/1.1 200 OK", "[]");
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/pipes", "HTTP/1.1 200 OK", named),
+            GET_STORED,
+            PUT_SAVED,
+            DELETE_OK,
+            budget,
+            keys,
+        ])
+        .await;
+
+        for words in [
+            vec!["surfaces", "get", "Sales bot"],
+            vec!["surfaces", "update", "Sales bot", "--set", "name=Renamed", "--dry-run"],
+            vec!["surfaces", "features", "Sales bot"],
+            vec!["surfaces", "budget", "Sales bot"],
+            vec!["surfaces", "delete", "Sales bot", "--yes"],
         ] {
             run_surfaces(&host, &words)
                 .await
-                .expect_err("the id breaks Agent Stream's rules");
+                .unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
         }
-        assert!(
-            requests
-                .lock()
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            start_lines(&requests),
+            [
+                LIST_LINE,
+                GET_LINE,
+                LIST_LINE,
+                GET_LINE,
+                LIST_LINE,
+                GET_LINE,
+                LIST_LINE,
+                "GET /api/v1/pipes/s-1/budget HTTP/1.1",
+                LIST_LINE,
+                DELETE_LINE,
+            ]
         );
     }
 
@@ -2854,12 +2924,12 @@ mod tests {
                 [format!("Delete surface 'Sales' (s-1) on {host} and {what}, usage metrics, and drift data?")]
             );
             assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not deleted."]);
-            assert_eq!(start_lines(&requests), [GET_LINE, KEYS_LINE]);
+            assert_eq!(past_lookup(&requests), [GET_LINE, KEYS_LINE]);
         }
     }
 
     #[tokio::test]
-    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading() {
+    async fn a_confirmed_delete_is_sent_and_yes_sends_it_without_asking_or_reading_the_surface() {
         let keys = ("GET /api/v1/api-keys/s-1", "HTTP/1.1 200 OK", "[]");
         let mut prompter = ScriptedPrompter::answering(true);
         let (result, requests, _) =
@@ -2867,7 +2937,7 @@ mod tests {
                 .await;
         result.expect("the delete is confirmed");
         assert_eq!(prompter.questions.len(), 1);
-        assert_eq!(start_lines(&requests), [GET_LINE, KEYS_LINE, DELETE_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, KEYS_LINE, DELETE_LINE]);
 
         let mut prompter = ScriptedPrompter::answering(false);
         let (result, requests, _) = run_surfaces_answering(
@@ -2878,7 +2948,7 @@ mod tests {
         .await;
         result.expect("--yes deletes");
         assert!(prompter.questions.is_empty());
-        assert_eq!(start_lines(&requests), [DELETE_LINE]);
+        assert_eq!(start_lines(&requests), [LIST_LINE, DELETE_LINE]);
     }
 
     #[tokio::test]

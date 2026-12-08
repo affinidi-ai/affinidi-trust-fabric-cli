@@ -837,11 +837,12 @@ fn stream_only_deletes_without_yes_and_with_a_typed_host_and_no_terminal_send_no
 #[cfg(feature = "agent-stream")]
 #[test]
 fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
-    for (words, route) in [
-        (&["surfaces", "delete", "s-1", "--yes"][..], "DELETE /api/v1/pipes/s-1"),
-        (&["members", "delete", "m-1", "-y"], "DELETE /api/v1/members/m-1"),
-        (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1"),
-        (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter"),
+    // `surfaces delete` lists the surfaces first, to take a name as well as an ID.
+    for (words, route, looked_up) in [
+        (&["surfaces", "delete", "s-1", "--yes"][..], "DELETE /api/v1/pipes/s-1", Some("GET /api/v1/pipes")),
+        (&["members", "delete", "m-1", "-y"], "DELETE /api/v1/members/m-1", None),
+        (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1", None),
+        (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter", None),
     ] {
         let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", "")]);
 
@@ -854,7 +855,11 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
                 .filter(|line| !line.contains("/api/v1/version") && !line.contains("/api/v1/permissions"))
                 .cloned()
                 .collect::<Vec<_>>(),
-            [format!("{route} HTTP/1.1")],
+            looked_up
+                .into_iter()
+                .chain([route])
+                .map(|start| format!("{start} HTTP/1.1"))
+                .collect::<Vec<_>>(),
             "{words:?}"
         );
     }
@@ -2509,7 +2514,7 @@ fn surfaces_features_of_a_surface_shows_each_set_feature_and_its_remove_command(
             "usage-limits  usage_limits  1 item  -         fabric agent-stream surfaces remove-feature s-1 usage-limits (--item <id> | --all)",
         ]
     );
-    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes/s-1 HTTP/1.1"]);
+    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/pipes/s-1 HTTP/1.1"]);
 }
 
 #[cfg(feature = "agent-stream")]
@@ -2525,7 +2530,7 @@ fn surfaces_budget_prints_the_spend_as_a_table_or_as_json() {
             .collect::<Vec<_>>(),
         ["MONTH    SPENT   LIMIT    USED   REMAINING  EXCEEDED", "2026-11  $12.50  $100.00  12.5%  $87.50     no"]
     );
-    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes/s-1/budget HTTP/1.1"]);
+    assert_eq!(requests, [PROBE_REQUEST, "GET /api/v1/pipes HTTP/1.1", "GET /api/v1/pipes/s-1/budget HTTP/1.1"]);
     assert!(json.status.success(), "{}", stderr(&json));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stdout(&json)).expect("JSON"),

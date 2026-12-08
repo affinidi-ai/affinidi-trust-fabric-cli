@@ -1813,32 +1813,6 @@ mod tests {
         assert!(shown.contains("accept the required Terms and Conditions"), "{shown}");
     }
 
-    #[tokio::test]
-    async fn budget_and_features_refuse_a_bad_id_before_any_connection() {
-        for words in [["surfaces", "budget", "../access-tokens"], ["surfaces", "features", "s 1"]] {
-            let error = run_stream(&words, Config::default(), &UnusedKeyring)
-                .await
-                .expect_err("the id breaks Agent Stream's rules");
-            assert!(
-                error
-                    .to_string()
-                    .starts_with("a surface id"),
-                "{words:?}: {error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn budget_refuses_a_bad_id_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![GET_BUDGET]).await;
-
-        run_surfaces(&host, &["surfaces", "budget", "../access-tokens"])
-            .await
-            .expect_err("the id breaks Agent Stream's rules");
-
-        assert!(start_lines(&requests).is_empty());
-    }
-
     #[test]
     fn adding_the_first_item_of_a_list_turns_on_its_switch() {
         let feature = lookup("usage-alerts").unwrap();
