@@ -207,7 +207,10 @@ enum AgentStreamCommand {
     /// Manage surfaces.
     ///
     /// Agent Stream's API calls a surface a pipe and serves surfaces at
-    /// `/v1/pipes`.
+    /// `/v1/pipes`, so reading surfaces needs the `pipes.view` permission,
+    /// creating and changing them `pipes.edit`, and deleting them
+    /// `pipes.delete`. The `surfaces.view` and `surfaces.edit` scopes do not
+    /// cover them. `surfaces budget` needs `metrics.view`.
     Surfaces {
         #[command(subcommand)]
         command: surfaces::SurfaceCommand,

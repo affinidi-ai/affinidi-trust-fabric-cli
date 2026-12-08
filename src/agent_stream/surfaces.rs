@@ -17,7 +17,10 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
+    client::{
+        GatewayClient, is_unexplained_agent_stream_forbidden, pretty_json_for_terminal, response_status,
+        sanitize_for_terminal, sanitize_whole,
+    },
     commands::{
         AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
         print_outcome, read_json, refuse_without_terminal, rfc3339_utc, unix_now,
@@ -587,7 +590,37 @@ pub async fn run(
     if let SurfaceCommand::Delete { id, yes } = &command {
         refuse_without_terminal("delete", id, *yes)?;
     }
-    run_with(command, output, connect, &mut AtTheTerminal).await
+    let needs = permissions_needed(&command);
+    run_with(command, output, connect, &mut AtTheTerminal)
+        .await
+        .map_err(|error| match needs {
+            Some(needs) if is_unexplained_agent_stream_forbidden(&error) => error.context(needs),
+            _ => error,
+        })
+}
+
+/// What a 403 from Agent Stream with no reason of its own means for
+/// `command`: the `pipes.*` permissions its routes check, which the
+/// `surfaces.*` scope names suggest but do not grant. `budget` names its own,
+/// and the commands that send nothing need none.
+fn permissions_needed(command: &SurfaceCommand) -> Option<&'static str> {
+    match command {
+        SurfaceCommand::List | SurfaceCommand::Get { .. } | SurfaceCommand::Features { id: Some(_) } => {
+            Some("reading surfaces needs the `pipes.view` permission (`surfaces.view` does not cover them)")
+        }
+        SurfaceCommand::Create(args) if !args.dry_run => {
+            Some("creating a surface needs the `pipes.edit` permission (`surfaces.edit` does not cover it)")
+        }
+        SurfaceCommand::Update(_) | SurfaceCommand::AddFeature(_) | SurfaceCommand::RemoveFeature(_) => Some(
+            "changing a surface needs the `pipes.view` permission to read it and `pipes.edit` to save it \
+             (`surfaces.view` and `surfaces.edit` do not cover them)",
+        ),
+        SurfaceCommand::Delete { .. } => Some(
+            "deleting a surface needs the `pipes.delete` permission, and `pipes.view` to look it up \
+             (`surfaces.*` scopes do not cover them)",
+        ),
+        SurfaceCommand::Create(_) | SurfaceCommand::Features { id: None } | SurfaceCommand::Budget { .. } => None,
+    }
 }
 
 /// [`run`], with the confirmation of a `delete` answered by `prompter`.
@@ -1955,16 +1988,8 @@ mod tests {
     #[test]
     fn create_type_sets_the_pipe_type_agent_stream_keeps() {
         for (kind, pipe_type) in [("llm", "llm"), ("ide", "ide_catalog")] {
-            let words = [
-                "surfaces",
-                "create",
-                "--name",
-                "Sales",
-                "--type",
-                kind,
-                "--set",
-                "pipe_type.config={\"members\":[]}",
-            ];
+            let words =
+                ["surfaces", "create", "--name", "Sales", "--type", kind, "--set", "pipe_type.config={\"members\":[]}"];
 
             let printed: Value = serde_json::from_str(&printed_create_preview(&words, Output::Table)).expect("JSON");
 
@@ -2775,7 +2800,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_reference_no_surface_has_that_breaks_the_id_rules_is_never_sent_in_a_path() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
+        let (host, requests) =
+            scripted_agent_stream(vec![GET_STORED, ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
 
         for words in [
             vec!["surfaces", "get", "../access-tokens"],
@@ -2787,7 +2813,12 @@ mod tests {
             let error = run_surfaces(&host, &words)
                 .await
                 .expect_err("no surface has that ID or name");
-            assert!(error.to_string().starts_with("no surface has the ID or name"), "{words:?}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("no surface has the ID or name"),
+                "{words:?}: {error}"
+            );
         }
         assert_eq!(start_lines(&requests), [LIST_LINE; 5]);
     }
@@ -2833,6 +2864,48 @@ mod tests {
                 DELETE_LINE,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_403_with_no_reason_names_the_pipes_permission_the_command_needs() {
+        let forbidden = |start: &'static str| -> Route { (start, "HTTP/1.1 403 Forbidden", "") };
+        for (words, routes, needs) in [
+            (
+                vec!["surfaces", "list"],
+                vec![forbidden("GET /api/v1/pipes")],
+                "reading surfaces needs the `pipes.view` permission",
+            ),
+            (
+                vec!["surfaces", "get", "s-1"],
+                vec![forbidden("GET /api/v1/pipes"), forbidden("GET /api/v1/pipes/s-1")],
+                "reading surfaces needs the `pipes.view` permission",
+            ),
+            (
+                vec!["surfaces", "create", "--name", "Sales", "--type", "llm"],
+                vec![forbidden("POST /api/v1/pipes")],
+                "creating a surface needs the `pipes.edit` permission",
+            ),
+            (
+                vec!["surfaces", "update", "s-1", "--set", "name=Renamed"],
+                vec![GET_STORED, forbidden("PUT /api/v1/pipes/s-1")],
+                "changing a surface needs the `pipes.view` permission to read it and `pipes.edit` to save it",
+            ),
+            (
+                vec!["surfaces", "delete", "s-1", "--yes"],
+                vec![forbidden("DELETE /api/v1/pipes/s-1")],
+                "deleting a surface needs the `pipes.delete` permission",
+            ),
+        ] {
+            let (host, _) = scripted_agent_stream(routes).await;
+
+            let error = run_surfaces(&host, &words)
+                .await
+                .expect_err("Agent Stream refused");
+
+            let shown = format!("{error:#}");
+            assert!(shown.starts_with(needs), "{words:?}: {shown}");
+            assert!(shown.contains("Agent Stream answered 403 Forbidden"), "{words:?}: {shown}");
+        }
     }
 
     #[test]
