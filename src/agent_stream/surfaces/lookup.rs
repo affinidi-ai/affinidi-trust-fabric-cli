@@ -2,13 +2,13 @@
 //! get`, `update`, `delete`, `features`, `add-feature`, `remove-feature`, and
 //! `budget` take either.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
 use super::{SURFACES_PATH, check_id, surface_path};
 use crate::{
-    client::{GatewayClient, response_status},
+    client::{GatewayClient, response_status, status_error},
     tables,
 };
 
@@ -22,15 +22,19 @@ use crate::{
 /// opens, and an unknown one gets an error that points to `surfaces list`
 /// instead of Agent Stream's "Pipe not found".
 ///
-/// When Agent Stream refuses the list with a 403, for example because the
-/// token lacks `pipes.view`, any reference that `check_id` accepts is used as
-/// typed, since an ID needs no list. Agent Stream surface IDs are any letters,
-/// digits, `-`, and `_` up to 128 characters, not UUIDs, so an ID can't be
-/// told apart from a one-word name: with a 403, a one-word name such as
-/// `Sales` is sent as an ID, and Agent Stream's answer to that request is
-/// what the user sees. Any other reference is refused with a hint to pass the
-/// surface's ID, since only the list can turn a name into an ID. Any other
-/// failed list read, and a list that is not a JSON array, are refused.
+/// When the list can't be read (a 403 because the token lacks `pipes.view`,
+/// any other failed answer, or a list that is not a JSON array), any
+/// reference that `check_id` accepts is used as typed, since an ID needs no
+/// list. So a surface that breaks the list, for example one that no longer
+/// reads back, can still be opened and deleted by its ID. Agent Stream
+/// surface IDs are any letters, digits, `-`, and `_` up to 128 characters,
+/// not UUIDs, so an ID can't be told apart from a one-word name: in that
+/// case a one-word name such as `Sales` is sent as an ID, and Agent Stream's
+/// answer to that request is what the user sees. Any other reference is
+/// refused, since only the list can turn a name into an ID: after a 403 with
+/// a hint to pass the surface's ID, otherwise with the list's own error.
+/// Errors from an Agent Stream answer keep its HTTP status, so `-o json`
+/// prints it under `status`.
 pub(super) async fn surface_id(
     client: &GatewayClient,
     reference: &str,
@@ -45,23 +49,28 @@ pub(super) async fn surface_id(
     {
         Ok(listed) => listed,
         Err(error) => {
-            let forbidden = response_status(&error) == Some(StatusCode::FORBIDDEN);
-            if forbidden && check_id(reference).is_ok() {
+            if check_id(reference).is_ok() {
                 return Ok(reference.to_owned());
             }
             let error = error.context(format!("list surfaces to find '{shown}'"));
-            if forbidden {
-                bail!(
-                    "{error:#}; if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's ID \
-                     instead"
-                );
+            if response_status(&error) == Some(StatusCode::FORBIDDEN) {
+                return Err(status_error(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "{error:#}; if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's \
+                         ID instead"
+                    ),
+                ));
             }
             return Err(error);
         }
     };
-    let surfaces = listed
-        .as_array()
-        .context("Agent Stream's surface list is not a JSON array")?;
+    let Some(surfaces) = listed.as_array() else {
+        if check_id(reference).is_ok() {
+            return Ok(reference.to_owned());
+        }
+        bail!("Agent Stream's surface list is not a JSON array");
+    };
     if surfaces
         .iter()
         .any(|surface| text(surface, "id") == Some(reference))
@@ -124,7 +133,9 @@ async fn by_id_as_typed(
         .await
     {
         Ok(_) => Ok(reference.to_owned()),
-        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => bail!(not_found()),
+        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => {
+            Err(status_error(StatusCode::NOT_FOUND, not_found()))
+        }
         Err(error) => Err(error),
     }
 }
@@ -222,10 +233,10 @@ mod tests {
         )
         .await;
 
+        let error = error.expect_err("unknown");
+        assert_eq!(response_status(&error), Some(StatusCode::NOT_FOUND));
         assert_eq!(
-            error
-                .expect_err("unknown")
-                .to_string(),
+            format!("{error:#}"),
             "surface not found: no surface has the ID or name 'nope-d2'; run `fabric agent-stream surfaces list` to see \
              them"
         );
@@ -255,7 +266,9 @@ mod tests {
     async fn a_name_the_token_may_not_look_up_says_to_pass_the_id() {
         let (error, _) = resolved(vec![(LIST, "HTTP/1.1 403 Forbidden", "")], "Support bot").await;
 
-        let error = format!("{:#}", error.expect_err("names need the list"));
+        let error = error.expect_err("names need the list");
+        assert_eq!(response_status(&error), Some(StatusCode::FORBIDDEN));
+        let error = format!("{error:#}");
         assert!(error.starts_with("list surfaces to find 'Support bot'"), "{error}");
         assert!(
             error.ends_with(
@@ -309,17 +322,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_list_that_fails_other_than_with_a_403_is_refused_even_for_an_id() {
-        let (error, sent) = resolved(vec![(LIST, "HTTP/1.1 500 Internal Server Error", "")], "s-1").await;
+    async fn a_list_that_fails_still_takes_an_id() {
+        let (id, sent) = resolved(vec![(LIST, "HTTP/1.1 500 Internal Server Error", "")], "s-broken").await;
 
-        let error = format!("{:#}", error.expect_err("only a 403 falls back"));
-        assert!(error.starts_with("list surfaces to find 's-1'"), "{error}");
+        assert_eq!(id.expect("an id needs no list"), "s-broken");
         assert_eq!(sent, [LIST_LINE]);
     }
 
     #[tokio::test]
-    async fn a_list_that_is_not_an_array_is_refused() {
-        let (error, _) = resolved(vec![(LIST, "HTTP/1.1 200 OK", "{}")], "s-1").await;
+    async fn a_name_is_refused_with_the_list_error_and_its_status_when_the_list_fails() {
+        let (error, _) = resolved(vec![(LIST, "HTTP/1.1 500 Internal Server Error", "")], "Support bot").await;
+
+        let error = error.expect_err("names need the list");
+        assert!(format!("{error:#}").starts_with("list surfaces to find 'Support bot'"), "{error:#}");
+        assert_eq!(response_status(&error), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_not_an_array_still_takes_an_id() {
+        let (id, _) = resolved(vec![(LIST, "HTTP/1.1 200 OK", "{}")], "s-1").await;
+
+        assert_eq!(id.expect("an id needs no list"), "s-1");
+    }
+
+    #[tokio::test]
+    async fn a_name_is_refused_when_the_list_is_not_an_array() {
+        let (error, _) = resolved(vec![(LIST, "HTTP/1.1 200 OK", "{}")], "Support bot").await;
 
         assert_eq!(
             error
