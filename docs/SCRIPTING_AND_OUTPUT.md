@@ -69,6 +69,24 @@ Good to know:
 - A call whose response is a JSON array prints a `NAME  ID  DESCRIPTION` table. Any other response prints as formatted JSON.
 - The `api` table never cuts a value.
 
+### On Agent Stream
+
+`fabric agent-stream api` works the same way, with the current Agent Stream connection's token:
+
+```sh
+fabric agent-stream api get /v1/version
+fabric agent-stream api get /v1/policy-definitions
+echo '{"provider_type": "oauth2_client_credentials", "token_endpoint": "https://oauth2.googleapis.com/token"}' \
+  | fabric agent-stream api post /v1/credential-providers/validate --file -
+```
+
+Good to know:
+
+- Write paths without `/api`, which the CLI adds, so `/v1/pipes` goes to `/api/v1/pipes`.
+- Responses print as Agent Stream sent them, so `api get` shows values that the dedicated commands mask.
+- A body that still carries a masked placeholder is refused before it is sent. That covers `<hidden; pass --reveal to show>` and the placeholder `integrations get` puts in place of a credential, `<hidden; put the real value back before sending>`.
+- Some Agent Stream actions have no dedicated command on purpose, such as testing or triggering an integration, which send real messages. The [configuration guide](agent-stream/CONFIGURATION.md#test-or-trigger-an-integration) lists the `api` calls.
+
 ## Manage other resources
 
 ```sh
@@ -89,7 +107,9 @@ Several resources share the same five commands:
 `--file -` reads the document from standard input. The ID is sent as given: these commands don't look up names, except `certificates`, which also accepts a certificate's name.
 
 > [!CAUTION]
-> `delete` runs as soon as the command runs. There is no confirmation prompt and no `--yes` flag.
+> On Agent Gateway, `delete` runs as soon as the command runs. There is no confirmation prompt and no `--yes` flag.
+
+On Agent Stream, these groups have their own guides, and every `delete` asks first. Pass `--yes` (or `-y`) to skip the question in a script. Without a terminal and without `--yes`, the command refuses and sends nothing. See [Agent Stream connections](agent-stream/CONNECTIONS.md), [secrets and credentials](agent-stream/SECRETS_AND_CREDENTIALS.md), [identity and access](agent-stream/IDENTITY_AND_ACCESS.md), and [configuration](agent-stream/CONFIGURATION.md).
 
 `update` sends the document as an HTTP `PUT`. What happens to fields the document leaves out depends on the resource:
 

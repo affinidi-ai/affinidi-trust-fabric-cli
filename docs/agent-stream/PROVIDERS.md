@@ -69,6 +69,8 @@ fabric agent-stream providers create --id acme-llm --name "Acme LLM" \
 fabric agent-stream providers create --file provider.json --dry-run
 ```
 
+`https://llm.acme.example` stands for your provider's real address. Agent Stream refuses a base URL that doesn't resolve to a public address, so this example host is refused as written.
+
 | Flag | Meaning |
 | --- | --- |
 | `--id` | The provider's id, its `enum_value`: letters, digits, `-`, and `_`, up to 128 characters. A surface names the provider by it. Required with flags |

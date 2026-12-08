@@ -117,7 +117,7 @@ printf 'X-API-Key: %s\n' "$QUICKSTART_KEY" | curl https://stream.example.com/llm
 fabric agent-stream audit list --category policy_decision --scope pipe --limit 1
 ```
 
-The newest event is the policy's decision on the request: `allow`, with the surface and the policy. An event never holds the request body, headers, or credentials. `fabric agent-stream audit list --help` lists the other filters.
+The newest event is the policy's decision on the request: the table shows the surface and `allow`. Add `--output json` to see the policy that decided it, in `policy_definition_id` and `policy_name`. An event never holds the request body, headers, or credentials. `fabric agent-stream audit list --help` lists the other filters.
 
 ## Clean up
 

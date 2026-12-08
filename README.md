@@ -45,16 +45,22 @@ On Agent Gateway:
 | Trust and connectivity | `issuers`, `authorities`, `trust-registries`, `mediators`, `connections`, `connection-points`, `mcp-proxies`, `a2a-proxies`, `sts-clients`, `credential-providers`, `integrations` | [Manage other resources](docs/SCRIPTING_AND_OUTPUT.md#manage-other-resources) |
 | Anything else | `api`, `shell` | [Scripting and output](docs/SCRIPTING_AND_OUTPUT.md), [Interactive shell](docs/INTERACTIVE_SHELL.md) |
 
-On Agent Stream, `fabric agent-stream --help` lists every command group. These have a guide:
+On Agent Stream, `fabric agent-stream --help` lists every command group, and each one has a guide:
 
 | Area | Command groups | Guide |
 | --- | --- | --- |
 | Sign-in and tokens | `login`, `logout`, `config`, `whoami`, `tokens` | [Authentication](docs/AUTHENTICATION.md#agent-stream) |
-| Surfaces and their features | `surfaces` | [Surface features](docs/agent-stream/SURFACE_FEATURES.md) |
+| Surfaces and their features | `surfaces` | [Surfaces](docs/agent-stream/SURFACES.md), [Surface features](docs/agent-stream/SURFACE_FEATURES.md) |
 | LLM providers | `providers` | [LLM providers](docs/agent-stream/PROVIDERS.md) |
 | Prompt templates | `prompts` | [Prompt templates](docs/agent-stream/PROMPTS.md) |
 | Members and teams | `members`, `teams` | [Members and teams](docs/agent-stream/TEAMS.md) |
 | Governance and drift | `governance`, `drift` | [Governance and drift](docs/agent-stream/GOVERNANCE_AND_DRIFT.md) |
+| Identity and access | `users`, `identities`, `api-keys`, `tenant-ownership`, `jwt-verification-strategies`, `policies` | [Identity and access](docs/agent-stream/IDENTITY_AND_ACCESS.md) |
+| Secrets and credentials | `secrets`, `certificates`, `credential-providers`, `delegation-vault` | [Secrets and credentials](docs/agent-stream/SECRETS_AND_CREDENTIALS.md) |
+| Connections | `connections`, `mediators`, `connection-points` | [Connections](docs/agent-stream/CONNECTIONS.md) |
+| Configuration | `settings`, `user-settings`, `terms`, `notifications`, `integrations` | [Configuration](docs/agent-stream/CONFIGURATION.md) |
+| Observability | `audit`, `metrics`, `logs` | [Observability](docs/agent-stream/OBSERVABILITY.md) |
+| Anything else | `api`, `shell` | [Scripting and output](docs/SCRIPTING_AND_OUTPUT.md#on-agent-stream), [Interactive shell](docs/INTERACTIVE_SHELL.md#agent-stream) |
 
 ## What it looks like
 

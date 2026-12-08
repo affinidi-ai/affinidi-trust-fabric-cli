@@ -1,6 +1,6 @@
 # Interactive shell
 
-The interactive shell runs Agent Gateway commands without retyping the `fabric agent-gateway` prefix.
+The interactive shell runs Agent Gateway or Agent Stream commands without retyping the `fabric agent-gateway` or `fabric agent-stream` prefix.
 
 ## On this page
 
@@ -9,6 +9,7 @@ The interactive shell runs Agent Gateway commands without retyping the `fabric a
 | [Open the shell](#open-the-shell) | Starting and leaving the shell |
 | [Set defaults for the session](#set-defaults-for-the-session) | Using one connection or output format for every command |
 | [Keys and editing](#keys-and-editing) | History, quoting, and keyboard shortcuts |
+| [Agent Stream](#agent-stream) | The same shell for `fabric agent-stream` commands |
 
 ## Open the shell
 
@@ -46,7 +47,29 @@ You can still override a default on a single command.
 | Ctrl-C | Cancels the current line |
 | Ctrl-D | Exits the shell |
 
+## Agent Stream
+
+Agent Stream has the same shell, for commands without the `fabric agent-stream` prefix. It comes with the default build, and a `--no-default-features` build has no `fabric agent-stream`:
+
+```text
+$ fabric agent-stream --output json shell
+Fabric Agent Stream interactive shell. Type `help` for commands; `exit` or `quit` to leave.
+fabric agent-stream> connections list
+fabric agent-stream> connections list --output table
+fabric agent-stream> policies get block-pii
+fabric agent-stream> quit
+```
+
+It works like the Agent Gateway shell above: global options given at the start become defaults, a single command can override them, and a failed command prints its error while the shell keeps running.
+
+Good to know:
+
+- `exit`, `quit`, or Ctrl-D leaves the shell. Ctrl-C clears the current line.
+- History lasts for the session only, and skips any line that types a value for `--token`, `--pat`, `--value`, or `--password`.
+- `fabric agent-stream` with no command prints its help. It doesn't open the shell.
+
 ## Related
 
 - [Authentication](AUTHENTICATION.md): saved connections
 - [Scripting and output](SCRIPTING_AND_OUTPUT.md): output formats
+- [Agent Stream quickstart](agent-stream/QUICKSTART.md): the first Agent Stream commands to try in the shell
