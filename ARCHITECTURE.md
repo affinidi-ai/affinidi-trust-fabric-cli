@@ -307,7 +307,11 @@ real run and `ScriptedPrompter` in tests, and `refuse_before_connecting` refuses
 no terminal before anything is sent. The `secrets delete`, `users delete`, `identities
 deactivate`, and `identities transfer` questions read the name from the list rather than
 the entity's own route, which answers with the secret's value or the identity's key pair,
-or, for a user, sends a `user.accessed` integration event. A `secrets delete` that asked
+or, for a user, sends a `user.accessed` integration event. Before a `secrets delete`
+asks, `agent_stream/secret_usage.rs` reads `/v1/pipes` once and names the surfaces whose
+key or header reference fields hold the secret's `id` or `secret_id`, taking both from the
+record the name lookup already read; when a list can't be read it prints a `warning:` that
+the check did not run. A `secrets delete` that asked
 deletes the id the question named, without looking it up again. `identities
 transfer` reads its document before asking, names its `new_controller` in the question,
 and sends that same document. Before asking, `revoke-user` counts the hash's grants

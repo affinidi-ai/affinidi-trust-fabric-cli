@@ -2808,27 +2808,33 @@ impl SharedCommand {
     }
 
     /// This command, with the secret of a `secrets delete` that asks first
-    /// given by the id [`resolve_id`] finds for the id, secret_id or name
+    /// given by the id [`resolve_entity`] finds for the id, secret_id or name
     /// typed, so the question names the secret that is deleted, and an unknown
-    /// or ambiguous reference is refused before anything is asked. Every other
-    /// command comes back as it is.
+    /// or ambiguous reference is refused before anything is asked. The secret's
+    /// record from the list comes back with it, so the check of which surfaces
+    /// use it reads no list of secrets again; it is `None` when the list could
+    /// not be read. Every other command comes back as it is, with `None`.
     async fn with_resolved_secret(
         self,
         client: &GatewayClient,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<Value>)> {
         match self {
             Self::Secrets {
                 command: SecretCommand::Delete { secret },
                 reveal,
                 ask_first: true,
-            } => Ok(Self::Secrets {
-                command: SecretCommand::Delete {
-                    secret: resolve_id(client, &SECRET_LOOKUP, &secret).await?,
-                },
-                reveal,
-                ask_first: true,
-            }),
-            command => Ok(command),
+            } => {
+                let resolved = resolve_entity(client, &SECRET_LOOKUP, &secret).await?;
+                Ok((
+                    Self::Secrets {
+                        command: SecretCommand::Delete { secret: resolved.id },
+                        reveal,
+                        ask_first: true,
+                    },
+                    resolved.entity,
+                ))
+            }
+            command => Ok((command, None)),
         }
     }
 
@@ -2883,7 +2889,7 @@ async fn run_shared_command(
     output: Output,
     prompter: &mut impl Prompter,
 ) -> Result<()> {
-    let command = command
+    let (command, secret_record) = command
         .with_resolved_certificate(client)
         .await?
         .with_resolved_secret(client)
@@ -2899,7 +2905,9 @@ async fn run_shared_command(
             ..
         } = &command
         {
-            for line in crate::agent_stream::secret_usage::lines_before_delete(client, secret).await {
+            for line in
+                crate::agent_stream::secret_usage::lines_before_delete(client, secret, secret_record.as_ref()).await
+            {
                 eprintln!("{line}");
             }
         }
@@ -10421,6 +10429,25 @@ async fn resolve_id(
     lookup: &Lookup,
     reference: &str,
 ) -> Result<String> {
+    resolve_entity(client, lookup, reference)
+        .await
+        .map(|resolved| resolved.id)
+}
+
+/// The id [`resolve_id`] finds, and the listed entity it found it in.
+struct Resolved {
+    id: String,
+    /// The entity as the list has it, or `None` when the list was refused
+    /// and the UUID typed was taken as it is.
+    entity: Option<Value>,
+}
+
+/// [`resolve_id`], keeping the listed entity the id belongs to.
+async fn resolve_entity(
+    client: &GatewayClient,
+    lookup: &Lookup,
+    reference: &str,
+) -> Result<Resolved> {
     let Lookup {
         base,
         noun,
@@ -10440,7 +10467,10 @@ async fn resolve_id(
         Err(error) => {
             let forbidden = response_status(&error) == Some(StatusCode::FORBIDDEN);
             if forbidden && is_uuid(reference) {
-                return Ok(reference.to_owned());
+                return Ok(Resolved {
+                    id: reference.to_owned(),
+                    entity: None,
+                });
             }
             let error = error.context(format!("list {noun}s to find '{shown}'"));
             // The gateway also answers a bare 403 for a resource-scope or tenant
@@ -10456,11 +10486,14 @@ async fn resolve_id(
     let entities = listed
         .as_array()
         .with_context(|| format!("{subject}'s {noun} list is not a JSON array"))?;
-    if entities
+    if let Some(entity) = entities
         .iter()
-        .any(|entity| string_field(entity, id_field) == Some(reference))
+        .find(|entity| string_field(entity, id_field) == Some(reference))
     {
-        return Ok(reference.to_owned());
+        return Ok(Resolved {
+            id: reference.to_owned(),
+            entity: Some(entity.clone()),
+        });
     }
     let mut matches: Vec<(&str, &Value)> = Vec::new();
     let mut without_id = 0;
@@ -10506,7 +10539,10 @@ async fn resolve_id(
                 product.command()
             )
         }
-        [(id, _)] => Ok((*id).to_owned()),
+        [(id, entity)] => Ok(Resolved {
+            id: (*id).to_owned(),
+            entity: Some((*entity).clone()),
+        }),
         _ => {
             let candidates = matches
                 .iter()

@@ -64,11 +64,13 @@ pub enum SecretCommand {
     ///
     /// The command asks for confirmation first unless you pass --yes, naming
     /// the secret the id, secret_id or name matches. Before it asks, it names
-    /// the surfaces whose settings hold the secret's secret_id, which stop
-    /// working once it is deleted. Only surfaces are checked: providers,
-    /// integrations, and metrics settings are not, and Agent Stream itself
-    /// does not check whether anything still refers to the secret. With
-    /// --yes nothing is checked or asked.
+    /// the surfaces the token can see that hold the secret's id or secret_id
+    /// in a key or header reference, which stop working once it is deleted,
+    /// or says that none does. When the surface list can't be read, a
+    /// warning says the check did not run. Only surfaces are checked:
+    /// providers, integrations, and metrics settings are not, and Agent
+    /// Stream itself does not check whether anything still refers to the
+    /// secret. With --yes nothing is checked or asked.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// The secret's id, secret_id or name. A secret_id or name matching more
@@ -384,7 +386,6 @@ mod tests {
             start_lines(&requests),
             [
                 "GET /api/v1/secrets HTTP/1.1",
-                "GET /api/v1/secrets HTTP/1.1",
                 "GET /api/v1/pipes HTTP/1.1",
                 "GET /api/v1/secrets HTTP/1.1"
             ]
@@ -403,13 +404,12 @@ mod tests {
             .expect("delete");
 
         assert!(prompter.aborted.is_empty(), "{:?}", prompter.aborted);
-        // One read to resolve the name, two to find the surfaces that use it,
-        // one to name it in the question, then the delete of the id the
-        // question named, with no lookup in between.
+        // One read to resolve the name, one to find the surfaces that use
+        // the secret it matched, one to name it in the question, then the
+        // delete of the id the question named, with no lookup in between.
         assert_eq!(
             start_lines(&requests),
             [
-                "GET /api/v1/secrets HTTP/1.1",
                 "GET /api/v1/secrets HTTP/1.1",
                 "GET /api/v1/pipes HTTP/1.1",
                 "GET /api/v1/secrets HTTP/1.1",

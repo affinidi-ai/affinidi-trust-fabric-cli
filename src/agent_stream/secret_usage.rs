@@ -7,76 +7,88 @@ use serde_json::Value;
 use super::surfaces::SURFACES_PATH;
 use crate::client::{GatewayClient, sanitize_whole};
 
-/// Where Agent Stream lists its secrets.
-const SECRETS_PATH: &str = "/v1/secrets";
-
-/// The line always shown, because only surfaces are searched.
-pub(crate) const NOT_CHECKED_NOTE: &str =
-    "note: only surfaces were checked; providers, integrations, and metrics settings that use this secret are not";
+/// The line shown after the surfaces that use the secret, because only the
+/// surfaces the token can list are searched.
+pub(crate) const NOT_CHECKED_NOTE: &str = "note: only surfaces this token can see were checked; providers, \
+                                           integrations, and metrics settings that use this secret are not";
 
 /// The most surfaces named before the rest are counted.
 const MOST_NAMED: usize = 20;
 
+/// The surface fields that hold a secret reference, at any depth, so the base
+/// surface and every variant count: the `api_key_secret` of a provider, an LLM
+/// target, a guardrail, a detector, or an embedder, the `engine_secret` of web
+/// search, and the `secret_id` of an upstream or target header. These are the
+/// fields Agent Stream's `secret_bindings` reads, in
+/// `src/identity/handlers/pipe_secret_bindings.rs`.
+const REFERENCE_FIELDS: [&str; 3] = ["api_key_secret", "engine_secret", "secret_id"];
+
 /// The standard error lines shown before `secrets delete` asks about the
-/// secret with the id `id`: a warning naming each surface whose settings
-/// hold the secret's `secret_id`, as the whole text or as a `$SECRET:`
-/// reference, then [`NOT_CHECKED_NOTE`]. When the secret list or the surface
-/// list can't be read, only the note is shown, so the question is still
-/// asked.
+/// secret with the id `id`, whose record in the secret list is `secret`.
+/// When some surface the token can list uses the secret, a warning names
+/// each one, then [`NOT_CHECKED_NOTE`] follows. When none does, one note
+/// says so and what was not checked. When the check can't run, because the
+/// secret list or the surface list could not be read, a warning says so, so
+/// the user never takes a failed check for a secret nothing uses. The
+/// question is asked in every case.
 pub(crate) async fn lines_before_delete(
     client: &GatewayClient,
     id: &str,
+    secret: Option<&Value>,
 ) -> Vec<String> {
-    let mut lines = match users(client, id).await {
-        Some((secret_id, surfaces)) if !surfaces.is_empty() => warning(&secret_id, &surfaces),
-        _ => Vec::new(),
+    let secret_id = secret
+        .and_then(|secret| text(secret, "secret_id"))
+        .filter(|secret_id| !secret_id.trim().is_empty());
+    let shown = sanitize_whole(secret_id.unwrap_or(id));
+    if secret.is_none() {
+        return vec![cannot_check(&shown, "the secret list could not be read")];
+    }
+    let surfaces = match client
+        .request(Method::GET, SURFACES_PATH, None)
+        .await
+    {
+        Ok(Value::Array(surfaces)) => surfaces,
+        Ok(_) => return vec![cannot_check(&shown, "Agent Stream's surface list is not a JSON array")],
+        Err(error) => return vec![cannot_check(&shown, &format!("{error:#}"))],
     };
+    let users: Vec<(String, String)> = surfaces
+        .iter()
+        .filter(|surface| uses(surface, id, secret_id))
+        .map(|surface| {
+            let surface_id = text(surface, "id").unwrap_or_default();
+            (
+                text(surface, "name")
+                    .unwrap_or(surface_id)
+                    .to_owned(),
+                surface_id.to_owned(),
+            )
+        })
+        .collect();
+    if users.is_empty() {
+        return vec![format!(
+            "note: no surface this token can see uses secret '{shown}'; providers, integrations, and metrics \
+             settings are not checked"
+        )];
+    }
+    let mut lines = warning(&shown, &users);
     lines.push(NOT_CHECKED_NOTE.to_owned());
     lines
 }
 
-/// The `secret_id` of the secret `id` and the `(name, id)` of every surface
-/// that uses it, or `None` when either list can't be read or the secret is
-/// not in its list.
-async fn users(
-    client: &GatewayClient,
-    id: &str,
-) -> Option<(String, Vec<(String, String)>)> {
-    let secrets = client
-        .request(Method::GET, SECRETS_PATH, None)
-        .await
-        .ok()?;
-    let secret_id = secrets
-        .as_array()?
-        .iter()
-        .find(|secret| text(secret, "id") == Some(id))
-        .and_then(|secret| text(secret, "secret_id"))
-        .filter(|secret_id| !secret_id.is_empty())?
-        .to_owned();
-    let surfaces = client
-        .request(Method::GET, SURFACES_PATH, None)
-        .await
-        .ok()?;
-    let users = surfaces
-        .as_array()?
-        .iter()
-        .filter(|surface| refers_to(surface, &secret_id))
-        .map(|surface| {
-            let id = text(surface, "id").unwrap_or_default();
-            (
-                text(surface, "name")
-                    .unwrap_or(id)
-                    .to_owned(),
-                id.to_owned(),
-            )
-        })
-        .collect();
-    Some((secret_id, users))
+/// The warning that the check of secret `shown` could not run, and `reason`.
+fn cannot_check(
+    shown: &str,
+    reason: &str,
+) -> String {
+    format!(
+        "warning: could not check which surfaces use secret '{shown}' ({}); check them before you delete it",
+        sanitize_whole(reason)
+    )
 }
 
-/// The warning naming the surfaces in `users` that use `secret_id`.
+/// The warning naming the surfaces in `users` that use secret `shown`.
 fn warning(
-    secret_id: &str,
+    shown: &str,
     users: &[(String, String)],
 ) -> Vec<String> {
     let count = users.len();
@@ -85,10 +97,7 @@ fn warning(
     } else {
         "surfaces use"
     };
-    let mut lines = vec![format!(
-        "warning: {count} {surfaces} secret '{}', and stop working once it is deleted:",
-        sanitize_whole(secret_id)
-    )];
+    let mut lines = vec![format!("warning: {count} {surfaces} secret '{shown}', and stop working once it is deleted:")];
     lines.extend(
         users
             .iter()
@@ -101,37 +110,31 @@ fn warning(
     lines
 }
 
-/// Whether any text in `value`, at any depth, is `secret_id` or holds the
-/// reference `$SECRET:<secret_id>` with no other id character after it.
-fn refers_to(
+/// Whether any of [`REFERENCE_FIELDS`] in `value`, at any depth, names the
+/// secret with the id `id` or the `secret_id` given. Agent Stream's
+/// `resolve_reference`, in `src/secrets/mod.rs`, trims a reference and
+/// matches it to a secret's `id` first and then to its `secret_id`, so both
+/// count, after a trim.
+fn uses(
     value: &Value,
-    secret_id: &str,
+    id: &str,
+    secret_id: Option<&str>,
 ) -> bool {
     match value {
-        Value::String(text) => text == secret_id || holds_reference(text, secret_id),
         Value::Array(items) => items
             .iter()
-            .any(|item| refers_to(item, secret_id)),
+            .any(|item| uses(item, id, secret_id)),
         Value::Object(fields) => fields
-            .values()
-            .any(|field| refers_to(field, secret_id)),
+            .iter()
+            .any(|(name, field)| match field {
+                Value::String(reference) if REFERENCE_FIELDS.contains(&name.as_str()) => {
+                    let reference = reference.trim();
+                    reference == id || secret_id.is_some_and(|secret_id| reference == secret_id.trim())
+                }
+                field => uses(field, id, secret_id),
+            }),
         _ => false,
     }
-}
-
-/// Whether `text` holds `$SECRET:<secret_id>` ending where the id ends.
-fn holds_reference(
-    text: &str,
-    secret_id: &str,
-) -> bool {
-    let reference = format!("$SECRET:{secret_id}");
-    text.match_indices(&reference)
-        .any(|(start, _)| {
-            text[start + reference.len()..]
-                .chars()
-                .next()
-                .is_none_or(|next| !(next.is_ascii_alphanumeric() || matches!(next, '-' | '_' | '.')))
-        })
 }
 
 /// The text in `field` of `value`, if it is text.
@@ -151,19 +154,20 @@ mod tests {
     use super::*;
     use crate::agent_stream::test_support::{Route, scripted_agent_stream, start_lines};
 
-    const SECRETS: Route = (
-        "GET /api/v1/secrets",
-        "HTTP/1.1 200 OK",
-        r#"[{"id":"sec-1","secret_id":"openai-key","name":"OpenAI"},{"id":"sec-2","secret_id":"other","name":"Other"}]"#,
-    );
+    /// A secret the dashboard named "OpenAI", so its `secret_id` is `openai`,
+    /// the same text as the provider type of every OpenAI surface.
+    const SECRET_ID: &str = "openai";
+    const ID: &str = "8f0c2d4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f";
     const SURFACES: Route = (
         "GET /api/v1/pipes",
         "HTTP/1.1 200 OK",
         r#"[
-          {"id":"s-1","name":"Sales","pipe_type":{"type":"llm","provider":{"api_key_secret":"openai-key"}}},
-          {"id":"s-2","name":"Support","judge":{"llm":{"auth":"Bearer $SECRET:openai-key"}}},
-          {"id":"s-3","name":"Docs","pipe_type":{"type":"llm","provider":{"api_key_secret":"openai-key-2"}}},
-          {"id":"s-4","name":"Ops","headers":["$SECRET:openai-keys"]}
+          {"id":"s-1","name":"Sales","pipe_type":{"type":"llm","provider":{"provider_type":"openai","api_key_secret":"openai"}}},
+          {"id":"s-2","name":"Support","judge":{"llm":{"provider_type":"openai","api_key_secret":" 8f0c2d4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f "}}},
+          {"id":"s-3","name":"Docs","pipe_type":{"type":"llm","provider":{"provider_type":"openai","api_key_secret":"other"}},"variants":[{"name":"openai"}]},
+          {"id":"s-4","name":"Ops","upstream_headers":[{"name":"x-api-key","secret_id":"openai"}]},
+          {"id":"s-5","name":"Search","server_tools":{"web_search":{"engine":"openai","engine_secret":"8f0c2d4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"}}},
+          {"id":"s-6","name":"Notes","description":"$SECRET:openai","variants":[{"name":"b","overrides":{"failover":{"targets":[{"llm":{"api_key_secret":"openai-2"}}]}}}]}
         ]"#,
     );
 
@@ -171,41 +175,98 @@ mod tests {
         GatewayClient::for_agent_stream(host, "aspat_test").expect("client")
     }
 
-    #[tokio::test]
-    async fn names_each_surface_whose_settings_hold_the_secret_id_then_the_note() {
-        let (host, requests) = scripted_agent_stream(vec![SECRETS, SURFACES]).await;
+    fn record() -> Value {
+        json!({"id": ID, "secret_id": SECRET_ID, "name": "OpenAI"})
+    }
 
-        let lines = lines_before_delete(&client(host), "sec-1").await;
+    #[tokio::test]
+    async fn names_each_surface_whose_reference_fields_hold_the_id_or_secret_id_then_the_note() {
+        let (host, requests) = scripted_agent_stream(vec![SURFACES]).await;
+
+        let lines = lines_before_delete(&client(host), ID, Some(&record())).await;
 
         assert_eq!(
             lines,
             [
-                "warning: 2 surfaces use secret 'openai-key', and stop working once it is deleted:",
+                "warning: 4 surfaces use secret 'openai', and stop working once it is deleted:",
                 "  Sales (s-1)",
                 "  Support (s-2)",
+                "  Ops (s-4)",
+                "  Search (s-5)",
                 NOT_CHECKED_NOTE,
             ]
         );
-        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "GET /api/v1/pipes HTTP/1.1"]);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/pipes HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_provider_type_or_variant_named_like_the_secret_id_is_not_a_use() {
+        let surface = json!({
+            "pipe_type": {"type": "llm", "provider": {"provider_type": "openai", "api_key_secret": "other"}},
+            "variants": [{"name": "openai"}],
+        });
+
+        assert!(!uses(&surface, ID, Some(SECRET_ID)));
+    }
+
+    #[test]
+    fn a_secret_reference_outside_the_reference_fields_is_not_a_use() {
+        let surface = json!({"description": "$SECRET:openai", "judge": {"llm": {"auth": "Bearer $SECRET:openai"}}});
+
+        assert!(!uses(&surface, ID, Some(SECRET_ID)));
     }
 
     #[tokio::test]
-    async fn a_secret_no_surface_uses_shows_only_the_note() {
-        let (host, _) = scripted_agent_stream(vec![SECRETS, SURFACES]).await;
+    async fn a_secret_no_surface_uses_says_so_in_one_note() {
+        let (host, _) = scripted_agent_stream(vec![SURFACES]).await;
+        let unused = json!({"id": "sec-2", "secret_id": "unused"});
 
-        assert_eq!(lines_before_delete(&client(host), "sec-2").await, [NOT_CHECKED_NOTE]);
+        assert_eq!(
+            lines_before_delete(&client(host), "sec-2", Some(&unused)).await,
+            [
+                "note: no surface this token can see uses secret 'unused'; providers, integrations, and metrics \
+                 settings are not checked"
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn a_list_that_cannot_be_read_shows_only_the_note() {
-        let refused_surfaces: Route = ("GET /api/v1/pipes", "HTTP/1.1 403 Forbidden", "");
-        let refused_secrets: Route = ("GET /api/v1/secrets", "HTTP/1.1 500 Internal Server Error", "");
-        let (surfaces_host, _) = scripted_agent_stream(vec![SECRETS, refused_surfaces]).await;
-        let (secrets_host, requests) = scripted_agent_stream(vec![refused_secrets, SURFACES]).await;
+    async fn a_secret_with_no_secret_id_is_still_matched_by_its_id() {
+        let (host, _) = scripted_agent_stream(vec![SURFACES]).await;
+        let no_secret_id = json!({"id": ID, "secret_id": ""});
 
-        assert_eq!(lines_before_delete(&client(surfaces_host), "sec-1").await, [NOT_CHECKED_NOTE]);
-        assert_eq!(lines_before_delete(&client(secrets_host), "sec-1").await, [NOT_CHECKED_NOTE]);
-        assert_eq!(start_lines(&requests), ["GET /api/v1/secrets HTTP/1.1"]);
+        let lines = lines_before_delete(&client(host), ID, Some(&no_secret_id)).await;
+
+        assert_eq!(
+            lines[0],
+            format!("warning: 2 surfaces use secret '{ID}', and stop working once it is deleted:")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_surface_list_that_cannot_be_read_gets_a_warning_and_no_note() {
+        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes", "HTTP/1.1 403 Forbidden", "")]).await;
+
+        let lines = lines_before_delete(&client(host), ID, Some(&record())).await;
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("warning: could not check which surfaces use secret 'openai' ("), "{lines:?}");
+        assert!(lines[0].contains("403 Forbidden"), "{lines:?}");
+        assert!(lines[0].ends_with("); check them before you delete it"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_list_that_could_not_be_read_gets_a_warning_and_reads_nothing() {
+        let (host, requests) = scripted_agent_stream(vec![SURFACES]).await;
+
+        assert_eq!(
+            lines_before_delete(&client(host), ID, None).await,
+            [format!(
+                "warning: could not check which surfaces use secret '{ID}' (the secret list could not be read); \
+                 check them before you delete it"
+            )]
+        );
+        assert!(start_lines(&requests).is_empty());
     }
 
     #[test]
@@ -219,13 +280,5 @@ mod tests {
         assert_eq!(lines.len(), 22);
         assert_eq!(lines[20], "  Surface 20 (s-20)");
         assert_eq!(lines[21], "  and 2 more");
-    }
-
-    #[test]
-    fn a_reference_counts_only_when_the_id_ends_there() {
-        assert!(refers_to(&json!({"a": ["x $SECRET:key y"]}), "key"));
-        assert!(refers_to(&json!({"a": "$SECRET:key"}), "key"));
-        assert!(!refers_to(&json!({"a": "$SECRET:key-2"}), "key"));
-        assert!(!refers_to(&json!({"a": "keys"}), "key"));
     }
 }
