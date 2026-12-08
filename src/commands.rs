@@ -1801,9 +1801,9 @@ pub(crate) struct AccessTokenCreateArgs {
     /// scopes. Use it only when a limited token will not do.
     #[arg(long, conflicts_with = "scopes")]
     full_role: bool,
-    /// RFC 3339 expiry timestamp with a time, for example
-    /// 2027-01-01T00:00:00Z; a date alone is refused. Defaults to 90 days
-    /// from now.
+    /// RFC 3339 expiry timestamp with a time and an offset, for example
+    /// 2027-01-01T00:00:00Z; a date alone or any other value is refused.
+    /// Defaults to 90 days from now.
     #[arg(long, value_parser = crate::expiry::expires_at)]
     expires_at: Option<String>,
     /// Resource the token is limited to, as

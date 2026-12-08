@@ -91,9 +91,9 @@ impl Issued<'_> {
     }
 }
 
-/// The text after `expires:`: the time, and how far away it is from `now`,
-/// with a hint when the CLI picked it. A time that can't be read, or has
-/// passed, is shown alone.
+/// The text after `expires:`: the time, and how far away it is from `now`
+/// to the nearest day, or `less than a day`, with a hint when the CLI picked
+/// it. A time that can't be read, or has passed, is shown alone.
 fn expires(
     expiry: &Expiry,
     now: u64,
@@ -106,8 +106,8 @@ fn expires(
             let shown = tables::flatten(at);
             match rfc3339_seconds(at).and_then(|moment| moment.checked_sub(now)) {
                 Some(0) | None => shown,
-                Some(seconds) => match seconds / 86_400 {
-                    0 => format!("{shown}, in less than a day"),
+                Some(seconds) if seconds < 86_400 => format!("{shown}, in less than a day"),
+                Some(seconds) => match (seconds + 43_200) / 86_400 {
                     1 => format!("{shown}, in 1 day"),
                     days => format!("{shown}, in {days} days"),
                 },
@@ -167,6 +167,8 @@ mod tests {
     fn an_expiry_near_past_or_unreadable_is_shown_plainly() {
         for (at, shown) in [
             ("2026-12-09T00:00:00Z", "2026-12-09T00:00:00Z, in 1 day"),
+            ("2026-12-09T18:00:00Z", "2026-12-09T18:00:00Z, in 2 days"),
+            ("2026-12-09T11:00:00Z", "2026-12-09T11:00:00Z, in 1 day"),
             ("2026-12-08T06:00:00Z", "2026-12-08T06:00:00Z, in less than a day"),
             ("2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
             ("next week", "next week"),

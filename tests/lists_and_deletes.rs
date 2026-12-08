@@ -788,6 +788,21 @@ fn a_token_created_with_expires_at_says_how_far_away_it_is_with_no_hint() {
 }
 
 #[test]
+fn an_expires_at_with_no_offset_or_no_such_day_is_refused_before_sending() {
+    for value in ["2027-01-31T00:00:00", "2027-13-45"] {
+        let refused = fabric(
+            vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","token":"agpat_secret"}"#)],
+            &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", value],
+        );
+
+        assert!(!refused.success, "{value}");
+        assert!(refused.requests.is_empty(), "{value}: {:?}", refused.requests);
+        assert!(!refused.probed, "{value}");
+        assert!(refused.stderr.contains("2027-01-31T08:00:00+08:00"), "{value}: {}", refused.stderr);
+    }
+}
+
+#[test]
 fn a_date_alone_for_expires_at_is_refused_before_sending_with_both_full_forms() {
     let refused = fabric(
         vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","token":"agpat_secret"}"#)],
