@@ -192,7 +192,8 @@ SECRET=$(fabric agent-gateway api-keys create <surface-id> --client-id billing)
 | Output | Where |
 | --- | --- |
 | The secret, alone | Standard output (table mode) |
-| `Created API key`, then `  id: <key-id>` on its own line, and the same `note:` that tokens use | Standard error |
+| The same result block that tokens use: `Created API key`, then `  id: <key-id>`, `  expires:` when the answer gives one, and `  secret:` | Standard error |
+| One `note:` about the secret, with `--output json` | Standard error |
 | The whole response | Standard output, with `--output json` |
 
 > [!IMPORTANT]
@@ -233,7 +234,7 @@ The quoted name is the key's `client_id`. `rotate` adds that the current secret 
 Good to know:
 
 - When standard input is not a terminal, the prompt could never be answered, so the command without `--yes` fails before the key lookup and sends nothing.
-- `rotate` returns a new secret, shown only once, exactly as `create` does: the secret alone on standard output, and `Rotated API key` with `  id: <key-id>` and the `note:` on standard error.
+- `rotate` returns a new secret, shown only once, exactly as `create` does: the secret alone on standard output, and the result block, starting `Rotated API key`, on standard error.
 - The gateway refuses to rotate a key that has already been revoked. Replace a revoked key with a new one.
 
 ### How API keys are addressed

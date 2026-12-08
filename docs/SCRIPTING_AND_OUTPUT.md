@@ -44,7 +44,19 @@ ID=$(fabric agent-gateway -o json surfaces create ... | jq -r .surface_id)
 
 In table mode, `create` prints a confirmation line (and `surfaces create` adds a short summary), so use `--output json` to capture the new ID.
 
-Some secrets are shown only once, such as a token or API key secret. In table mode, the CLI prints that secret **alone on standard output**. The confirmation line and a `note:` go to standard error, so `$(...)` captures just the secret. With `--output json` it prints the whole response, and the `note:` still goes to standard error.
+Some secrets are shown only once, such as a token or API key secret. In table mode, the CLI prints that secret **alone on standard output**, so `$(...)` captures just the secret. A result block goes to standard error:
+
+```
+Created access token 'ci-read'
+  id: <id>
+  expires: 2027-03-08T02:30:00Z, in 90 days by default; --expires-at sets another
+  secret: on standard output (your file or pipe), shown only this once; keep it safe
+```
+
+- The first line names what was made, and the ID is always on its own `id:` line. When the answer has no name, the first line has none.
+- `expires:` shows when the token or key expires, and how far away that is. The hint after it appears only when the CLI picked the 90-day default. The line is left out when the answer gives no expiry.
+- `secret:` says `printed below, shown only this once; store it securely now` when standard output is a terminal, and the text above when it is a file or a pipe.
+- With `--output json` the CLI prints the whole response, and one `note:` line about the secret goes to standard error.
 
 ## Call an endpoint with no dedicated command
 
@@ -158,7 +170,16 @@ An empty list prints a short line instead of a table:
 
 - Notes, warnings, and errors on standard error start with `note:`, `warning:`, or `error:`.
 - With `--output json`, the error of a failed command is one line holding a JSON object instead of the `error:` line, such as `{"error":"<message>","status":404}`. `status` is there only when the error came from an HTTP answer. Notes and warnings keep their `note:` and `warning:` lines. Argument errors (exit code `2`) stay plain text, because they are found before `--output` is read.
-- The browser sign-in instructions (opening the browser, the URL to visit) and confirmation prompts stay plain, and so does the confirmation line that moves to standard error when a secret is printed.
+- The browser sign-in instructions (opening the browser, the URL to visit) and confirmation prompts stay plain, and so does the result block that goes to standard error when a secret is printed.
+
+Token and API key `create` and `rotate` follow these rules for what they print on standard error. Other commands will follow them in a later release.
+
+1. Facts about the result go in the labelled result block, never as `note:`.
+2. Risk warnings keep `warning:` and print before the result, so they are seen before a secret or a change. One warning per line.
+3. The same warning text prints once per run. Lines of the same kind become one line that lists the items.
+4. Lines about the run, such as where the token or host came from, print once per run, first.
+5. At most one hint line, printed last.
+6. A future `--quiet` flag may hide result facts and hints on standard error, but never `warning:` or `error:`.
 
 ## How errors print
 

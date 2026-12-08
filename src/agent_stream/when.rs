@@ -3,7 +3,10 @@
 
 use anyhow::{Result, bail};
 
-use crate::tables::flatten;
+use crate::{
+    rfc3339::{days_in_month, rfc3339_seconds},
+    tables::flatten,
+};
 
 /// Seconds in each unit a duration such as `24h` can be written in.
 const UNITS: &[(char, u64)] = &[('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400), ('w', 604_800)];
@@ -106,109 +109,6 @@ fn duration_seconds(text: &str) -> Option<u64> {
         .parse::<u64>()
         .ok()?
         .checked_mul(*scale)
-}
-
-/// An RFC 3339 time, `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds
-/// (dropped) and a `Z` or `+HH:MM`/`-HH:MM` offset, as unix seconds. A time
-/// before 1970 is `None`.
-fn rfc3339_seconds(text: &str) -> Option<u64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 || !matches!(bytes[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = text.get(range)?;
-        part.chars()
-            .all(|c| c.is_ascii_digit())
-            .then(|| part.parse().ok())
-            .flatten()
-    };
-    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month)
-        || day < 1
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let mut rest = &text[19..];
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let digits = fraction
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .count();
-        if digits == 0 {
-            return None;
-        }
-        rest = &fraction[digits..];
-    }
-    let offset = match rest {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = match rest.as_bytes().first()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            let digits = |part: &str| {
-                part.bytes()
-                    .all(|byte| byte.is_ascii_digit())
-            };
-            if rest.len() != 6 || rest.as_bytes()[3] != b':' || !digits(&rest[1..3]) || !digits(&rest[4..6]) {
-                return None;
-            }
-            let hours: i64 = rest[1..3].parse().ok()?;
-            let minutes: i64 = rest[4..6].parse().ok()?;
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            sign * (hours * 3_600 + minutes * 60)
-        }
-    };
-    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset;
-    u64::try_from(seconds).ok()
-}
-
-fn days_in_month(
-    year: i64,
-    month: i64,
-) -> i64 {
-    match month {
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm), the
-/// inverse of the date part of `rfc3339_utc` in `commands.rs`.
-fn days_from_civil(
-    year: i64,
-    month: i64,
-    day: i64,
-) -> i64 {
-    let year = if month <= 2 {
-        year - 1
-    } else {
-        year
-    };
-    let era = year.div_euclid(400);
-    let year_of_era = year.rem_euclid(400);
-    let month_index = if month > 2 {
-        month - 3
-    } else {
-        month + 9
-    };
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]

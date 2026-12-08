@@ -12,6 +12,7 @@ mod integration_masking;
 mod interactive;
 mod issued;
 mod product;
+mod rfc3339;
 mod surface_patch;
 mod surface_validate;
 mod tables;

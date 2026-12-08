@@ -233,12 +233,12 @@ The gateway keeps only a hash of the secret, so creation is the one time it is s
 
 | Output | Standard output | Standard error |
 | --- | --- | --- |
-| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | `Created access token '<name>'`, then `  id: <id>` on its own line, and a `note:` about the secret |
+| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | A result block: `Created access token '<name>'`, then `  id:`, `  expires:`, and `  secret:` lines (see [Capture a new ID or secret](SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)) |
 | `--output json` | The whole response, secret included | The `note:` about the secret |
 
 Good to know:
 
-- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
+- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The `expires:` line then ends with `in 90 days by default; --expires-at sets another`. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
 - When the answer has no name, the first line is `Created access token` with no name, and the ID still sits on the `id:` line.
 - In table mode, a secret containing control characters is not printed, even though the token has been created. The error names the token and its ID, such as `Created access token 'ci-read' (id: <id>) but its secret contains control characters and was not printed`, and tells you to revoke the token, or rotate it with `--output json` to get a new secret.
 

@@ -18,7 +18,7 @@ use crate::{
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
-    issued::Issued,
+    issued::{Expiry, Issued, SecretTo},
     product::{self, Given, Product},
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
@@ -13886,7 +13886,7 @@ fn print_api_key_secret(
     let key_id = value
         .get("key_id")
         .and_then(Value::as_str);
-    print_issued(value, output, verb, "API key", key_id, Some("secret"))
+    print_issued(value, output, verb, "API key", key_id, Some("secret"), None)
 }
 
 fn print_api_keys(
@@ -15428,7 +15428,7 @@ pub(crate) async fn run_access_tokens(
             let value = client
                 .request(Method::POST, &path, None)
                 .await?;
-            print_issued(&value, output, "Rotated", "access token", Some(&args.id), Some("token"))?;
+            print_issued(&value, output, "Rotated", "access token", Some(&args.id), Some("token"), None)?;
         }
         AccessTokenCommand::Get { id } => {
             let value = client
@@ -15443,17 +15443,21 @@ pub(crate) async fn run_access_tokens(
             } else {
                 access_token_body(args)?
             };
-            if let Some(expires_at) = require_scopes_and_expiry_of(client.product(), &mut body, full_role, unix_now())?
-            {
-                eprintln!(
-                    "note: no expiry was given, so this token expires on {expires_at} ({DEFAULT_TOKEN_LIFETIME_DAYS} days from now)"
-                );
-            }
+            let expiry = match require_scopes_and_expiry_of(client.product(), &mut body, full_role, unix_now())? {
+                Some(at) => Some(Expiry::ByDefault {
+                    at,
+                    days: DEFAULT_TOKEN_LIFETIME_DAYS,
+                }),
+                None => body
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .map(|at| Expiry::Set(at.to_owned())),
+            };
             let value = client
                 .request(Method::POST, "/v1/access-tokens", Some(body))
                 .await
                 .map_err(|error| add_unknown_scope_hint_of(client.product(), error))?;
-            print_issued(&value, output, "Created", "access token", None, Some("token"))?;
+            print_issued(&value, output, "Created", "access token", None, Some("token"), expiry)?;
         }
         AccessTokenCommand::Scopes => {
             let permissions = client
@@ -19594,9 +19598,8 @@ pub(crate) fn print_value(
     Ok(())
 }
 
-/// The line shown beneath what a create or rotate printed, when the answer
-/// carries a secret that is never shown again. `kind` is `access token` or
-/// `API key`.
+/// The line `--output json` prints on standard error when the answer carries
+/// a secret that is never shown again. `kind` is `access token` or `API key`.
 fn shown_once_notice(kind: &str) -> String {
     format!("note: this is the only time the {kind} secret is shown, so store it securely now.")
 }
@@ -19605,12 +19608,14 @@ fn shown_once_notice(kind: &str) -> String {
 /// command knows the id and else the one in the answer. When the answer
 /// carries a secret in `secret_field` (a token or key the user has to keep),
 /// table output puts that secret alone on standard output and the
-/// [`Issued`] block, the answer's `name` and then the labelled id, on
-/// standard error. A secret with control characters is refused, after the
+/// [`Issued`] block on standard error: the answer's `name`, the labelled id,
+/// the expiry (`expiry`, else the answer's `expires_at`), and where the
+/// secret went. A secret with control characters is refused, after the
 /// gateway made it, with an error that names it and its id. With no secret,
 /// table output is the confirmation line, `Created <kind> '<id>'`.
-/// `--output json` prints the answer as it is, and an answer with neither an
-/// id nor a secret is printed as the shared printer would.
+/// `--output json` prints the answer as it is, with one note on standard
+/// error when it carries a secret, and an answer with neither an id nor a
+/// secret is printed as the shared printer would.
 fn print_issued(
     value: &Value,
     output: Output,
@@ -19618,6 +19623,7 @@ fn print_issued(
     kind: &str,
     requested_id: Option<&str>,
     secret_field: Option<&str>,
+    expiry: Option<Expiry>,
 ) -> Result<()> {
     let secret = secret_field
         .and_then(|field| value.get(field))
@@ -19647,12 +19653,12 @@ fn print_issued(
         };
         bail!("{what} but its secret contains control characters and was not printed. {remedy}");
     }
-    // The reminder goes to standard error in both modes, so it never touches
-    // what a script reads from standard output.
-    if secret.is_some() {
-        eprintln!("{}", shown_once_notice(kind));
-    }
     if matches!(output, Output::Json) {
+        // The reminder goes to standard error, so it never touches the JSON a
+        // script reads from standard output.
+        if secret.is_some() {
+            eprintln!("{}", shown_once_notice(kind));
+        }
         return print_value(value, output);
     }
     if id.is_none() && secret.is_none() {
@@ -19661,7 +19667,14 @@ fn print_issued(
     // A secret goes alone to standard output, so `$(...)` captures just that;
     // the block saying what was made goes to standard error.
     if let Some(secret) = secret {
-        for line in issued.lines() {
+        let expiry = expiry.or_else(|| {
+            value
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .filter(|at| !at.is_empty())
+                .map(|at| Expiry::Set(at.to_owned()))
+        });
+        for line in issued.lines(expiry.as_ref(), SecretTo::of_this_run(), unix_now()) {
             eprintln!("{line}");
         }
         println!("{secret}");
@@ -19679,7 +19692,7 @@ fn print_created_or_value(
     created: Option<&str>,
 ) -> Result<()> {
     match created {
-        Some(kind) => print_issued(value, output, "Created", kind, None, None),
+        Some(kind) => print_issued(value, output, "Created", kind, None, None, None),
         None => print_value(value, output),
     }
 }
