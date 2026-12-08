@@ -38,10 +38,10 @@ This Gateway (Local)  8eb5d9a2-7a38-460c-b16f-e071e08145fb  self    active    20
 Good to know:
 
 - `TYPE` is `self` for this Agent Stream and `remote` for a peer.
-- `STATUS` is `active`, `pending`, `awaiting-approval`, `disabled`, or `failed`.
+- `STATUS` is `active`, `pending`, `awaiting-approval`, `disabled`, or `failed`. For a `remote` record stored as `active` or `failed`, `list` shows a status worked out from its connection points: `pending` until it connects, `active` once it does, and `failed` when it is unhealthy. `get` shows the stored status.
 - `list --output json` prints every field Agent Stream sends, including `runtime_status`, the connection health that only the list answer may carry. `get` prints the stored record.
 - `get` takes the ID only. A name is not looked up.
-- Any signed-in user can read connections. An access token with its own scope list needs `gateways.view`.
+- Any signed-in user can read connections. An access token with its own scope list needs `gateways.view` on Agent Stream after v1.0.2. On v1.0.2 and earlier, any access token can read them.
 
 ### Add and change a connection
 
@@ -89,7 +89,8 @@ The document carries `name`, `description`, `did`, the mediator's DID, and optio
 | Problem | Agent Stream answers |
 | --- | --- |
 | The DID can't be resolved | `discovery DNS resolution failed: ...` |
-| The DID document has no `#auth` service with an `https` endpoint | `mediator DID document has no HTTPS authentication endpoint` |
+| The DID document has no `#auth` service | `mediator DID document has no HTTPS authentication endpoint` |
+| The `#auth` service's endpoint is `http://` | `plaintext mediator endpoint requires AS_ALLOW_INSECURE_LOCAL_MEDIATOR_TRANSPORT=true and an exact loopback host` |
 
 <details>
 <summary>A <code>did_document</code> Agent Stream accepts</summary>
@@ -126,7 +127,7 @@ echo '{"status": "disabled"}' | fabric agent-stream mediators update <id> --file
 fabric agent-stream mediators delete <id>
 ```
 
-`update` changes only `name`, `description`, `did`, and `status` (`active` or `disabled`), and ignores other fields. Agent Stream checks the DID document again before saving.
+`update` changes only `name`, `description`, `did`, and `status` (`active` or `disabled`), and ignores other fields. Agent Stream checks the DID document again before saving. A mediator created with a `did_document` keeps that document, since `update` ignores one, so a different `did` is refused with `mediator DID document id does not match the configured DID`. To move such a mediator to another DID, create a new one.
 
 `delete` asks first: `Delete mediator '<name>' (<id>) on <host>? [y/N]`. Agent Stream stops the listeners of the connection points that use the mediator, but keeps those connection points.
 
@@ -197,7 +198,7 @@ fabric agent-stream connection-points delete <id>
 
 ## Commands that ask first
 
-`connections delete`, `mediators delete`, and `connection-points delete` ask on standard error, and go ahead only on `y` or `yes`.
+`connections delete`, `mediators delete`, and `connection-points delete` ask on standard error, and go ahead only on `y` or `yes`, in any letter case.
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
 - Answering anything else prints `Aborted. <What> '<id>' was not deleted.` and exits 0.

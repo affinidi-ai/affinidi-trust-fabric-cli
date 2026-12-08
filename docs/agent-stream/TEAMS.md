@@ -275,4 +275,4 @@ After a save, table output lists each changed field with its old and new value, 
 | `identities transfer <id> --file transfer.json` | `Transfer identity '<did>' (<id>) on <host> to <new_controller>? This cannot be undone.` The file is read first, so a missing file or one without `new_controller` is refused before the question. |
 | `identities deactivate <id>` | `Deactivate identity '<did>' (<id>) on <host>? This cannot be undone.` |
 
-Only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, the command refuses and changes nothing. With `--file -`, standard input carries the document and can't answer the question, so pass `--yes`.
+Only `y` or `yes`, in any letter case, goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, the command refuses and changes nothing. With `--file -`, standard input carries the document and can't answer the question, so pass `--yes`.

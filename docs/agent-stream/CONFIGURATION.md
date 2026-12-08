@@ -32,7 +32,7 @@ The document has these fields:
 
 | Fields | Notes |
 | --- | --- |
-| `audit_enabled`, `audit_categories` | Whether the audit log records events, and which categories: `identity`, `policies`, and `trust_checks`. See [Read the audit log](OBSERVABILITY.md#read-the-audit-log) |
+| `audit_enabled`, `audit_categories` | Whether the audit log records policy decisions: both `audit_enabled` and the `policies` category must be on. The `identity` and `trust_checks` categories are stored but don't change what is recorded. See [Read the audit log](OBSERVABILITY.md#read-the-audit-log) |
 | `prometheus_auth_enabled`, `prometheus_auth_username` | Whether [`metrics scrape`](OBSERVABILITY.md#scrape-metrics) needs a user and password |
 | `metrics_retention_minutes` | [`metrics truncate`](OBSERVABILITY.md#delete-old-metrics) uses the value Agent Stream started with, so a new value counts there only after a restart |
 | `appliance_id`, `connections_window_minutes`, `latency_window_minutes`, `task_activity_window_seconds`, `onboarding_channel_ttl_seconds` | Appliance-wide only. Personal settings always read them from here |
@@ -89,7 +89,7 @@ Good to know:
 - `set` turns every field it carries into a personal override. Leaving a field out or sending `null` leaves it alone, so one override can't be cleared. Only `reset` clears them, all at once.
 - A plain `show` document is refused without `--force`, because sending it would save every per-user field as an override. The refusal names the appliance-wide fields it carries. Start from `show --overrides` instead.
 - `reset` runs without a question and touches only your account. A `show --overrides` copy taken before restores your overrides through `set`.
-- Agent Stream refuses `set` and `reset` from an access token with its own scope list. Use a session, or a token without one.
+- On Agent Stream after v1.0.2, an access token with its own scope list is refused for `set` and `reset`, and needs `settings.view` for a plain `show`. `show --overrides` needs no scope. Use a session, or a token without a scope list. On v1.0.2 and earlier, any access token can run all of them.
 
 ## Terms of Use
 
@@ -142,7 +142,7 @@ fabric agent-stream terms deactivate
 
 Nothing applies to users until `publish`. To apply customer terms again after `deactivate`, save and publish a draft with a new `version`. All three need the `terms.edit` permission.
 
-The `deactivate` question is `Deactivate the published customer Terms of Use on <host>? [y/N]`. Answering anything but `y` prints `Aborted. The customer Terms of Use were not deactivated.`
+The `deactivate` question is `Deactivate the published customer Terms of Use on <host>? [y/N]`. Answering anything but `y` or `yes`, in any letter case, prints `Aborted. The customer Terms of Use were not deactivated.`
 
 ## Notifications
 
@@ -253,7 +253,7 @@ Agent Stream refuses to keep a credential when the update changes where the inte
 Put the real value back in place of each placeholder before sending the file. `create` and `update` refuse a placeholder and send nothing, because removing the field would delete it:
 
 ```text
-error: the request body still carries the placeholder <hidden; put the real value back before sending> at 'configuration.signing_secret'; put the real value back in its place, because removing the field deletes it from the integration. `fabric agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Neither the token nor the request was sent
+error: the request body still carries the placeholder <hidden; put the real value back before sending> at 'configuration.extra.api_key'; put the real value back in its place, because removing the field deletes it from the integration. `fabric agent-stream api get /v1/integrations/<ID>` prints the stored configuration as Agent Stream returns it. Neither the token nor the request was sent
 ```
 
 `fabric agent-stream api get /v1/integrations/<id>` prints the stored configuration as Agent Stream returns it, apart from two cases it neither returns nor keeps. A top-level `headers` that is not an object must be entered again. Credential entries of a `headers` spelled in other letter case, such as `Headers`, must go into Secrets and `headers_secret_id`, because the webhook sends only a lowercase `headers`.

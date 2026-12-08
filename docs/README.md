@@ -48,6 +48,17 @@ Start with the [Agent Stream quickstart](agent-stream/QUICKSTART.md). Signing in
 
 Every command also documents its options in its help text: `fabric agent-stream <group> <command> --help`.
 
+### Agent Stream versions
+
+The guides describe the current Agent Stream. A few behaviours need an Agent Stream after v1.0.2. `fabric agent-stream whoami` shows the version you are connected to.
+
+| Behaviour | On v1.0.2 and earlier |
+| --- | --- |
+| [`connections list` and `get`](agent-stream/CONNECTIONS.md#trust-fabric-connections) need `gateways.view` from an access token with its own scope list | Any access token can read connections |
+| [`user-settings`](agent-stream/CONFIGURATION.md#personal-settings) refuses `set` and `reset` from an access token with its own scope list, and a plain `show` needs `settings.view` | Any access token can run them |
+| [`users delete`](agent-stream/IDENTITY_AND_ACCESS.md#delete-a-user) says whether the user was removed or kept, disabled | Always `Deleted user '<id>'`, and `null` with `--output json` |
+| [`audit list --output json`](agent-stream/OBSERVABILITY.md#read-the-audit-log) carries `occurred_at` and `event_id` | The time is in `timestamp`, and there is no `event_id`. The TIMESTAMP column shows it either way |
+
 ## Development
 
 | Document | Scope |

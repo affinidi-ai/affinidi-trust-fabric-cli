@@ -4346,14 +4346,8 @@ fn settings_write_warnings(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if carries_value(body, "/payments_min_display") {
-        let (per_user, refusal) = match product {
-            Product::AgentGateway => ("user-settings set", ""),
-            Product::AgentStream => {
-                ("api post /v1/user-settings --file <file>", ", which refuses an access token with explicit scopes")
-            }
-        };
         warnings.push(format!(
-            "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user with `{} {per_user}`{refusal}",
+            "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user with `{} user-settings set`",
             product.command()
         ));
     }
@@ -5150,8 +5144,7 @@ mod gateway_config_tests {
             settings_write_warnings(Product::AgentStream, &document),
             [
                 "'payments_min_display' is not part of an appliance settings update and is ignored; set it per user \
-                 with `fabric agent-stream api post /v1/user-settings --file <file>`, which refuses an access token \
-                 with explicit scopes",
+                 with `fabric agent-stream user-settings set`",
                 "'prometheus_auth_password_hash' is blanked on every read and is ignored on write; send \
                  'prometheus_auth_password' to change the password",
                 "'feature_flags' replaces the stored map; any flag missing from this document is removed",

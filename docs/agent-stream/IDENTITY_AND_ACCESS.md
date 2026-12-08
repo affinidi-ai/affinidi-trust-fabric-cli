@@ -64,6 +64,8 @@ The command asks first. The user's access tokens are revoked, and their active s
 | A passkey or a session login | Removes the user | `Deleted user '<id>'` | `removed` |
 | An OpenID or SAML provider | Keeps the record, disabled, and refuses their sign-ins through that provider | `Disabled user '<id>'` | `kept` |
 
+The outcome needs Agent Stream after v1.0.2. On v1.0.2 and earlier, Agent Stream sends no outcome, so table output always reads `Deleted user '<id>'`, even for a user whose record it kept, and `--output json` prints `null`.
+
 Agent Stream refuses to delete an administrator or your own account, with `Cannot delete own account` for the second.
 
 ## Identities
@@ -130,7 +132,7 @@ fabric agent-stream api-keys list --agent-id <surface-id>
 fabric agent-stream api-keys get <key-id>
 ```
 
-`list` prints `KEY ID  SURFACE  CLIENT ID  STATUS`, for every Surface or, with `--agent-id`, for one. `get` prints the key's metadata: its Surface, `client_id`, labels, `issuer`, and `status`. The secret is never returned. With no keys, the table reads `No API keys yet.`
+`list` prints `KEY ID  SURFACE  CLIENT ID  STATUS`, for every Surface or, with `--agent-id`, for one. `get` prints the key's metadata: its Surface, `client_id`, labels, `issuer`, and `status`. The secret is never returned. With no keys, the table reads `No API keys yet.`, or `No matching API keys.` with `--agent-id`.
 
 ### Create an API key
 
@@ -179,7 +181,7 @@ Good to know:
 ## Tenant ownership
 
 ```sh
-fabric agent-stream tenant-ownership impact secrets <secret-id>
+fabric agent-stream tenant-ownership impact secrets <id>
 fabric agent-stream tenant-ownership set jwt-verification-strategies <id> --tenant acme
 fabric agent-stream tenant-ownership set jwt-verification-strategies <id> --clear
 ```
@@ -192,7 +194,7 @@ The differences are in the kinds and the tenant format:
 - A Surface ID goes with `pipes`, and a policy ID with `policy-definitions`.
 - API keys and connection points take their owner from their parent, so they are not offered at all.
 - `--tenant` is 1 to 128 letters, digits, `.`, `_`, `:`, or `-`. Agent Stream refuses other characters with `tenant id contains unsupported characters`.
-- The ID is sent as given. Names are not looked up.
+- The ID is sent as given. Names are not looked up. For a secret, pass the UUID in the `ID` column of `secrets list`, not its `SECRET ID`.
 
 When a move would make a reference cross tenants, for example a secret that a Surface in no tenant still uses, the error ends with `tenant_ownership_conflict` and tells you to run `impact`.
 
@@ -275,7 +277,7 @@ fabric agent-stream policies delete block-pii
 
 ## Commands that ask first
 
-On this page, these commands ask on standard error before they act, and go ahead only on `y` or `yes`:
+On this page, these commands ask on standard error before they act, and go ahead only on `y` or `yes`, in any letter case:
 
 | Command | The question |
 | --- | --- |
@@ -288,8 +290,8 @@ On this page, these commands ask on standard error before they act, and go ahead
 Good to know:
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
-- Answering anything else prints `Aborted. <What> '<id>' was not deleted.` (or revoked, rotated, and so on) and exits 0.
-- Without a terminal and without `--yes`, the command refuses before it sends anything: `refusing to delete '<id>' without confirmation in a non-interactive session; pass --yes to skip the prompt`.
+- Answering anything else prints an `Aborted.` line and exits 0, such as `Aborted. Policy '<id>' was not deleted.`. Each command uses its own verb, and `rotate-keys` says `Aborted. The keys of identity '<id>' were not rotated.`.
+- Without a terminal and without `--yes`, the command refuses before it sends anything, with its own verb: `refusing to delete '<id>' without confirmation in a non-interactive session; pass --yes to skip the prompt`, or `refusing to revoke`, `refusing to transfer`, or `refusing to rotate the keys of`.
 
 ## Related
 

@@ -110,7 +110,7 @@ On Agent Stream:
 
 - `show` leaves out the ID of the secret that holds the collector credential, `opentelemetry.auth.secret_id`. An `opentelemetry.auth` without `secret_id`, as `show` prints it, keeps the stored secret.
 - Sending the collector credential from another secret, or to another endpoint, needs the `secrets.view` permission.
-- A new export endpoint must resolve to a public address.
+- While `opentelemetry.enabled` is `true`, a new export endpoint must resolve to a public address. With export off, any endpoint is saved.
 - An access token bound to a tenant can't change this configuration.
 - The document can also set `opentelemetry.instance_id`, which is exported as `service.instance.id`.
 
@@ -146,7 +146,7 @@ Agent Stream only opens a TCP connection, with a 5-second timeout, and sends no 
 Agent Stream refuses:
 
 - A scheme other than `http` or `https`: `Endpoint must be an http:// or https:// URL with a host`.
-- An address that is not public, unless it is the endpoint the saved metrics configuration exports to: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`.
+- An address that is not public, unless it is the endpoint the saved metrics configuration exports to while export is on: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`. A host name that doesn't resolve, such as the `otel.example.com` above, gets the same refusal at once.
 
 ### Delete old metrics
 
