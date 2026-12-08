@@ -487,9 +487,11 @@ pub struct CreateArgs {
     #[arg(long, conflicts_with = "file")]
     description: Option<String>,
     /// The kind of surface: `llm` serves model calls, and `ide` lists other
-    /// surfaces' models for an IDE (Agent Stream's `ide_catalog`). Sets
-    /// `pipe_type.type`, so it can't be given with --set pipe_type.type. For a
-    /// webhook surface, use --set pipe_type.type=webhook.
+    /// surfaces' models for an IDE (Agent Stream's `ide_catalog`), which also
+    /// needs a `pipe_type.config` object, such as --set
+    /// 'pipe_type.config={"members":[]}'. Sets `pipe_type.type`, so it can't
+    /// be given with --set pipe_type.type. For a webhook surface, use --set
+    /// pipe_type.type=webhook.
     #[arg(long = "type", value_enum, value_name = "TYPE", conflicts_with = "file")]
     kind: Option<SurfaceType>,
     /// ID for the new surface: letters, digits, `-`, and `_`, up to 128
@@ -806,8 +808,9 @@ fn preview_create(
 /// The id and document of a new surface, from --file or the flags. Its
 /// top-level field names are checked, its id is taken from the document or
 /// --id, which must agree, or made, `created_at` is set to `now` when the
-/// document has none, and it must have a `pipe_type.type` and not be marked
-/// deleted.
+/// document has none, and it must have a `pipe_type.type`, a
+/// `pipe_type.config` object when that type is `ide_catalog`, and not be
+/// marked deleted.
 fn create_body(
     args: CreateArgs,
     now: u64,
@@ -856,6 +859,7 @@ fn create_body(
         fields.insert("created_at".to_owned(), Value::String(rfc3339_utc(now)));
     }
     check_pipe_type(&body, None, CREATE_PIPE_TYPE_HINT)?;
+    check_ide_catalog_config(&body)?;
     if status_of(&body) == Some(STATUS_DELETED) {
         bail!("a new surface can't have `status` set to `deleted`");
     }
@@ -871,6 +875,21 @@ fn check_type_flag_alone(sets: &[String]) -> Result<()> {
         .any(|(_, path)| matches!(path, "pipe_type" | "pipe_type.type"));
     if names_type {
         bail!("--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type");
+    }
+    Ok(())
+}
+
+/// Refuses an `ide_catalog` surface with no `pipe_type.config` object, which
+/// Agent Stream requires for that type and refuses with a less clear error.
+fn check_ide_catalog_config(surface: &Value) -> Result<()> {
+    let has_config = surface
+        .pointer("/pipe_type/config")
+        .is_some_and(Value::is_object);
+    if pipe_type_of(surface) == Some("ide_catalog") && !has_config {
+        bail!(
+            "an `ide_catalog` surface needs `pipe_type.config` as a JSON object; add --set \
+             'pipe_type.config={{\"members\":[]}}' for an empty catalog, or give it in --file"
+        );
     }
     Ok(())
 }
@@ -2023,6 +2042,35 @@ mod tests {
                 "{set}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_ide_catalog_create_without_a_config_object_is_refused_before_sending() {
+        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let attempts: [&[&str]; 3] = [
+            &["surfaces", "create", "--name", "Catalog", "--type", "ide"],
+            &["surfaces", "create", "--name", "Catalog", "--type", "ide", "--set", "pipe_type.config=none"],
+            &["surfaces", "create", "--name", "Catalog", "--set", "pipe_type.type=ide_catalog"],
+        ];
+
+        for words in attempts {
+            let error = run_surfaces(&host, words)
+                .await
+                .expect_err("no config object");
+
+            assert_eq!(
+                error.to_string(),
+                "an `ide_catalog` surface needs `pipe_type.config` as a JSON object; add --set \
+                 'pipe_type.config={\"members\":[]}' for an empty catalog, or give it in --file",
+                "{words:?}"
+            );
+        }
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
