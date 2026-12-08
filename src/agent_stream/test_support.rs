@@ -181,6 +181,23 @@ pub async fn scripted_agent_stream(routes: Vec<Route>) -> (String, Arc<Mutex<Vec
     .await
 }
 
+/// The surface list [`scripted_surfaces`] answers with when a test gives
+/// none: one surface, `s-1`, named `Sales`.
+pub const ONE_SURFACE_LIST: Route = ("GET /api/v1/pipes", "HTTP/1.1 200 OK", r#"[{"id":"s-1","name":"Sales"}]"#);
+
+/// Like [`scripted_agent_stream`], with [`ONE_SURFACE_LIST`] answering the
+/// surface list when no route in `routes` is for it, so the name lookup of a
+/// `surfaces` command finds `s-1` by its ID.
+pub async fn scripted_surfaces(mut routes: Vec<Route>) -> (String, Arc<Mutex<Vec<String>>>) {
+    if !routes
+        .iter()
+        .any(|(start, _, _)| *start == ONE_SURFACE_LIST.0)
+    {
+        routes.push(ONE_SURFACE_LIST);
+    }
+    scripted_agent_stream(routes).await
+}
+
 /// Like [`scripted_agent_stream`], but each route answers once: a request
 /// gets the first unused route it begins with, which is then used up, so the
 /// same request can get a different answer each time it is sent.
@@ -369,20 +386,36 @@ pub fn json_file(contents: &str) -> tempfile::NamedTempFile {
 }
 
 /// A [`Prompter`] that answers every question with one answer and records
-/// each question and each `Aborted.` line, so a test needs no terminal.
+/// each question and each `Aborted.` line, so a test needs no terminal. It
+/// stands for a terminal unless made with [`ScriptedPrompter::without_terminal`],
+/// and then refuses every question with the error a real run with no terminal
+/// gives.
 pub struct ScriptedPrompter {
     answer: bool,
+    at_terminal: bool,
     pub questions: Vec<String>,
     pub aborted: Vec<String>,
 }
 
 impl ScriptedPrompter {
-    /// A prompter whose answer to every question is `answer`, yes or no.
+    /// A prompter at a terminal whose answer to every question is `answer`,
+    /// yes or no.
     pub fn answering(answer: bool) -> Self {
         Self {
             answer,
+            at_terminal: true,
             questions: Vec::new(),
             aborted: Vec::new(),
+        }
+    }
+
+    /// A prompter for a run with no terminal, such as CI, which a command
+    /// that asks only when it can does not ask, and which refuses a question
+    /// as a real run does.
+    pub fn without_terminal() -> Self {
+        Self {
+            at_terminal: false,
+            ..Self::answering(false)
         }
     }
 }
@@ -390,10 +423,13 @@ impl ScriptedPrompter {
 impl Prompter for ScriptedPrompter {
     async fn ask(
         &mut self,
-        _verb: &str,
-        _id: &str,
+        verb: &str,
+        id: &str,
         question: impl std::future::Future<Output = String>,
     ) -> Result<bool> {
+        if !self.at_terminal {
+            return Err(crate::commands::no_terminal_refusal(verb, id));
+        }
         self.questions
             .push(question.await);
         Ok(self.answer)
@@ -405,6 +441,10 @@ impl Prompter for ScriptedPrompter {
     ) {
         self.aborted
             .push(line.to_owned());
+    }
+
+    fn can_ask(&self) -> bool {
+        self.at_terminal
     }
 }
 

@@ -307,7 +307,11 @@ real run and `ScriptedPrompter` in tests, and `refuse_before_connecting` refuses
 no terminal before anything is sent. The `secrets delete`, `users delete`, `identities
 deactivate`, and `identities transfer` questions read the name from the list rather than
 the entity's own route, which answers with the secret's value or the identity's key pair,
-or, for a user, sends a `user.accessed` integration event. A `secrets delete` that asked
+or, for a user, sends a `user.accessed` integration event. Before a `secrets delete`
+asks, `agent_stream/secret_usage.rs` reads `/v1/pipes` once and names the surfaces whose
+key or header reference fields hold the secret's `id` or `secret_id`, taking both from the
+record the name lookup already read; when a list can't be read it prints a `warning:` that
+the check did not run. A `secrets delete` that asked
 deletes the id the question named, without looking it up again. `identities
 transfer` reads its document before asking, names its `new_controller` in the question,
 and sends that same document. Before asking, `revoke-user` counts the hash's grants
@@ -620,10 +624,11 @@ override the feature (`VARIANT_FIELDS`), and say when a feature does nothing on 
 or `ide_catalog` surface. Both then go through `update`'s own `save`: the stale check, the
 dry run, the no-change case, and the output. Names inside an object the surface already
 has are checked as `update` checks them, `--allow-new-field` included. The feature name,
-the surface id, the shape of the settings, and the `--item` or `--all` flags are checked
-once, before a connection is resolved, by `AddFeatureArgs::checked` and
-`RemoveFeatureArgs::checked`, which return the `FeatureAddition` or `FeatureRemoval` that
-`add` and `remove` take, and `features` with no id needs no connection. When the send of a
+the shape of the settings, and the `--item` or `--all` flags are checked once, before a
+connection is resolved, by `AddFeatureArgs::checked` and `RemoveFeatureArgs::checked`,
+which return the `FeatureAddition` or `FeatureRemoval` that `add` and `remove` take. The
+surface's ID or name is looked up in the surface list by `surfaces/lookup.rs` once
+connected, and `features` with no id needs no connection. When the send of a
 save fails, `SaveFailure` in `surfaces.rs` sorts the error: never sent (a connect
 `reqwest::Error`) and refused (a status below 500) print as they are, a
 success answer that is not JSON says it could not be read, a server error says the surface
@@ -655,16 +660,20 @@ Every file in [`src/`](src/) and what it owns.
 
 | Module | Owns |
 | --- | --- |
-| [`main.rs`](src/main.rs) | Entry point. Secret warnings, parsing, the environment note, then `interactive::run` or `commands::run`. Prints the final `error:` and sets the exit status. |
+| [`main.rs`](src/main.rs) | Entry point. Secret warnings, parsing, the environment note, then `interactive::run` or `commands::run`. Prints the final error through `error_output`, as an `error:` line or, with `--output json`, one JSON object, and sets the exit status. |
 | [`commands.rs`](src/commands.rs) | The clap definitions (`Cli`, `Command`, every subcommand enum), their help text, `dispatch_with`, connection and token resolution, every group handler, and the print helpers. |
 | [`client.rs`](src/client.rs) | `GatewayClient`, the shared HTTP client, path checks, `gateway_error`, redaction, and the terminal sanitisers. |
 | [`config.rs`](src/config.rs) | `Config` and `Connection`, the `config.toml` and `agent-stream.toml` paths and file permissions, host normalisation, the plain-http rules, and legacy token migration. |
 | [`credentials.rs`](src/credentials.rs) | The `CredentialStore` trait, including the bound-host methods, and `OsCredentialStore` over `keyring`, one instance per product's keyring service. |
 | [`product.rs`](src/product.rs) | `Product`, the token prefixes of each product, the anonymous probe of a host's public permission list, `check_product`, which stops a command aimed at the other product in a binary built with the `agent-stream` feature and does nothing in one built without it, `remembering_probes`, which keeps a host's answer for the length of an interactive shell, and the names messages give each product (`message_name`, `message_subject`, `connection_noun`, `surface_noun`). |
-| [`agent_stream/`](src/agent_stream/) | `fabric agent-stream` (feature `agent-stream` only): the clap definitions, global flags, and dispatch in `mod.rs` (`api` and `shell` included), one file per command group (`config.rs`, `login.rs` for `login` and `logout`, `whoami.rs`, `surfaces.rs` with its child `surfaces/features.rs`, `prompts.rs`, `members.rs`, `teams.rs`, `providers.rs` with `providers/connect.rs` and `providers/credential.rs`, `tokens.rs`, which maps onto the shared access token commands, and `secrets.rs`, `users.rs`, `identities.rs`, `api_keys.rs`, `policies.rs`, `connections.rs`, `connection_points.rs`, `mediators.rs`, `settings.rs`, `user_settings.rs`, `terms.rs`, `notifications.rs`, `tenant_ownership.rs`, `certificates.rs`, `credential_providers.rs`, `jwt_verification_strategies.rs`, `delegation_vault.rs`, `integrations.rs`, `audit.rs`, `metrics.rs`, and `logs.rs`, which map onto the shared commands through `run_shared`: the Agent Gateway enums, or `OwnershipChange`, which both products' `tenant-ownership` map onto, and `governance.rs` and `drift.rs`), the helpers those last two share (`prompt_content.rs` hides prompt content, `request.rs` builds query strings and names the permission a 403 lacked, and `when.rs` reads `--since`, `--until` and `--window`), `records.rs` for what `members`, `teams`, and `prompts` share, and `test_support.rs` for what their tests share, including a scripted Agent Stream. |
+| [`agent_stream/`](src/agent_stream/) | `fabric agent-stream` (feature `agent-stream` only): the clap definitions, global flags, and dispatch in `mod.rs` (`api` and `shell` included), one file per command group (`config.rs`, `login.rs` for `login` and `logout`, `whoami.rs`, `surfaces.rs` with its children `surfaces/features.rs`, `surfaces/list.rs` for `list --type`, `surfaces/lookup.rs`, which turns a surface name into its ID, `surfaces/create_checks.rs`, the pipe type checks `create` runs before it sends, and `surfaces/update_prompt.rs`, the question `update` asks before it saves, `prompts.rs`, `members.rs`, `teams.rs`, `providers.rs` with `providers/connect.rs` and `providers/credential.rs`, `tokens.rs`, which maps onto the shared access token commands, and `secrets.rs`, `users.rs`, `identities.rs`, `api_keys.rs`, `policies.rs`, `connections.rs`, `connection_points.rs`, `mediators.rs`, `settings.rs`, `user_settings.rs`, `terms.rs`, `notifications.rs`, `tenant_ownership.rs`, `certificates.rs`, `credential_providers.rs`, `jwt_verification_strategies.rs`, `delegation_vault.rs`, `integrations.rs`, `audit.rs`, `metrics.rs`, and `logs.rs`, which map onto the shared commands through `run_shared`: the Agent Gateway enums, or `OwnershipChange`, which both products' `tenant-ownership` map onto, and `governance.rs` and `drift.rs`), the helpers those last two share (`prompt_content.rs` hides prompt content, `request.rs` builds query strings and names the permission a 403 lacked, and `when.rs` reads `--since`, `--until` and `--window`), `records.rs` for what `members`, `teams`, and `prompts` share, `secret_usage.rs`, which lists the surfaces that use a secret before `secrets delete` asks, and `test_support.rs` for what their tests share, including a scripted Agent Stream. |
 | [`browser_login.rs`](src/browser_login.rs) | Loopback listener, PKCE, the callback, and the code exchange. |
 | [`interactive.rs`](src/interactive.rs) | The `shell` command's read loop and line parsing. |
 | [`tables.rs`](src/tables.rs) | `Layout`, `Column`, `Scope`, every list layout, and the cell helpers. |
+| [`error_output.rs`](src/error_output.rs) | How a failed command prints its error: an `error:` line, or one JSON object with `--output json`. |
+| [`issued.rs`](src/issued.rs) | The result block a token or API key `create` or `rotate` prints on standard error: name, ID, expiry, and where the secret went. |
+| [`expiry.rs`](src/expiry.rs) | The check on `tokens create --expires-at`, shared by both products. |
+| [`rfc3339.rs`](src/rfc3339.rs) | Reading and writing RFC 3339 times, shared by the commands that take a time, those that show how far away one is, and those that send one. |
 | [`features.rs`](src/features.rs) | The surface feature registry and feature merge patches. |
 | [`surface_patch.rs`](src/surface_patch.rs) | The `surfaces update` path syntax and merge patch builder. |
 | [`surface_validate.rs`](src/surface_validate.rs) | Local merge patch application and the required-field check. |

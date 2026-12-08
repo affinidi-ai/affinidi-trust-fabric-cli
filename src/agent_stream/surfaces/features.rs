@@ -70,7 +70,7 @@ struct Feature {
 /// The features `add-feature` and `remove-feature` take, from the fields of
 /// `PipeConfig` in Agent Stream's `src/pipes/config.rs`. Each `field` must be
 /// in [`SURFACE_FIELDS`](super::SURFACE_FIELDS).
-const FEATURES: [Feature; 15] = [
+const FEATURES: [Feature; 16] = [
     Feature {
         key: "rate-limit",
         alias: None,
@@ -206,13 +206,22 @@ const FEATURES: [Feature; 15] = [
         reach: Reach::ModelCalls,
         about: "Retries a failed call with backoff",
     },
+    Feature {
+        key: "opa-policy",
+        alias: Some("opa"),
+        field: "opa_policy",
+        kind: Kind::Setting,
+        switch: None,
+        reach: Reach::AnySurface,
+        about: "Checks each request against stored Rego policies by id; off unless `enabled`",
+    },
 ];
 
 /// The surface fields a variant can set its own value of, from
 /// `PipeVariantOverrides` in Agent Stream's `src/pipes/pipe_variants.rs`. A
 /// variant overrides one when it sets it, and a variant with `complete` set
 /// takes every one of them from itself, an empty one included.
-const VARIANT_FIELDS: [&str; 9] = [
+const VARIANT_FIELDS: [&str; 10] = [
     "prompt_guard",
     "judge",
     "jury",
@@ -222,6 +231,7 @@ const VARIANT_FIELDS: [&str; 9] = [
     "retry_policy",
     "cost_tracking",
     "usage_alerts",
+    "opa_policy",
 ];
 
 /// The field of the cost-tracking feature. Agent Stream prices the surface's
@@ -229,6 +239,11 @@ const VARIANT_FIELDS: [&str; 9] = [
 /// whatever `enabled` says, and counts the monthly budget only while
 /// `enabled` is true.
 const COST_TRACKING: &str = "cost_tracking";
+
+/// The field of the OPA policy feature. Agent Stream reads a missing
+/// `enabled` as false (`PipeOpaConfig` in its `src/pipes/config.rs`), so the
+/// policy is checked only while `enabled` is true.
+const OPA_POLICY: &str = "opa_policy";
 
 /// The settings of `cost_tracking` that `add-feature` keeps from the stored
 /// ones when the settings given leave them out.
@@ -252,7 +267,7 @@ const BUDGET_PERMISSION: &str = "metrics.view";
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("settings").required(true).args(["json", "file"])))]
 pub struct AddFeatureArgs {
-    /// ID of the surface (see `fabric agent-stream surfaces list`).
+    /// ID or name of the surface (see `fabric agent-stream surfaces list`).
     id: String,
     /// Feature name or alias (see `fabric agent-stream surfaces features`).
     feature: String,
@@ -276,7 +291,7 @@ pub struct AddFeatureArgs {
 
 #[derive(Debug, Args)]
 pub struct RemoveFeatureArgs {
-    /// ID of the surface (see `fabric agent-stream surfaces list`).
+    /// ID or name of the surface (see `fabric agent-stream surfaces list`).
     id: String,
     /// Feature name or alias (see `fabric agent-stream surfaces features`).
     feature: String,
@@ -292,13 +307,13 @@ pub struct RemoveFeatureArgs {
     dry_run: bool,
 }
 
-/// An `add-feature` whose surface id, feature, and settings passed the
-/// checks that need no connection, ready for [`add`].
+/// An `add-feature` whose feature and settings passed the checks that need
+/// no connection, ready for [`add`].
 #[derive(Debug)]
 pub struct FeatureAddition {
-    id: String,
-    /// The API path of the surface.
-    path: String,
+    /// The surface's ID or name as typed, until the caller looks it up and
+    /// sets the ID.
+    pub(super) id: String,
     feature: &'static Feature,
     /// The settings read from --json or --file, a JSON object.
     settings: Value,
@@ -306,13 +321,13 @@ pub struct FeatureAddition {
     dry_run: bool,
 }
 
-/// A `remove-feature` whose surface id, feature, and --item or --all passed
-/// the checks that need no connection, ready for [`remove`].
+/// A `remove-feature` whose feature, and --item or --all, passed the checks
+/// that need no connection, ready for [`remove`].
 #[derive(Debug)]
 pub struct FeatureRemoval {
-    id: String,
-    /// The API path of the surface.
-    path: String,
+    /// The surface's ID or name as typed, until the caller looks it up and
+    /// sets the ID.
+    pub(super) id: String,
     feature: &'static Feature,
     /// The one list item to remove, or `None` to remove the whole feature.
     item: Option<String>,
@@ -320,12 +335,11 @@ pub struct FeatureRemoval {
 }
 
 impl AddFeatureArgs {
-    /// Checks, before any connection is made, that the surface id and the
-    /// feature name are ones the command can use, and reads the settings
-    /// from --json or --file, which must be JSON of the shape the feature
-    /// takes.
+    /// Checks, before any connection is made, that the feature name is one
+    /// the command can use, and reads the settings from --json or --file,
+    /// which must be JSON of the shape the feature takes. The surface's ID
+    /// or name is looked up once connected.
     pub fn checked(self) -> Result<FeatureAddition> {
-        let path = surface_path(&self.id)?;
         let feature = lookup(&self.feature)?;
         let settings = match (&self.json, &self.file) {
             (Some(text), _) => serde_json::from_str(text).context("parse --json as JSON")?,
@@ -335,7 +349,6 @@ impl AddFeatureArgs {
         check_shape(feature, &settings)?;
         Ok(FeatureAddition {
             id: self.id,
-            path,
             feature,
             settings,
             allow_new_field: self.allow_new_field,
@@ -345,16 +358,15 @@ impl AddFeatureArgs {
 }
 
 impl RemoveFeatureArgs {
-    /// Checks, before any connection is made, that the surface id and the
-    /// feature name are ones the command can use, and that --item or --all
-    /// is given for a list feature and neither for a setting.
+    /// Checks, before any connection is made, that the feature name is one
+    /// the command can use, and that --item or --all is given for a list
+    /// feature and neither for a setting. The surface's ID or name is looked
+    /// up once connected.
     pub fn checked(self) -> Result<FeatureRemoval> {
-        let path = surface_path(&self.id)?;
         let feature = lookup(&self.feature)?;
         check_remove_flags(feature, self.item.is_some() || self.all)?;
         Ok(FeatureRemoval {
             id: self.id,
-            path,
             feature,
             item: self.item,
             dry_run: self.dry_run,
@@ -626,7 +638,8 @@ fn overriding_variants(
 /// with an `enabled` flag, else `set`, and the number of items of a list,
 /// with a note when its switch is off. Cost tracking that is off but has a
 /// price set shows `off (prices used)`, since Agent Stream prices calls with
-/// them whatever `enabled` says. `not set` when only variants set it.
+/// them whatever `enabled` says. An OPA policy with no `enabled` shows `off`,
+/// since Agent Stream reads it as false. `not set` when only variants set it.
 fn state(
     surface: &Value,
     feature: &Feature,
@@ -643,6 +656,7 @@ fn state(
             Some(true) => "on".to_owned(),
             Some(false) if feature.field == COST_TRACKING && has_price(value) => "off (prices used)".to_owned(),
             Some(false) => "off".to_owned(),
+            None if feature.field == OPA_POLICY => "off".to_owned(),
             None => "set".to_owned(),
         },
         Kind::List { .. } => {
@@ -691,12 +705,12 @@ pub async fn add(
 ) -> Result<Option<String>> {
     let FeatureAddition {
         id,
-        path,
         feature,
         settings,
         allow_new_field,
         dry_run,
     } = addition;
+    let path = surface_path(&id)?;
     let before = read_live_surface(client, &path, &id).await?;
     let changed = with_feature_added(feature, &before, settings, allow_new_field, &id)?;
     for note in &changed.notes {
@@ -880,13 +894,8 @@ pub async fn remove(
     removal: FeatureRemoval,
     output: Output,
 ) -> Result<Option<String>> {
-    let FeatureRemoval {
-        id,
-        path,
-        feature,
-        item,
-        dry_run,
-    } = removal;
+    let FeatureRemoval { id, feature, item, dry_run } = removal;
+    let path = surface_path(&id)?;
     let before = read_live_surface(client, &path, &id).await?;
     let changed = with_feature_removed(feature, &before, item.as_deref(), &id)?;
     for note in &changed.notes {
@@ -1044,8 +1053,8 @@ mod tests {
             super::{
                 AgentStreamCommand,
                 test_support::{
-                    HANG_UP, Route, UnusedKeyring, json_file, request_body, run_stream, saved_login,
-                    scripted_agent_stream, start_lines, stream_args,
+                    HANG_UP, Route, UnusedKeyring, json_file, request_body, run_stream, saved_login, scripted_surfaces,
+                    start_lines, stream_args,
                 },
             },
             DRY_RUN_UPDATE_NOTE, SURFACE_FIELDS, SurfaceCommand,
@@ -1124,13 +1133,30 @@ mod tests {
         }
     }
 
-    /// The JSON body of the recorded request at `index`.
+    /// The surface list a command reads to look up a surface by name.
+    const LIST_LINE: &str = "GET /api/v1/pipes HTTP/1.1";
+
+    /// The JSON body of the recorded request at `index`, leaving out the
+    /// surface list read by the name lookup.
     fn sent_json(
         requests: &Arc<Mutex<Vec<String>>>,
         index: usize,
     ) -> Value {
         let requests = requests.lock().unwrap();
-        serde_json::from_str(request_body(&requests[index])).expect("a JSON body")
+        let sent: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.lines().next() != Some(LIST_LINE))
+            .collect();
+        serde_json::from_str(request_body(sent[index])).expect("a JSON body")
+    }
+
+    /// The start lines of the recorded requests, leaving out the surface list
+    /// read by the name lookup, which `lookup`'s own tests cover.
+    fn past_lookup(requests: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        start_lines(requests)
+            .into_iter()
+            .filter(|line| line != LIST_LINE)
+            .collect()
     }
 
     fn stored() -> Value {
@@ -1139,7 +1165,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_feature_replaces_a_setting_whole_after_reading_twice() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let printed = printed_change(
             &host,
@@ -1149,7 +1175,7 @@ mod tests {
         .await
         .expect("add-feature");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let mut expected = stored();
         expected["rate_limit"] = serde_json::from_str(RATE_LIMIT).unwrap();
         assert_eq!(sent_json(&requests, 2), expected, "tokens_per_minute is gone, so the field was replaced");
@@ -1164,13 +1190,13 @@ mod tests {
 
     #[tokio::test]
     async fn add_feature_appends_a_list_item_and_turns_on_its_switch() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "add-feature", "s-1", "routing-rules", "--json", ROUTING_RULE])
             .await
             .expect("add-feature routing-rules");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let sent = sent_json(&requests, 2);
         assert_eq!(sent["routing_rules"], json!([serde_json::from_str::<Value>(ROUTING_RULE).unwrap()]));
         assert_eq!(sent["routing_enabled"], true);
@@ -1178,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_feature_appends_after_the_items_already_there() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(
             &host,
@@ -1198,7 +1224,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_feature_refuses_an_item_whose_id_is_already_in_the_list() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(
             &host,
@@ -1211,12 +1237,12 @@ mod tests {
             error.to_string(),
             "'usage_limits' already has an item with id 'tokens': remove it first to replace it"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
     async fn add_feature_stops_when_the_surface_was_saved_meanwhile() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_MOVED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, GET_MOVED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "rate-limit", "--json", RATE_LIMIT])
             .await
@@ -1228,12 +1254,12 @@ mod tests {
                 .contains("was saved by someone else after it was read"),
             "{error}"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
     async fn add_feature_dry_run_sends_no_put() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let printed = printed_change(
             &host,
@@ -1260,12 +1286,12 @@ mod tests {
                 .as_str()
             )
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
     async fn add_feature_refuses_a_new_name_in_a_setting_the_surface_has_unless_allowed() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let typo = r#"{"enabled":true,"requests_per_minte":120}"#;
 
         let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "rate-limit", "--json", typo])
@@ -1280,12 +1306,12 @@ mod tests {
             "`rate_limit.requests_per_minte` in the feature settings is not in the surface as read; pass \
              --allow-new-field to add it as a new field; did you mean `rate_limit.requests_per_minute`?"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, GET_LINE, PUT_LINE]);
     }
 
     #[tokio::test]
     async fn add_feature_does_not_check_names_in_a_setting_the_surface_lacks() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let file = json_file(
             r#"{"enabled":true,"targets":[{"llm":{"provider_type":"openai","model":"m-2","endpoint_url":"https://llm.example/v1"}}]}"#,
         );
@@ -1294,13 +1320,13 @@ mod tests {
             .await
             .expect("failover is a known field the surface does not have yet");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["failover"]["targets"][0]["llm"]["model"], "m-2");
     }
 
     #[tokio::test]
     async fn the_pii_alias_adds_the_prompt_guard() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "add-feature", "s-1", "pii", "--json", r#"{"enabled":true}"#])
             .await
@@ -1311,6 +1337,18 @@ mod tests {
 
         assert_eq!(sent_json(&requests, 2)["prompt_guard"], json!({"enabled": true}));
         assert_eq!(sent_json(&requests, 5)["prompt_guard"], json!({"enabled": false}));
+    }
+
+    #[tokio::test]
+    async fn the_opa_alias_sets_the_opa_policy() {
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
+        let policy = r#"{"enabled":true,"policy_definition_id":"pd-1"}"#;
+
+        run_surfaces(&host, &["surfaces", "add-feature", "s-1", "opa", "--json", policy])
+            .await
+            .expect("opa names opa-policy");
+
+        assert_eq!(sent_json(&requests, 2)["opa_policy"], serde_json::from_str::<Value>(policy).unwrap());
     }
 
     #[tokio::test]
@@ -1367,13 +1405,13 @@ mod tests {
 
     #[tokio::test]
     async fn remove_feature_unsets_a_setting() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "remove-feature", "s-1", "rate-limit"])
             .await
             .expect("remove-feature rate-limit");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let mut expected = stored();
         expected
             .as_object_mut()
@@ -1384,7 +1422,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_feature_removes_one_item_by_id_or_the_whole_list_with_all() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "remove-feature", "s-1", "usage-limits", "--item", "tokens"])
             .await
@@ -1393,7 +1431,7 @@ mod tests {
             .await
             .expect("remove the list");
 
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE, GET_LINE, PUT_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE, GET_LINE, GET_LINE, PUT_LINE]);
         assert_eq!(sent_json(&requests, 2)["usage_limits"], json!([]));
         assert!(
             sent_json(&requests, 5)
@@ -1421,7 +1459,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_feature_refuses_a_feature_or_item_the_surface_does_not_have() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let missing = run_surfaces(&host, &["surfaces", "remove-feature", "s-1", "judge"])
             .await
@@ -1432,7 +1470,7 @@ mod tests {
 
         assert_eq!(missing.to_string(), "surface 's-1' has no judge set, so there is nothing to remove");
         assert_eq!(no_item.to_string(), "'usage_limits' has no item 'spend'");
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -1474,31 +1512,68 @@ mod tests {
 
     #[tokio::test]
     async fn remove_feature_dry_run_sends_no_put() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "remove-feature", "s-1", "rate-limit", "--dry-run"])
             .await
             .expect("a dry run");
 
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[tokio::test]
-    async fn feature_commands_refuse_a_bad_id_before_any_connection() {
+    async fn feature_commands_never_send_a_reference_no_surface_has_in_a_path() {
+        let (host, requests) = scripted_surfaces(vec![GET_STORED]).await;
+
         for words in [
             vec!["surfaces", "add-feature", "../s-1", "rate-limit", "--json", "{}"],
             vec!["surfaces", "remove-feature", "s 1", "rate-limit"],
         ] {
-            let error = run_stream(&words, Config::default(), &UnusedKeyring)
+            let error = run_surfaces(&host, &words)
                 .await
-                .expect_err("the id breaks Agent Stream's rules");
+                .expect_err("no surface has that ID or name");
             assert!(
                 error
                     .to_string()
-                    .starts_with("a surface id"),
+                    .starts_with("surface not found: no surface has the ID or name"),
                 "{words:?}: {error}"
             );
         }
+        assert_eq!(start_lines(&requests), [LIST_LINE; 2]);
+    }
+
+    #[tokio::test]
+    async fn add_feature_and_remove_feature_take_a_surface_name() {
+        let named: Route = ("GET /api/v1/pipes", "HTTP/1.1 200 OK", r#"[{"id":"s-1","name":"Sales bot"}]"#);
+        let (host, requests) = scripted_surfaces(vec![named, GET_STORED, PUT_SAVED]).await;
+
+        for words in [
+            vec!["surfaces", "add-feature", "Sales bot", "rate-limit", "--json", RATE_LIMIT, "--dry-run"],
+            vec!["surfaces", "remove-feature", "Sales bot", "rate-limit", "--dry-run"],
+        ] {
+            run_surfaces(&host, &words)
+                .await
+                .unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+        }
+        assert_eq!(start_lines(&requests), [LIST_LINE, GET_LINE, LIST_LINE, GET_LINE]);
+    }
+
+    #[tokio::test]
+    async fn feature_commands_refuse_an_unknown_feature_before_any_connection() {
+        let error = run_stream(
+            &["surfaces", "add-feature", "Sales bot", "no-such-feature", "--json", "{}"],
+            Config::default(),
+            &UnusedKeyring,
+        )
+        .await
+        .expect_err("no feature has that name");
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("unknown feature `no-such-feature`"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
@@ -1554,7 +1629,7 @@ mod tests {
 
     #[tokio::test]
     async fn features_of_a_surface_shows_the_set_ones_and_how_to_remove_each() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let table = on_surface(&client, "s-1", Output::Table)
@@ -1587,7 +1662,7 @@ mod tests {
                 "overridden_by": [],
             })
         );
-        assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE]);
     }
 
     #[tokio::test]
@@ -1597,7 +1672,7 @@ mod tests {
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 502 Bad Gateway", ""),
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 504 Gateway Timeout", "upstream timed out"),
         ] {
-            let (host, requests) = scripted_agent_stream(vec![GET_STORED, put]).await;
+            let (host, requests) = scripted_surfaces(vec![GET_STORED, put]).await;
 
             let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "rate-limit", "--json", RATE_LIMIT])
                 .await
@@ -1606,7 +1681,7 @@ mod tests {
             let text = format!("{error:#}");
             assert!(text.starts_with(MAY_HAVE_BEEN_SAVED), "{put:?}: {text}");
             assert!(!text.contains(ACCESS_TOKEN), "{text}");
-            assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
+            assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
         }
     }
 
@@ -1616,7 +1691,7 @@ mod tests {
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 500 Internal Server Error", "Failed to update surface: timeout"),
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 503 Service Unavailable", ""),
         ] {
-            let (host, requests) = scripted_agent_stream(vec![GET_STORED, put]).await;
+            let (host, requests) = scripted_surfaces(vec![GET_STORED, put]).await;
 
             let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "rate-limit", "--json", RATE_LIMIT])
                 .await
@@ -1631,7 +1706,7 @@ mod tests {
                 "{put:?}: {text}"
             );
             assert!(text.contains(put.2), "{put:?}: {text}");
-            assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
+            assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
         }
     }
 
@@ -1641,7 +1716,7 @@ mod tests {
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 400 Bad Request", "Invalid LLM configuration: bad canary"),
             ("PUT /api/v1/pipes/s-1", "HTTP/1.1 409 Conflict", "Save blocked: surface 'Sales' has drifted"),
         ] {
-            let (host, requests) = scripted_agent_stream(vec![GET_STORED, put]).await;
+            let (host, requests) = scripted_surfaces(vec![GET_STORED, put]).await;
 
             let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "rate-limit", "--json", RATE_LIMIT])
                 .await
@@ -1650,13 +1725,13 @@ mod tests {
             let text = format!("{error:#}");
             assert!(text.contains(put.2), "{put:?}: {text}");
             assert!(!text.contains("may have been saved"), "{put:?}: {text}");
-            assert_eq!(start_lines(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
+            assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE], "{put:?}");
         }
     }
 
     #[tokio::test]
     async fn cost_tracking_names_are_checked_on_a_surface_without_cost_tracking() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let typo = r#"{"enabled":true,"monthly_budget":100,"alert_threshold_percent":80}"#;
         let good = r#"{"enabled":true,"monthly_budget_usd":100,"alert_threshold_percent":80}"#;
         assert!(
@@ -1668,7 +1743,7 @@ mod tests {
         let error = run_surfaces(&host, &["surfaces", "add-feature", "s-1", "cost-tracking", "--json", typo])
             .await
             .expect_err("monthly_budget is not a cost-tracking setting");
-        let sent_before_good = start_lines(&requests);
+        let sent_before_good = past_lookup(&requests);
         run_surfaces(&host, &["surfaces", "add-feature", "s-1", "cost-tracking", "--json", good])
             .await
             .expect("every name is a cost-tracking setting");
@@ -1707,8 +1782,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn features_lists_an_attached_opa_policy_and_shows_it_off_without_enabled() {
+        const OPA_ON: &str = r#"{"id":"s-1","name":"Sales","pipe_type":{"type":"webhook"},"status":"enabled","opa_policy":{"enabled":true,"policy_definition_id":"pd-1"}}"#;
+        const OPA_NO_ENABLED: &str = r#"{"id":"s-1","name":"Sales","pipe_type":{"type":"webhook"},"status":"enabled","opa_policy":{"policy_definition_id":"pd-1"}}"#;
+        for (surface, shown) in [(OPA_ON, "on "), (OPA_NO_ENABLED, "off")] {
+            let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", surface)]).await;
+            let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
+
+            let table = on_surface(&client, "s-1", Output::Table)
+                .await
+                .expect("features s-1");
+
+            assert_eq!(
+                table
+                    .lines()
+                    .collect::<Vec<_>>(),
+                [
+                    "FEATURE     FIELD       STATE  VARIANTS  REMOVE WITH".to_owned(),
+                    format!(
+                        "opa-policy  opa_policy  {shown}    -         fabric agent-stream surfaces remove-feature s-1 \
+                         opa-policy"
+                    ),
+                ],
+                "{surface}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn features_of_a_deleted_surface_shows_no_remove_command_and_says_it_is_deleted() {
-        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", DELETED)]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", DELETED)]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let table = on_surface(&client, "s-1", Output::Table)
@@ -1741,7 +1844,7 @@ mod tests {
 
     #[tokio::test]
     async fn budget_reads_the_budget_route_and_prints_a_table() {
-        let (host, requests) = scripted_agent_stream(vec![GET_BUDGET]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_BUDGET]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let table = budget(&client, "s-1", Output::Table)
@@ -1758,13 +1861,12 @@ mod tests {
             ["MONTH    SPENT   LIMIT    USED   REMAINING  EXCEEDED", "2026-11  $12.50  $100.00  12.5%  $87.50     no",]
         );
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), serde_json::from_str::<Value>(BUDGET).unwrap());
-        assert_eq!(start_lines(&requests), [BUDGET_LINE, BUDGET_LINE]);
+        assert_eq!(past_lookup(&requests), [BUDGET_LINE, BUDGET_LINE]);
     }
 
     #[tokio::test]
     async fn budget_with_no_spend_this_month_says_what_agent_stream_counts() {
-        let (host, _) =
-            scripted_agent_stream(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", NO_SPEND)]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", NO_SPEND)]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let printed = budget(&client, "s-1", Output::Table)
@@ -1780,8 +1882,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_budget_refused_with_no_reason_names_the_permission_it_needs() {
-        let (host, _) =
-            scripted_agent_stream(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", "")]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", "")]).await;
 
         let error = run_surfaces(&host, &["surfaces", "budget", "s-1"])
             .await
@@ -1801,8 +1902,7 @@ mod tests {
     #[tokio::test]
     async fn a_budget_refused_for_the_terms_says_so_and_does_not_blame_the_permission() {
         let (host, _) =
-            scripted_agent_stream(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", TERMS_REQUIRED)])
-                .await;
+            scripted_surfaces(vec![("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 403 Forbidden", TERMS_REQUIRED)]).await;
 
         let error = run_surfaces(&host, &["surfaces", "budget", "s-1"])
             .await
@@ -1811,32 +1911,6 @@ mod tests {
         let shown = format!("{error:#}");
         assert!(!shown.contains(BUDGET_PERMISSION), "{shown}");
         assert!(shown.contains("accept the required Terms and Conditions"), "{shown}");
-    }
-
-    #[tokio::test]
-    async fn budget_and_features_refuse_a_bad_id_before_any_connection() {
-        for words in [["surfaces", "budget", "../access-tokens"], ["surfaces", "features", "s 1"]] {
-            let error = run_stream(&words, Config::default(), &UnusedKeyring)
-                .await
-                .expect_err("the id breaks Agent Stream's rules");
-            assert!(
-                error
-                    .to_string()
-                    .starts_with("a surface id"),
-                "{words:?}: {error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn budget_refuses_a_bad_id_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![GET_BUDGET]).await;
-
-        run_surfaces(&host, &["surfaces", "budget", "../access-tokens"])
-            .await
-            .expect_err("the id breaks Agent Stream's rules");
-
-        assert!(start_lines(&requests).is_empty());
     }
 
     #[test]
@@ -1949,7 +2023,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_and_remove_feature_print_the_saved_surface_with_output_json() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let added = printed_change(
             &host,
@@ -1963,7 +2037,7 @@ mod tests {
             .expect("remove-feature --output json");
 
         assert_eq!(
-            start_lines(&requests),
+            past_lookup(&requests),
             [GET_LINE, GET_LINE, PUT_LINE, GET_LINE, GET_LINE, GET_LINE, PUT_LINE, GET_LINE]
         );
         for printed in [added, removed] {
@@ -2114,7 +2188,7 @@ mod tests {
 
     #[tokio::test]
     async fn cost_tracking_without_enabled_on_a_surface_that_has_none_is_refused_before_saving() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(
             &host,
@@ -2128,7 +2202,7 @@ mod tests {
             "cost-tracking needs `enabled` set to true or false, or Agent Stream refuses the surface: true counts \
              spend against the monthly budget, and false keeps only the prices"
         );
-        assert_eq!(start_lines(&requests), [GET_LINE]);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
 
     #[test]
@@ -2232,7 +2306,7 @@ mod tests {
 
     #[tokio::test]
     async fn features_of_a_surface_names_the_variants_and_a_feature_only_variants_set() {
-        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", WITH_VARIANTS)]).await;
+        let (host, _) = scripted_surfaces(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", WITH_VARIANTS)]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let table = on_surface(&client, "s-1", Output::Table)

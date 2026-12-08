@@ -819,7 +819,7 @@ if mock_only "MB-3 to MB-6"; then
       "HTTP ${status} $(error_code bad-json), model called ${model_calls:-an unread number of} times"
   fi
 
-  if as surfaces update "${surface}" --set request_timeout_seconds=5 >/dev/null; then
+  if as surfaces update "${surface}" --yes --set request_timeout_seconds=5 >/dev/null; then
     slow_before="$(mock_hits slow)"
     status="$(chat slow "${caller_key}" "$(chat_body "[e2e:slow] Say hello")" --max-time 40)"
     elapsed="$(cut -d' ' -f2 "${out_dir}/slow.status")"
@@ -837,7 +837,7 @@ if mock_only "MB-3 to MB-6"; then
   fi
 
   # Agent Stream only counts failures for a surface that sets circuit_breaker.
-  if as surfaces update "${surface}" \
+  if as surfaces update "${surface}" --yes \
     --set 'circuit_breaker={"failure_threshold":5,"timeout_seconds":60,"reset_timeout_seconds":30}' >/dev/null; then
     opened_after=""
     unread=""

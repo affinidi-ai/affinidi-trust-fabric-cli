@@ -18,7 +18,9 @@ use crate::{
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
+    issued::{Expiry, Issued, SecretTo},
     product::{self, Given, Product},
+    rfc3339::rfc3339_utc,
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
     tool_gate_preview::{self, Conditions, Gating, Preview, ToolPreview, Verdict},
@@ -128,6 +130,16 @@ impl Cli {
         match self.appliance {
             Appliance::AgentStream(args) => *args,
             Appliance::AgentGateway(_) => panic!("the test parsed an Agent Gateway command"),
+        }
+    }
+
+    /// The `--output` format of this command, which also decides how its
+    /// error prints.
+    pub(crate) fn output(&self) -> Output {
+        match &self.appliance {
+            Appliance::AgentGateway(gateway) => gateway.output,
+            #[cfg(feature = "agent-stream")]
+            Appliance::AgentStream(stream) => stream.output(),
         }
     }
 
@@ -1790,9 +1802,10 @@ pub(crate) struct AccessTokenCreateArgs {
     /// scopes. Use it only when a limited token will not do.
     #[arg(long, conflicts_with = "scopes")]
     full_role: bool,
-    /// RFC 3339 expiry timestamp, for example 2027-01-01T00:00:00Z. Defaults
-    /// to 90 days from now.
-    #[arg(long)]
+    /// RFC 3339 expiry timestamp with a time and an offset, for example
+    /// 2027-01-01T00:00:00Z; a date alone or any other value is refused.
+    /// Defaults to 90 days from now.
+    #[arg(long, value_parser = crate::expiry::expires_at)]
     expires_at: Option<String>,
     /// Resource the token is limited to, as
     /// TENANT:${header}:<resource-kind>:<id-pattern>, where ${header} names
@@ -2349,11 +2362,18 @@ pub(crate) trait Prompter {
         &mut self,
         line: &str,
     );
+
+    /// Whether a question can be answered here. A command that saves as it
+    /// always has when nobody can answer, such as `surfaces update`, asks
+    /// only when this is true.
+    fn can_ask(&self) -> bool;
 }
 
 /// The [`Prompter`] of a real run: it asks on standard error, reads the answer
-/// from a terminal through [`confirm_action`], and prints the line saying the
-/// action was not taken on standard output.
+/// from a terminal through [`confirm_action`], prints the line saying the
+/// action was not taken on standard output, and can ask only when standard
+/// input and standard error are both a terminal, so a question is never
+/// written to a file nobody reads.
 #[cfg(feature = "agent-stream")]
 pub(crate) struct AtTheTerminal;
 
@@ -2373,6 +2393,10 @@ impl Prompter for AtTheTerminal {
         line: &str,
     ) {
         println!("{line}");
+    }
+
+    fn can_ask(&self) -> bool {
+        io::stdin().is_terminal() && io::stderr().is_terminal()
     }
 }
 
@@ -2786,27 +2810,33 @@ impl SharedCommand {
     }
 
     /// This command, with the secret of a `secrets delete` that asks first
-    /// given by the id [`resolve_id`] finds for the id, secret_id or name
+    /// given by the id [`resolve_entity`] finds for the id, secret_id or name
     /// typed, so the question names the secret that is deleted, and an unknown
-    /// or ambiguous reference is refused before anything is asked. Every other
-    /// command comes back as it is.
+    /// or ambiguous reference is refused before anything is asked. The secret's
+    /// record from the list comes back with it, so the check of which surfaces
+    /// use it reads no list of secrets again; it is `None` when the list could
+    /// not be read. Every other command comes back as it is, with `None`.
     async fn with_resolved_secret(
         self,
         client: &GatewayClient,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<Value>)> {
         match self {
             Self::Secrets {
                 command: SecretCommand::Delete { secret },
                 reveal,
                 ask_first: true,
-            } => Ok(Self::Secrets {
-                command: SecretCommand::Delete {
-                    secret: resolve_id(client, &SECRET_LOOKUP, &secret).await?,
-                },
-                reveal,
-                ask_first: true,
-            }),
-            command => Ok(command),
+            } => {
+                let (id, entity) = resolve_entity(client, &SECRET_LOOKUP, &secret).await?;
+                Ok((
+                    Self::Secrets {
+                        command: SecretCommand::Delete { secret: id },
+                        reveal,
+                        ask_first: true,
+                    },
+                    entity,
+                ))
+            }
+            command => Ok((command, None)),
         }
     }
 
@@ -2861,7 +2891,7 @@ async fn run_shared_command(
     output: Output,
     prompter: &mut impl Prompter,
 ) -> Result<()> {
-    let command = command
+    let (command, secret_record) = command
         .with_resolved_certificate(client)
         .await?
         .with_resolved_secret(client)
@@ -2872,6 +2902,17 @@ async fn run_shared_command(
             .with_grant_count(client)
             .await
             .with_transfer(transfer.as_ref());
+        if let SharedCommand::Secrets {
+            command: SecretCommand::Delete { secret },
+            ..
+        } = &command
+        {
+            for line in
+                crate::agent_stream::secret_usage::lines_before_delete(client, secret, secret_record.as_ref()).await
+            {
+                eprintln!("{line}");
+            }
+        }
         if !prompter
             .ask(confirmation.verb, confirmation.id, confirmation.question(client))
             .await?
@@ -9604,11 +9645,13 @@ pub(crate) struct SecretCreateArgs {
     #[arg(long, required_unless_present = "file")]
     pub(crate) secret_id: Option<String>,
     /// Secret value, stored exactly as given including any whitespace. It
-    /// stays in shell history; prefer --value-stdin.
+    /// stays in shell history; prefer --value-stdin. An empty value is
+    /// refused.
     #[arg(long, conflicts_with = "value_stdin")]
     pub(crate) value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
     /// is removed; use --file when a final newline matters, as in a PEM block.
+    /// Empty input is refused.
     #[arg(long)]
     pub(crate) value_stdin: bool,
     /// What the secret is for.
@@ -9998,6 +10041,7 @@ async fn run_secrets(
             } else {
                 secret_create_body(args)?
             };
+            refuse_empty_secret_value(&body)?;
             client
                 .request(Method::POST, &format!("{SECRETS_PATH}/new"), Some(body))
                 .await?
@@ -10005,6 +10049,7 @@ async fn run_secrets(
         SecretCommand::Update { secret, file } => {
             let body = read_json(&file)?;
             check_secret_update(client.product(), &body)?;
+            refuse_empty_secret_update(&body)?;
             let id = resolve_id(client, &SECRET_LOOKUP, &secret).await?;
             updated = Some(id.clone());
             client
@@ -10018,11 +10063,34 @@ async fn run_secrets(
     };
     if !reveal {
         mask_keys(&mut value, &["value"]);
+    } else if holds_text_under(&value, "value") {
+        eprintln!("{SECRET_REVEAL_WARNING}");
     }
     if let Some(id) = updated {
         return Ok(report_update(value, confirmation_line("Updated", "secret", &id), output));
     }
     Ok(Some(value))
+}
+
+/// What a `secrets` command with --reveal prints on standard error, before
+/// the output, when the answer carries a secret value.
+const SECRET_REVEAL_WARNING: &str =
+    "warning: this output contains a secret value in plain text; do not share or log it";
+
+/// Whether `value` has a text field named `key` at any depth.
+fn holds_text_under(
+    value: &Value,
+    key: &str,
+) -> bool {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .any(|(name, child)| (name == key && child.is_string()) || holds_text_under(child, key)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| holds_text_under(item, key)),
+        _ => false,
+    }
 }
 
 /// What `secrets get --reveal` adds on standard error when Agent Stream
@@ -10130,6 +10198,40 @@ fn secret_create_body(args: SecretCreateArgs) -> Result<Value> {
     }
     reject_masked_values(&body)?;
     Ok(body)
+}
+
+/// Refuses a secret to create whose `value` is empty text, from --value,
+/// --value-stdin, or --file, so the same empty value gets the same answer
+/// from every flag.
+fn refuse_empty_secret_value(body: &Value) -> Result<()> {
+    if body
+        .get("value")
+        .and_then(Value::as_str)
+        == Some("")
+    {
+        bail!(
+            "the secret value is empty, so there is nothing to store; give the value with --value, \
+             --value-stdin, or as \"value\" in --file"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a secret update document whose `value` is empty text while
+/// `update_value` is true. Agent Gateway and Agent Stream both store that
+/// empty value as the new secret, so every caller using it would fail.
+fn refuse_empty_secret_update(body: &Value) -> Result<()> {
+    if body.get("update_value") == Some(&Value::Bool(true))
+        && body
+            .get("value")
+            .and_then(Value::as_str)
+            == Some("")
+    {
+        bail!(
+            "the update document sets an empty \"value\" with \"update_value\": true, so the stored secret would be blanked; give the new value, or drop \"value\" and \"update_value\" to keep the stored one"
+        );
+    }
+    Ok(())
 }
 
 /// Refuses a secret update document that sets `value` without an
@@ -10304,16 +10406,29 @@ fn placeholder_segments<'a>(
     }
 }
 
-/// Reads a secret value from standard input. Unlike a bearer token the value
-/// is kept verbatim — trailing spaces and interior newlines are significant
-/// in PEM blocks and signing keys — apart from the single line ending a
-/// shell pipeline appends.
+/// Reads a secret value from standard input with [`stdin_secret_value`].
 fn read_stdin_secret() -> Result<String> {
     let mut value = String::new();
     io::stdin()
         .read_to_string(&mut value)
         .context("read secret value from standard input")?;
-    Ok(strip_one_line_ending(value))
+    stdin_secret_value(value)
+}
+
+/// The secret value in `text` read from standard input. Unlike a bearer token
+/// the value is kept verbatim (trailing spaces and interior newlines are
+/// significant in PEM blocks and signing keys) apart from the single line
+/// ending a shell pipeline appends. Nothing left after that is refused, so
+/// an empty pipe never stores an empty secret.
+fn stdin_secret_value(text: String) -> Result<String> {
+    let value = strip_one_line_ending(text);
+    if value.is_empty() {
+        bail!(
+            "standard input was empty, so there is no secret value to store; pipe the value in, such as \
+             --value-stdin < key.txt"
+        );
+    }
+    Ok(value)
 }
 
 fn strip_one_line_ending(value: String) -> String {
@@ -10353,6 +10468,18 @@ async fn resolve_id(
     lookup: &Lookup,
     reference: &str,
 ) -> Result<String> {
+    resolve_entity(client, lookup, reference)
+        .await
+        .map(|(id, _)| id)
+}
+
+/// The id [`resolve_id`] finds, and the entity the list has for it, or
+/// `None` when the list was refused and the UUID typed was taken as it is.
+async fn resolve_entity(
+    client: &GatewayClient,
+    lookup: &Lookup,
+    reference: &str,
+) -> Result<(String, Option<Value>)> {
     let Lookup {
         base,
         noun,
@@ -10372,7 +10499,7 @@ async fn resolve_id(
         Err(error) => {
             let forbidden = response_status(&error) == Some(StatusCode::FORBIDDEN);
             if forbidden && is_uuid(reference) {
-                return Ok(reference.to_owned());
+                return Ok((reference.to_owned(), None));
             }
             let error = error.context(format!("list {noun}s to find '{shown}'"));
             // The gateway also answers a bare 403 for a resource-scope or tenant
@@ -10388,11 +10515,11 @@ async fn resolve_id(
     let entities = listed
         .as_array()
         .with_context(|| format!("{subject}'s {noun} list is not a JSON array"))?;
-    if entities
+    if let Some(entity) = entities
         .iter()
-        .any(|entity| string_field(entity, id_field) == Some(reference))
+        .find(|entity| string_field(entity, id_field) == Some(reference))
     {
-        return Ok(reference.to_owned());
+        return Ok((reference.to_owned(), Some(entity.clone())));
     }
     let mut matches: Vec<(&str, &Value)> = Vec::new();
     let mut without_id = 0;
@@ -10438,7 +10565,7 @@ async fn resolve_id(
                 product.command()
             )
         }
-        [(id, _)] => Ok((*id).to_owned()),
+        [(id, entity)] => Ok(((*id).to_owned(), Some((*entity).clone()))),
         _ => {
             let candidates = matches
                 .iter()
@@ -11452,13 +11579,14 @@ mod secrets_certs_tests {
         assert_eq!(request_lines(&requests), ["GET /api/v1/secrets HTTP/1.1", "PUT /api/v1/secrets/s-1 HTTP/1.1"]);
     }
 
-    /// Both document guards run before the lookup, so a refused document never
+    /// Every document guard runs before the lookup, so a refused document never
     /// reaches the gateway at all, not even as a list request.
     #[tokio::test]
     async fn secret_update_by_name_keeps_the_document_guards() {
         for (contents, expected) in [
             (r#"{"value":"sk_live_2"}"#.to_owned(), "\"update_value\": true"),
             (format!(r#"{{"value":"{MASKED_VALUE}","update_value":true}}"#), "--reveal"),
+            (r#"{"value":"","update_value":true}"#.to_owned(), "empty \"value\""),
         ] {
             let document = json_file(&contents);
             let (host, requests) = scripted_server(&[(OK, SECRET_LIST), (OK, r#"{"id":"s-1"}"#)]).await;
@@ -11889,6 +12017,56 @@ mod secrets_certs_tests {
                 .to_string()
                 .contains("--value or --value-stdin")
         );
+    }
+
+    #[test]
+    fn an_empty_update_value_is_refused_only_when_update_value_is_true() {
+        assert!(refuse_empty_secret_update(&json!({"value": "", "update_value": true})).is_err());
+        for kept in [
+            json!({"value": "", "update_value": false}),
+            json!({"value": " ", "update_value": true}),
+            json!({"value": "sk_live_2", "update_value": true}),
+            json!({"description": "Billing"}),
+        ] {
+            assert!(refuse_empty_secret_update(&kept).is_ok(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn an_empty_secret_value_from_value_or_a_file_is_refused_and_any_other_is_kept() {
+        let error = refuse_empty_secret_value(&json!({"name": "Stripe", "value": ""})).expect_err("empty");
+
+        assert_eq!(
+            error.to_string(),
+            "the secret value is empty, so there is nothing to store; give the value with --value, --value-stdin, \
+             or as \"value\" in --file"
+        );
+        for kept in [json!({"value": " "}), json!({"value": "sk_live"}), json!({"name": "Stripe"})] {
+            assert!(refuse_empty_secret_value(&kept).is_ok(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn an_empty_stdin_secret_value_is_refused_and_any_other_is_kept() {
+        for empty in ["", "\n", "\r\n"] {
+            let error = stdin_secret_value(empty.to_owned()).expect_err("nothing to store");
+            assert_eq!(
+                error.to_string(),
+                "standard input was empty, so there is no secret value to store; pipe the value in, such as \
+                 --value-stdin < key.txt",
+                "{empty:?}"
+            );
+        }
+        assert_eq!(stdin_secret_value(" \n".to_owned()).expect("a space"), " ");
+        assert_eq!(stdin_secret_value("sk_live\n".to_owned()).expect("a value"), "sk_live");
+    }
+
+    #[test]
+    fn a_secret_value_is_found_at_any_depth_only_when_it_is_text() {
+        assert!(holds_text_under(&json!({"id": "s-1", "value": "sk_live"}), "value"));
+        assert!(holds_text_under(&json!([{"id": "s-1"}, {"data": {"value": "sk_live"}}]), "value"));
+        assert!(!holds_text_under(&json!({"id": "s-1", "value": null}), "value"));
+        assert!(!holds_text_under(&json!([{"id": "s-1", "name": "Stripe"}]), "value"));
     }
 
     #[test]
@@ -13805,7 +13983,7 @@ fn print_api_key_secret(
     let key_id = value
         .get("key_id")
         .and_then(Value::as_str);
-    print_issued(value, output, verb, "API key", key_id, Some("secret"))
+    print_issued(value, output, verb, "API key", key_id, Some("secret"), None)
 }
 
 fn print_api_keys(
@@ -15134,7 +15312,7 @@ mod identity_access_tests {
             (&tables::PAYMENTS, "ID  STORE  SURFACE  STATUS  AMOUNT  CURRENCY  CREATED"),
             (&tables::AUDIT, "TIMESTAMP  EVENT  SURFACE  DECISION  DETAIL"),
             (&tables::GENERIC, "NAME  ID  DESCRIPTION"),
-            (&tables::TOKENS, "NAME  ID  STATUS  SCOPES  CREATED  EXPIRES"),
+            (&tables::TOKENS, "NAME  ID  STATUS  SCOPES  CREATED  EXPIRES  LAST USED"),
         ] {
             assert_eq!(tables::render_list(layout, &[json!({})])[0], header);
         }
@@ -15347,7 +15525,7 @@ pub(crate) async fn run_access_tokens(
             let value = client
                 .request(Method::POST, &path, None)
                 .await?;
-            print_issued(&value, output, "Rotated", "access token", Some(&args.id), Some("token"))?;
+            print_issued(&value, output, "Rotated", "access token", Some(&args.id), Some("token"), None)?;
         }
         AccessTokenCommand::Get { id } => {
             let value = client
@@ -15362,17 +15540,21 @@ pub(crate) async fn run_access_tokens(
             } else {
                 access_token_body(args)?
             };
-            if let Some(expires_at) = require_scopes_and_expiry_of(client.product(), &mut body, full_role, unix_now())?
-            {
-                eprintln!(
-                    "note: no expiry was given, so this token expires on {expires_at} ({DEFAULT_TOKEN_LIFETIME_DAYS} days from now)"
-                );
-            }
+            let expiry = match require_scopes_and_expiry_of(client.product(), &mut body, full_role, unix_now())? {
+                Some(at) => Some(Expiry::ByDefault {
+                    at,
+                    days: DEFAULT_TOKEN_LIFETIME_DAYS,
+                }),
+                None => body
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .map(|at| Expiry::Set(at.to_owned())),
+            };
             let value = client
                 .request(Method::POST, "/v1/access-tokens", Some(body))
                 .await
                 .map_err(|error| add_unknown_scope_hint_of(client.product(), error))?;
-            print_issued(&value, output, "Created", "access token", None, Some("token"))?;
+            print_issued(&value, output, "Created", "access token", None, Some("token"), expiry)?;
         }
         AccessTokenCommand::Scopes => {
             let permissions = client
@@ -15523,12 +15705,21 @@ pub(crate) fn refuse_without_terminal(
     yes: bool,
 ) -> Result<()> {
     if !yes && !io::stdin().is_terminal() {
-        bail!(
-            "refusing to {verb} '{}' without confirmation in a non-interactive session; pass --yes to skip the prompt",
-            sanitize_whole(id)
-        );
+        return Err(no_terminal_refusal(verb, id));
     }
     Ok(())
+}
+
+/// The error [`refuse_without_terminal`] gives for `verb` on `id` when nobody
+/// can answer the confirmation.
+pub(crate) fn no_terminal_refusal(
+    verb: &str,
+    id: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "refusing to {verb} '{}' without confirmation in a non-interactive session; pass --yes to skip the prompt",
+        sanitize_whole(id)
+    )
 }
 
 /// Show the prompt on standard error to confirm a destructive action (`verb`,
@@ -15621,32 +15812,6 @@ fn require_scopes_and_expiry_of(
     Ok(Some(expires_at))
 }
 
-/// `seconds` since the Unix epoch as an RFC 3339 UTC timestamp.
-pub(crate) fn rfc3339_utc(seconds: u64) -> String {
-    let days = (seconds / 86_400) as i64;
-    let remainder = seconds % 86_400;
-    // Civil date from a day count (Howard Hinnant's algorithm).
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        remainder / 3_600,
-        remainder % 3_600 / 60,
-        remainder % 60
-    )
-}
-
 fn access_token_body(args: AccessTokenCreateArgs) -> Result<Value> {
     let name = args
         .name
@@ -15719,7 +15884,7 @@ fn print_access_token_table(value: &Value) {
 /// A token as the cells of [`tables::TOKENS`]: the status and the scope
 /// summary are worked out here, since the gateway sends neither as one value.
 fn access_token_entry(token: &Value) -> Value {
-    let [name, id, status, scopes, created_at, expires_at] = access_token_row(token);
+    let [name, id, status, scopes, created_at, expires_at, last_used_at] = access_token_row(token);
     json!({
         "name": name,
         "id": id,
@@ -15727,11 +15892,12 @@ fn access_token_entry(token: &Value) -> Value {
         "scopes": scopes,
         "created_at": created_at,
         "expires_at": expires_at,
+        "last_used_at": last_used_at,
     })
 }
 
 /// Formats a single token object as one table row of cell values.
-fn access_token_row(token: &Value) -> [String; 6] {
+fn access_token_row(token: &Value) -> [String; 7] {
     let field = |key: &str| {
         token
             .get(key)
@@ -15760,7 +15926,8 @@ fn access_token_row(token: &Value) -> [String; 6] {
         "-" => "never".to_owned(),
         expires => table_cell(expires),
     };
-    [name, id, status, scopes, created, expires]
+    let last_used = table_cell(&field("last_used_at"));
+    [name, id, status, scopes, created, expires, last_used]
 }
 
 /// SCOPES cell of a token with no scope list, which holds its creator's whole
@@ -19551,22 +19718,25 @@ pub(crate) fn print_value(
     Ok(())
 }
 
-/// The line shown beneath what a create or rotate printed, when the answer
-/// carries a secret that is never shown again. `kind` is `access token` or
-/// `API key`.
+/// The line `--output json` prints on standard error when the answer carries
+/// a secret that is never shown again. `kind` is `access token` or `API key`.
 fn shown_once_notice(kind: &str) -> String {
     format!("note: this is the only time the {kind} secret is shown, so store it securely now.")
 }
 
-/// Prints the answer to a create or a rotate. Table output is the confirmation
-/// line, `Created <kind> '<id>'`, using `requested_id` when the command knows
-/// the id and else the one in the answer. When the answer carries a secret in
-/// `secret_field` (a token or key the user has to keep), standard output is
-/// that secret alone and the confirmation goes to standard error. A secret
-/// with control characters is refused, after the gateway made it, with an
-/// error that names the id. `--output json` prints the answer as it
-/// is, and an answer with neither an id nor a secret is printed as the shared
-/// printer would.
+/// Prints the answer to a create or a rotate, using `requested_id` when the
+/// command knows the id and else the one in the answer. When the answer
+/// carries a secret in `secret_field` (a token or key the user has to keep),
+/// table output puts that secret alone on standard output and the
+/// [`Issued`] block on standard error: the answer's `name`, else its
+/// `client_id`, which names an API key, the labelled id,
+/// the expiry (`expiry`, else the answer's `expires_at`), and where the
+/// secret went. A secret with control characters is refused, after the
+/// gateway made it, with an error that names it and its id. With no secret,
+/// table output is the confirmation line, `Created <kind> '<id>'`.
+/// `--output json` prints the answer as it is, with one note on standard
+/// error when it carries a secret, and an answer with neither an id nor a
+/// secret is printed as the shared printer would.
 fn print_issued(
     value: &Value,
     output: Output,
@@ -19574,11 +19744,25 @@ fn print_issued(
     kind: &str,
     requested_id: Option<&str>,
     secret_field: Option<&str>,
+    expiry: Option<Expiry>,
 ) -> Result<()> {
     let secret = secret_field
         .and_then(|field| value.get(field))
         .and_then(Value::as_str);
     let id = requested_id.or_else(|| id_from_response(value));
+    let issued = Issued {
+        verb,
+        kind,
+        name: ["name", "client_id"]
+            .iter()
+            .find_map(|field| {
+                value
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+            }),
+        id,
+    };
     if matches!(output, Output::Table)
         && secret.is_some_and(|secret| {
             secret
@@ -19587,10 +19771,7 @@ fn print_issued(
                 || sanitize_whole(secret) != secret
         })
     {
-        let what = match id {
-            Some(id) => confirmation_line(verb, kind, id),
-            None => format!("{verb} {kind}"),
-        };
+        let what = issued.described();
         let remedy = if verb == "Created" {
             "Revoke it, or rotate it with --output json to get a new secret."
         } else {
@@ -19598,29 +19779,33 @@ fn print_issued(
         };
         bail!("{what} but its secret contains control characters and was not printed. {remedy}");
     }
-    // The reminder goes to standard error in both modes, so it never touches
-    // what a script reads from standard output.
-    if secret.is_some() {
-        eprintln!("{}", shown_once_notice(kind));
-    }
     if matches!(output, Output::Json) {
+        // The reminder goes to standard error, so it never touches the JSON a
+        // script reads from standard output.
+        if secret.is_some() {
+            eprintln!("{}", shown_once_notice(kind));
+        }
         return print_value(value, output);
     }
     if id.is_none() && secret.is_none() {
         return print_value(value, output);
     }
     // A secret goes alone to standard output, so `$(...)` captures just that;
-    // the confirmation then moves to standard error.
-    if let Some(id) = id {
-        let line = confirmation_line(verb, kind, id);
-        if secret.is_some() {
-            eprintln!("{line}");
-        } else {
-            println!("{line}");
-        }
-    }
+    // the block saying what was made goes to standard error.
     if let Some(secret) = secret {
+        let expiry = expiry.or_else(|| {
+            value
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .filter(|at| !at.is_empty())
+                .map(|at| Expiry::Set(at.to_owned()))
+        });
+        for line in issued.lines(expiry.as_ref(), SecretTo::of_this_run(), unix_now()) {
+            eprintln!("{line}");
+        }
         println!("{secret}");
+    } else if let Some(id) = id {
+        println!("{}", confirmation_line(verb, kind, id));
     }
     Ok(())
 }
@@ -19633,7 +19818,7 @@ fn print_created_or_value(
     created: Option<&str>,
 ) -> Result<()> {
     match created {
-        Some(kind) => print_issued(value, output, "Created", kind, None, None),
+        Some(kind) => print_issued(value, output, "Created", kind, None, None, None),
         None => print_value(value, output),
     }
 }
@@ -22205,14 +22390,6 @@ mod tests {
     }
 
     #[test]
-    fn rfc3339_formats_known_moments() {
-        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(rfc3339_utc(4_102_444_799), "2099-12-31T23:59:59Z");
-    }
-
-    #[test]
     fn full_role_cannot_be_combined_with_scopes() {
         let error = Cli::try_parse_from([
             "fabric",
@@ -23208,6 +23385,7 @@ mod tests {
             "created_at": "2027-01-01T00:00:00Z",
             "expires_at": "2028-01-01T00:00:00Z",
             "revoked_at": null,
+            "last_used_at": "2027-01-02T08:00:00Z",
         });
         let row = access_token_row(&token);
         assert_eq!(
@@ -23219,8 +23397,20 @@ mod tests {
                 "surfaces.view,surfaces.edit".to_owned(),
                 "2027-01-01T00:00:00Z".to_owned(),
                 "2028-01-01T00:00:00Z".to_owned(),
+                "2027-01-02T08:00:00Z".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_token_never_used_shows_a_dash_for_last_used() {
+        for token in [
+            json!({"id": "tok_5", "name": "new"}),
+            json!({"id": "tok_5", "name": "new", "last_used_at": null}),
+            json!({"id": "tok_5", "name": "new", "last_used_at": ""}),
+        ] {
+            assert_eq!(access_token_row(&token)[6], "-", "{token}");
+        }
     }
 
     #[test]
