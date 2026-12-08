@@ -138,7 +138,7 @@ These rules apply to both the `secrets` and `certificates` commands.
 
 ### Values are masked in output
 
-Secret values and certificate private keys are masked in the output of `get`, `create`, and `update`. Pass `--reveal` to print them.
+Secret values and certificate private keys are masked in the output of `get`, `create`, and `update`. Pass `--reveal` to print them. When `secrets` prints a value this way, a `warning:` line on standard error comes first, so the plain-text value is not shared or logged by accident.
 
 > [!IMPORTANT]
 > **Never send a masked document back.** The mask is a real string, so it would be stored as the credential. The CLI refuses any request body that still contains it, whether from `--file` or from `fabric agent-gateway api --data`. Either re-read the record with `--reveal`, or remove the masked field to keep the stored credential.

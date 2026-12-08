@@ -485,7 +485,16 @@ fn secrets_get_create_and_update_hide_the_value_agent_stream_sends_unless_reveal
     assert!(stdout(&create).contains("<hidden; pass --reveal to show>"), "{}", stdout(&create));
     assert!(revealed.status.success(), "{}", stderr(&revealed));
     assert!(stdout(&revealed).contains("sk_live_do_not_print"), "{}", stdout(&revealed));
+    assert!(stderr(&revealed).ends_with(&format!("{REVEAL_WARNING}\n")), "{}", stderr(&revealed));
+    for (name, output) in [("get", &get), ("create", &create), ("update", &update)] {
+        assert!(!stderr(output).contains(REVEAL_WARNING), "{name}: {}", stderr(output));
+    }
 }
+
+/// What a `secrets` command with --reveal prints on standard error before a
+/// secret value.
+#[cfg(feature = "agent-stream")]
+const REVEAL_WARNING: &str = "warning: this output contains a secret value in plain text; do not share or log it";
 
 #[cfg(feature = "agent-stream")]
 #[test]
@@ -671,6 +680,7 @@ fn secrets_get_with_reveal_says_why_agent_stream_sent_no_value() {
 
     assert!(revealed.status.success(), "{}", stderr(&revealed));
     assert!(stderr(&revealed).contains(WITHHELD_NOTE), "{}", stderr(&revealed));
+    assert!(!stderr(&revealed).contains(REVEAL_WARNING), "{}", stderr(&revealed));
     assert!(masked.status.success(), "{}", stderr(&masked));
     assert!(!stderr(&masked).contains(WITHHELD_NOTE), "{}", stderr(&masked));
 }

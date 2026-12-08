@@ -10020,11 +10020,34 @@ async fn run_secrets(
     };
     if !reveal {
         mask_keys(&mut value, &["value"]);
+    } else if holds_text_under(&value, "value") {
+        eprintln!("{SECRET_REVEAL_WARNING}");
     }
     if let Some(id) = updated {
         return Ok(report_update(value, confirmation_line("Updated", "secret", &id), output));
     }
     Ok(Some(value))
+}
+
+/// What a `secrets` command with --reveal prints on standard error, before
+/// the output, when the answer carries a secret value.
+const SECRET_REVEAL_WARNING: &str =
+    "warning: this output contains a secret value in plain text; do not share or log it";
+
+/// Whether `value` has a text field named `key` at any depth.
+fn holds_text_under(
+    value: &Value,
+    key: &str,
+) -> bool {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .any(|(name, child)| (name == key && child.is_string()) || holds_text_under(child, key)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| holds_text_under(item, key)),
+        _ => false,
+    }
 }
 
 /// What `secrets get --reveal` adds on standard error when Agent Stream
@@ -11919,6 +11942,14 @@ mod secrets_certs_tests {
         }
         assert_eq!(stdin_secret_value(" \n".to_owned()).expect("a space"), " ");
         assert_eq!(stdin_secret_value("sk_live\n".to_owned()).expect("a value"), "sk_live");
+    }
+
+    #[test]
+    fn a_secret_value_is_found_at_any_depth_only_when_it_is_text() {
+        assert!(holds_text_under(&json!({"id": "s-1", "value": "sk_live"}), "value"));
+        assert!(holds_text_under(&json!([{"id": "s-1"}, {"data": {"value": "sk_live"}}]), "value"));
+        assert!(!holds_text_under(&json!({"id": "s-1", "value": null}), "value"));
+        assert!(!holds_text_under(&json!([{"id": "s-1", "name": "Stripe"}]), "value"));
     }
 
     #[test]
