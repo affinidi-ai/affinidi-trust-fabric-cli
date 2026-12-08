@@ -387,7 +387,9 @@ pub fn json_file(contents: &str) -> tempfile::NamedTempFile {
 
 /// A [`Prompter`] that answers every question with one answer and records
 /// each question and each `Aborted.` line, so a test needs no terminal. It
-/// stands for a terminal unless made with [`ScriptedPrompter::without_terminal`].
+/// stands for a terminal unless made with [`ScriptedPrompter::without_terminal`],
+/// and then refuses every question with the error a real run with no terminal
+/// gives.
 pub struct ScriptedPrompter {
     answer: bool,
     at_terminal: bool,
@@ -408,7 +410,8 @@ impl ScriptedPrompter {
     }
 
     /// A prompter for a run with no terminal, such as CI, which a command
-    /// that asks only when it can does not ask.
+    /// that asks only when it can does not ask, and which refuses a question
+    /// as a real run does.
     pub fn without_terminal() -> Self {
         Self {
             at_terminal: false,
@@ -420,10 +423,13 @@ impl ScriptedPrompter {
 impl Prompter for ScriptedPrompter {
     async fn ask(
         &mut self,
-        _verb: &str,
-        _id: &str,
+        verb: &str,
+        id: &str,
         question: impl std::future::Future<Output = String>,
     ) -> Result<bool> {
+        if !self.at_terminal {
+            return Err(crate::commands::no_terminal_refusal(verb, id));
+        }
         self.questions
             .push(question.await);
         Ok(self.answer)

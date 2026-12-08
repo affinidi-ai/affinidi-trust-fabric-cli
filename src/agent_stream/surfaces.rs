@@ -220,19 +220,20 @@ pub enum SurfaceCommand {
     /// Change a surface with --set, --unset, --add and --remove, or replace it
     /// with a JSON document.
     ///
-    /// The CLI reads the surface, applies the change on this machine, and
-    /// checks the field names, that `pipe_type.type` is `llm`, `webhook`,
-    /// `ide_catalog`, or the type the surface already has, and that `status`
-    /// is `enabled` or `disabled`. It
-    /// then reads the surface again, stops if it was saved meanwhile, and
-    /// otherwise sends the whole surface. A surface with no `updated_at` is
-    /// refused, since the CLI can't tell whether it was saved meanwhile.
-    /// Agent Stream has no version check, so a save that lands in the short
-    /// gap between that last read and the send is still overwritten. When the
-    /// request was sent and no whole answer came back, Agent Stream answered
-    /// with a server error, or a success answer can't be read, the error says
-    /// to check the surface with `surfaces get` before running the command
-    /// again. A change that leaves the surface as it is sends nothing.
+    /// The surface is given by ID or name; a name is looked up in the surface
+    /// list first. The CLI reads the surface, applies the change on this
+    /// machine, and checks the field names, that `pipe_type.type` is `llm`,
+    /// `webhook`, `ide_catalog`, or the type the surface already has, and
+    /// that `status` is `enabled` or `disabled`. It then reads the surface
+    /// again, stops if it was saved meanwhile, and otherwise sends the whole
+    /// surface. A surface with no `updated_at` is refused, since the CLI
+    /// can't tell whether it was saved meanwhile. Agent Stream has no version
+    /// check, so a save that lands in the short gap between that last read
+    /// and the send is still overwritten. When the request was sent and no
+    /// whole answer came back, Agent Stream answered with a server error, or
+    /// a success answer can't be read, the error says to check the surface
+    /// with `surfaces get` before running the command again. A change that
+    /// leaves the surface as it is sends nothing.
     ///
     /// Field names are checked against the surface as read: a top-level name
     /// must be one Agent Stream knows, and a name inside an object the
@@ -249,14 +250,22 @@ pub enum SurfaceCommand {
     /// `tenant_id`, and `owner_user_id` are replaced with the stored ones,
     /// with a note for each that differed.
     ///
-    /// After the save, table output lists each changed field with its old
-    /// and new value, and --output json prints the surface as Agent Stream
-    /// has it then, read back after the save. A deleted surface can't be
-    /// changed. --dry-run prints the same list of changes, or with --output
-    /// json the changes and the whole new surface, and saves nothing. Agent
-    /// Stream has no dry run, so its own checks, such as a route another
-    /// surface uses or the block on a surface past its drift baseline, only
-    /// run on a real save.
+    /// When standard input and standard error are both a terminal and the
+    /// output is a table, update lists each changed field with its old and
+    /// new value and asks before it saves; any answer other than yes saves
+    /// nothing. It does not ask with --yes, --dry-run, --output json, or
+    /// --file -, or when nothing changes. So a script run from your own
+    /// terminal stops at the question unless it passes --yes.
+    ///
+    /// After a save, table output prints the changes and the `Updated
+    /// surface` line, or only that line when the question already showed the
+    /// changes, and --output json prints the surface as Agent Stream has it
+    /// then, read back after the save. A deleted surface can't be changed.
+    /// --dry-run prints the same list of changes, or with --output json the
+    /// changes and the whole new surface, and saves nothing. Agent Stream has
+    /// no dry run, so its own checks, such as a route another surface uses or
+    /// the block on a surface past its drift baseline, only run on a real
+    /// save.
     #[command(after_long_help = UPDATE_EXAMPLES)]
     Update(UpdateArgs),
     /// Delete a surface.
@@ -565,10 +574,11 @@ pub struct UpdateArgs {
     /// Show what would change, and save nothing.
     #[arg(long)]
     dry_run: bool,
-    /// Save without asking. At a terminal with table output, update lists
-    /// the changes and asks before it saves; with no terminal, --output json,
-    /// or --file -, it saves without asking.
-    #[arg(long)]
+    /// Save without asking. When standard input and standard error are both
+    /// a terminal and the output is a table, update lists the changes and
+    /// asks before it saves; otherwise, or with --output json or --file -, it
+    /// saves without asking.
+    #[arg(short, long)]
     yes: bool,
 }
 
@@ -982,7 +992,7 @@ async fn update(
     let changes = surface_validate::changes(&before, &after);
     let changes_shown = asks && !changes.is_empty();
     if changes_shown {
-        let question = update_prompt::question(&changes, &id);
+        let question = update_prompt::question(&changes, &before, &id);
         if !ask_first(prompter, false, "update", &id, async { question }, &update_prompt::aborted(&id)).await? {
             return Ok(None);
         }
@@ -1646,7 +1656,7 @@ mod tests {
     const NEW_SURFACE: &str =
         r#"{"name":"Sales","pipe_type":{"type":"webhook","endpoint":"https://hooks.example/in"}}"#;
 
-    const GET_STORED: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", STORED);
+    pub(super) const GET_STORED: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", STORED);
     const GET_MOVED: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", MOVED);
     const GET_DELETED: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", DELETED);
     const GET_UNSTAMPED: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", UNSTAMPED);
@@ -1655,7 +1665,7 @@ mod tests {
     const GET_NEWER_TYPE: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", NEWER_TYPE);
     const PUT_NEWER_TYPE: Route = ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", NEWER_TYPE);
     const GET_NEWER: Route = ("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", NEWER);
-    const PUT_SAVED: Route = ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", STORED);
+    pub(super) const PUT_SAVED: Route = ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", STORED);
     /// The answer to a save, with an `updated_at` Agent Stream's store then
     /// replaces.
     const PUT_ANSWERED: Route = (
@@ -1678,8 +1688,8 @@ mod tests {
                                      could not be read; check it with `fabric agent-stream surfaces get s-1`";
     const POST_CREATED: Route = ("POST /api/v1/pipes", "HTTP/1.1 200 OK", STORED);
 
-    const GET_LINE: &str = "GET /api/v1/pipes/s-1 HTTP/1.1";
-    const PUT_LINE: &str = "PUT /api/v1/pipes/s-1 HTTP/1.1";
+    pub(super) const GET_LINE: &str = "GET /api/v1/pipes/s-1 HTTP/1.1";
+    pub(super) const PUT_LINE: &str = "PUT /api/v1/pipes/s-1 HTTP/1.1";
     const POST_LINE: &str = "POST /api/v1/pipes HTTP/1.1";
 
     const WEBHOOK_TYPE: &str = "pipe_type.type=webhook";
@@ -1699,7 +1709,7 @@ mod tests {
 
     /// The start lines of the recorded requests, leaving out the surface list
     /// read by the name lookup, which `lookup`'s own tests cover.
-    fn past_lookup(requests: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+    pub(super) fn past_lookup(requests: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
         start_lines(requests)
             .into_iter()
             .filter(|line| line != LIST_LINE)
@@ -1721,7 +1731,7 @@ mod tests {
     }
 
     /// The `surfaces` command of `fabric agent-stream <words>`.
-    fn surface_command(words: &[&str]) -> SurfaceCommand {
+    pub(super) fn surface_command(words: &[&str]) -> SurfaceCommand {
         match stream_args(words).command {
             AgentStreamCommand::Surfaces { command } => command,
             other => panic!("{words:?} is not a surfaces command: {other:?}"),
@@ -2975,7 +2985,7 @@ mod tests {
     /// Runs `fabric agent-stream <words>`, a `surfaces` command, against
     /// `routes`, with every confirmation answered by `prompter`. Returns the
     /// result, the requests, and the host.
-    async fn run_surfaces_answering(
+    pub(super) async fn run_surfaces_answering(
         words: &[&str],
         routes: Vec<Route>,
         prompter: &mut ScriptedPrompter,
@@ -3055,70 +3065,5 @@ mod tests {
         assert!(prompter.questions[0].ends_with(&format!(
             "(s-1) on {host} and its API keys (your login lists 0), usage metrics, and drift data?"
         )));
-    }
-
-    const RENAME_QUESTION: &str = "Changes:\n  name: \"Sales\" -> \"Renamed\"\nSave these changes to surface 's-1'?";
-
-    #[tokio::test]
-    async fn a_declined_update_shows_the_changes_and_saves_nothing() {
-        let mut prompter = ScriptedPrompter::answering(false);
-
-        let (result, requests, _) = run_surfaces_answering(
-            &["surfaces", "update", "s-1", "--set", "name=Renamed"],
-            vec![GET_STORED, PUT_SAVED],
-            &mut prompter,
-        )
-        .await;
-
-        result.expect("a declined update is not an error");
-        assert_eq!(prompter.questions, [RENAME_QUESTION]);
-        assert_eq!(prompter.aborted, ["Aborted. Surface 's-1' was not changed."]);
-        assert_eq!(past_lookup(&requests), [GET_LINE], "no second read and no PUT");
-    }
-
-    #[tokio::test]
-    async fn a_confirmed_update_reads_again_after_the_answer_then_prints_only_the_confirmation() {
-        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
-        let SurfaceCommand::Update(args) = surface_command(&["surfaces", "update", "s-1", "--set", "name=Renamed"])
-        else {
-            unreachable!()
-        };
-        let mut prompter = ScriptedPrompter::answering(true);
-
-        let printed = update(&test_client(&host).unwrap(), args, Output::Table, &mut prompter)
-            .await
-            .expect("a confirmed update");
-
-        assert_eq!(prompter.questions, [RENAME_QUESTION]);
-        assert_eq!(printed.as_deref(), Some("Updated surface 's-1'"));
-        assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
-    }
-
-    #[tokio::test]
-    async fn an_update_does_not_ask_with_yes_without_a_terminal_or_when_nothing_changes() {
-        for (words, mut prompter, expected) in [
-            (
-                vec!["surfaces", "update", "s-1", "--set", "name=Renamed", "--yes"],
-                ScriptedPrompter::answering(false),
-                vec![GET_LINE, GET_LINE, PUT_LINE],
-            ),
-            (
-                vec!["surfaces", "update", "s-1", "--set", "name=Renamed"],
-                ScriptedPrompter::without_terminal(),
-                vec![GET_LINE, GET_LINE, PUT_LINE],
-            ),
-            (
-                vec!["surfaces", "update", "s-1", "--set", "name=Sales"],
-                ScriptedPrompter::answering(false),
-                vec![GET_LINE],
-            ),
-        ] {
-            let (result, requests, _) =
-                run_surfaces_answering(&words, vec![GET_STORED, PUT_SAVED], &mut prompter).await;
-
-            result.unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
-            assert!(prompter.questions.is_empty(), "{words:?} asked {:?}", prompter.questions);
-            assert_eq!(past_lookup(&requests), expected, "{words:?}");
-        }
     }
 }

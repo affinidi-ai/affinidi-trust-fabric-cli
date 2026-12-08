@@ -2371,7 +2371,8 @@ pub(crate) trait Prompter {
 /// The [`Prompter`] of a real run: it asks on standard error, reads the answer
 /// from a terminal through [`confirm_action`], prints the line saying the
 /// action was not taken on standard output, and can ask only when standard
-/// input is a terminal.
+/// input and standard error are both a terminal, so a question is never
+/// written to a file nobody reads.
 #[cfg(feature = "agent-stream")]
 pub(crate) struct AtTheTerminal;
 
@@ -2394,7 +2395,7 @@ impl Prompter for AtTheTerminal {
     }
 
     fn can_ask(&self) -> bool {
-        io::stdin().is_terminal()
+        io::stdin().is_terminal() && io::stderr().is_terminal()
     }
 }
 
@@ -15654,12 +15655,21 @@ pub(crate) fn refuse_without_terminal(
     yes: bool,
 ) -> Result<()> {
     if !yes && !io::stdin().is_terminal() {
-        bail!(
-            "refusing to {verb} '{}' without confirmation in a non-interactive session; pass --yes to skip the prompt",
-            sanitize_whole(id)
-        );
+        return Err(no_terminal_refusal(verb, id));
     }
     Ok(())
+}
+
+/// The error [`refuse_without_terminal`] gives for `verb` on `id` when nobody
+/// can answer the confirmation.
+pub(crate) fn no_terminal_refusal(
+    verb: &str,
+    id: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "refusing to {verb} '{}' without confirmation in a non-interactive session; pass --yes to skip the prompt",
+        sanitize_whole(id)
+    )
 }
 
 /// Show the prompt on standard error to confirm a destructive action (`verb`,
