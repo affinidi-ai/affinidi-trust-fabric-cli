@@ -70,7 +70,7 @@ struct Feature {
 /// The features `add-feature` and `remove-feature` take, from the fields of
 /// `PipeConfig` in Agent Stream's `src/pipes/config.rs`. Each `field` must be
 /// in [`SURFACE_FIELDS`](super::SURFACE_FIELDS).
-const FEATURES: [Feature; 15] = [
+const FEATURES: [Feature; 16] = [
     Feature {
         key: "rate-limit",
         alias: None,
@@ -206,13 +206,22 @@ const FEATURES: [Feature; 15] = [
         reach: Reach::ModelCalls,
         about: "Retries a failed call with backoff",
     },
+    Feature {
+        key: "opa-policy",
+        alias: Some("opa"),
+        field: "opa_policy",
+        kind: Kind::Setting,
+        switch: None,
+        reach: Reach::AnySurface,
+        about: "Checks each request against stored Rego policies by id; off unless `enabled`",
+    },
 ];
 
 /// The surface fields a variant can set its own value of, from
 /// `PipeVariantOverrides` in Agent Stream's `src/pipes/pipe_variants.rs`. A
 /// variant overrides one when it sets it, and a variant with `complete` set
 /// takes every one of them from itself, an empty one included.
-const VARIANT_FIELDS: [&str; 9] = [
+const VARIANT_FIELDS: [&str; 10] = [
     "prompt_guard",
     "judge",
     "jury",
@@ -222,6 +231,7 @@ const VARIANT_FIELDS: [&str; 9] = [
     "retry_policy",
     "cost_tracking",
     "usage_alerts",
+    "opa_policy",
 ];
 
 /// The field of the cost-tracking feature. Agent Stream prices the surface's
@@ -1311,6 +1321,18 @@ mod tests {
 
         assert_eq!(sent_json(&requests, 2)["prompt_guard"], json!({"enabled": true}));
         assert_eq!(sent_json(&requests, 5)["prompt_guard"], json!({"enabled": false}));
+    }
+
+    #[tokio::test]
+    async fn the_opa_alias_sets_the_opa_policy() {
+        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let policy = r#"{"enabled":true,"policy_definition_id":"pd-1"}"#;
+
+        run_surfaces(&host, &["surfaces", "add-feature", "s-1", "opa", "--json", policy])
+            .await
+            .expect("opa names opa-policy");
+
+        assert_eq!(sent_json(&requests, 2)["opa_policy"], serde_json::from_str::<Value>(policy).unwrap());
     }
 
     #[tokio::test]

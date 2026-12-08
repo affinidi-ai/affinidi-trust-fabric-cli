@@ -1,6 +1,6 @@
 # Agent Stream surface features
 
-Set the cost and safety features of an Agent Stream surface: rate limits, cost tracking and budgets, usage limits and alerts, prompt guard, judge, jury, decider, expert witnesses, routing rules, canary, load balancing, failover, circuit breaker, and retry. Then read the surface's spend against its monthly budget.
+Set the cost and safety features of an Agent Stream surface: rate limits, cost tracking and budgets, usage limits and alerts, prompt guard, judge, jury, decider, expert witnesses, routing rules, canary, load balancing, failover, circuit breaker, retry, and OPA policy. Then read the surface's spend against its monthly budget.
 
 ## Commands at a glance
 
@@ -35,10 +35,11 @@ On Agent Stream each feature is one field of the surface, not a route of its own
 | `failover` | | `failover` | setting | Retries a failed request on backup providers in order |
 | `circuit-breaker` | | `circuit_breaker` | setting | Stops calling a failing provider for a while |
 | `retry` | | `retry_policy` | setting | Retries a failed call with backoff |
+| `opa-policy` | `opa` | `opa_policy` | setting | Checks each request against stored Rego policies by id; off unless `enabled` |
 
 A setting is one JSON object. A list holds items, and `usage_limits` and `expert_witnesses` items each have an `id`, while routing rules and usage alerts have none.
 
-Other surface fields, such as `cache`, `source_auth`, and `opa_policy`, are not features here. Change them with `surfaces update --set`.
+Other surface fields, such as `cache` and `source_auth`, are not features here. Change them with `surfaces update --set`.
 
 ### Switches
 
@@ -165,7 +166,7 @@ fabric agent-stream surfaces remove-feature s-1a2b3c4d5e6f usage-limits --all
 
 ## Variants
 
-A surface variant can set its own value of `prompt_guard`, `judge`, `jury`, `expert_witnesses`, `rate_limit`, `circuit_breaker`, `retry_policy`, `cost_tracking`, and `usage_alerts`. A variant with `complete` set takes all of them from itself, an empty one included, so it overrides every one the base surface has.
+A surface variant can set its own value of `prompt_guard`, `judge`, `jury`, `expert_witnesses`, `rate_limit`, `circuit_breaker`, `retry_policy`, `cost_tracking`, `usage_alerts`, and `opa_policy`. A variant with `complete` set takes all of them from itself, an empty one included, so it overrides every one the base surface has.
 
 `features <id>`, `add-feature`, and `remove-feature` read and change only the base surface. When a variant overrides the feature being changed, a note names it: calls through that variant do not see the change. To change a variant's own value, edit its `overrides` in the surface document and save it with `surfaces update --file`.
 
