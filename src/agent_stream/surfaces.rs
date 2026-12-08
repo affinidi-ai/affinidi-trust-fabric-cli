@@ -30,6 +30,7 @@ use crate::{
     tables::{self, Scope},
 };
 
+mod create_checks;
 mod features;
 mod list;
 mod lookup;
@@ -496,9 +497,11 @@ pub struct CreateArgs {
     /// What the surface is for.
     #[arg(long, conflicts_with = "file")]
     description: Option<String>,
-    /// The kind of surface: `llm` serves model calls, and `ide` lists other
-    /// surfaces' models for an IDE (Agent Stream's `ide_catalog`), which also
-    /// needs a `pipe_type.config` object, such as --set
+    /// The kind of surface: `llm` serves model calls and needs a
+    /// `pipe_type.provider` object, such as --set
+    /// pipe_type.provider.model=gpt-4o-mini, and `ide` lists other surfaces'
+    /// models for an IDE (Agent Stream's `ide_catalog`) and needs a
+    /// `pipe_type.config` object, such as --set
     /// 'pipe_type.config={"members":[]}'. Sets `pipe_type.type`, so it can't
     /// be given with --set pipe_type.type. For a webhook surface, use --set
     /// pipe_type.type=webhook.
@@ -831,8 +834,8 @@ fn preview_create(
 /// The id and document of a new surface, from --file or the flags. Its
 /// top-level field names are checked, its id is taken from the document or
 /// --id, which must agree, or made, `created_at` is set to `now` when the
-/// document has none, and it must have a `pipe_type.type`, a
-/// `pipe_type.config` object when that type is `ide_catalog`, and not be
+/// document has none, and it must have a `pipe_type.type`, the settings
+/// [`create_checks::check_type_settings`] needs for that type, and not be
 /// marked deleted.
 fn create_body(
     args: CreateArgs,
@@ -851,10 +854,12 @@ fn create_body(
                 body["description"] = Value::String(description);
             }
             if let Some(kind) = args.kind {
-                check_type_flag_alone(&args.set)?;
                 body["pipe_type"] = json!({ "type": kind.pipe_type() });
             }
             let patch = surface_patch::build_patch(&args.set, &[], &[], &[], &body)?;
+            if args.kind.is_some() {
+                create_checks::check_type_flag_alone(&patch)?;
+            }
             surface_validate::merge(&mut body, &patch);
             body
         }
@@ -882,39 +887,12 @@ fn create_body(
         fields.insert("created_at".to_owned(), Value::String(rfc3339_utc(now)));
     }
     check_pipe_type(&body, None, CREATE_PIPE_TYPE_HINT)?;
-    check_ide_catalog_config(&body)?;
+    create_checks::check_type_settings(&body)?;
     if status_of(&body) == Some(STATUS_DELETED) {
         bail!("a new surface can't have `status` set to `deleted`");
     }
     check_status_value(&body)?;
     Ok((id, body))
-}
-
-/// Refuses a --set that also gives the type --type sets, so the type sent is
-/// never down to which flag wins.
-fn check_type_flag_alone(sets: &[String]) -> Result<()> {
-    let names_type = surface_patch::flag_paths(sets, &[], &[], &[])
-        .into_iter()
-        .any(|(_, path)| matches!(path, "pipe_type" | "pipe_type.type"));
-    if names_type {
-        bail!("--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type");
-    }
-    Ok(())
-}
-
-/// Refuses an `ide_catalog` surface with no `pipe_type.config` object, which
-/// Agent Stream requires for that type and refuses with a less clear error.
-fn check_ide_catalog_config(surface: &Value) -> Result<()> {
-    let has_config = surface
-        .pointer("/pipe_type/config")
-        .is_some_and(Value::is_object);
-    if pipe_type_of(surface) == Some("ide_catalog") && !has_config {
-        bail!(
-            "an `ide_catalog` surface needs `pipe_type.config` as a JSON object; add --set \
-             'pipe_type.config={{\"members\":[]}}' for an empty catalog, or give it in --file"
-        );
-    }
-    Ok(())
 }
 
 /// The `pipe_type.type` values Agent Stream reads, from the `PipeType`
@@ -2045,46 +2023,6 @@ mod tests {
         assert!(printed["created_at"].is_string(), "{printed}");
     }
 
-    #[test]
-    fn create_type_sets_the_pipe_type_agent_stream_keeps() {
-        for (kind, pipe_type) in [("llm", "llm"), ("ide", "ide_catalog")] {
-            let words =
-                ["surfaces", "create", "--name", "Sales", "--type", kind, "--set", "pipe_type.config={\"members\":[]}"];
-
-            let printed: Value = serde_json::from_str(&printed_create_preview(&words, Output::Table)).expect("JSON");
-
-            assert_eq!(printed["pipe_type"]["type"], pipe_type, "{kind}");
-        }
-    }
-
-    #[test]
-    fn create_type_keeps_the_other_pipe_type_fields_given_with_set() {
-        let words = ["surfaces", "create", "--name", "Sales", "--type", "llm", "--set", "pipe_type.provider.model=m-1"];
-
-        let printed: Value = serde_json::from_str(&printed_create_preview(&words, Output::Table)).expect("JSON");
-
-        assert_eq!(printed["pipe_type"], json!({"type": "llm", "provider": {"model": "m-1"}}));
-    }
-
-    #[test]
-    fn create_type_is_refused_with_set_pipe_type_type() {
-        for set in ["pipe_type.type=webhook", "pipe_type={\"type\":\"webhook\"}"] {
-            let SurfaceCommand::Create(args) =
-                surface_command(&["surfaces", "create", "--name", "Sales", "--type", "llm", "--set", set])
-            else {
-                panic!("not `surfaces create`");
-            };
-
-            let error = preview_create(args, Output::Table).expect_err("two flags give the type");
-
-            assert_eq!(
-                error.to_string(),
-                "--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type",
-                "{set}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn an_ide_catalog_create_without_a_config_object_is_refused_before_sending() {
         let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
@@ -2112,23 +2050,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn create_type_takes_only_llm_or_ide() {
-        let error = Cli::try_parse_from([
-            "fabric",
-            "agent-stream",
-            "surfaces",
-            "create",
-            "--name",
-            "Sales",
-            "--type",
-            "webhook",
-        ])
-        .expect_err("webhook has no --type value");
-
-        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[tokio::test]
@@ -2970,7 +2891,7 @@ mod tests {
                 "reading surfaces needs the `pipes.view` permission",
             ),
             (
-                vec!["surfaces", "create", "--name", "Sales", "--type", "llm"],
+                vec!["surfaces", "create", "--name", "Sales", "--set", WEBHOOK_TYPE, "--set", WEBHOOK_ENDPOINT],
                 vec![forbidden("POST /api/v1/pipes")],
                 "creating a surface needs the `pipes.edit` permission",
             ),
