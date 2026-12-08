@@ -489,6 +489,32 @@ fn secrets_get_create_and_update_hide_the_value_agent_stream_sends_unless_reveal
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn secrets_create_with_an_empty_value_stdin_is_refused_before_sending() {
+    let (host, requests) = agent_stream_stand_in(vec![("POST /api/v1/secrets/new", "201 Created", STORED_SECRET)]);
+
+    for piped in ["", "\n"] {
+        let create = fabric_on_stream(
+            &host,
+            &["secrets", "create", "--name", "Stripe live", "--secret-id", "stripe-live", "--value-stdin"],
+            piped,
+        );
+
+        assert!(!create.status.success(), "{piped:?}");
+        assert!(stderr(&create).contains("standard input was empty"), "{}", stderr(&create));
+    }
+    let sent = requests
+        .lock()
+        .expect("recorded requests");
+    assert!(
+        !sent
+            .iter()
+            .any(|request| request.starts_with("POST ")),
+        "{sent:?}"
+    );
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
     let (host, _) = agent_stream_stand_in(vec![
         ("PUT /api/v1/secrets/s-1", "200 OK", STORED_SECRET),

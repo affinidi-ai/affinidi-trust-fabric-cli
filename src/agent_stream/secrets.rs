@@ -124,6 +124,7 @@ pub struct CreateArgs {
     value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
     /// is removed; use --file when a final newline matters, as in a PEM block.
+    /// Empty input is refused.
     #[arg(long)]
     value_stdin: bool,
     /// What the secret is for.

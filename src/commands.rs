@@ -9610,6 +9610,7 @@ pub(crate) struct SecretCreateArgs {
     pub(crate) value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
     /// is removed; use --file when a final newline matters, as in a PEM block.
+    /// Empty input is refused.
     #[arg(long)]
     pub(crate) value_stdin: bool,
     /// What the secret is for.
@@ -10305,16 +10306,29 @@ fn placeholder_segments<'a>(
     }
 }
 
-/// Reads a secret value from standard input. Unlike a bearer token the value
-/// is kept verbatim — trailing spaces and interior newlines are significant
-/// in PEM blocks and signing keys — apart from the single line ending a
-/// shell pipeline appends.
+/// Reads a secret value from standard input with [`stdin_secret_value`].
 fn read_stdin_secret() -> Result<String> {
     let mut value = String::new();
     io::stdin()
         .read_to_string(&mut value)
         .context("read secret value from standard input")?;
-    Ok(strip_one_line_ending(value))
+    stdin_secret_value(value)
+}
+
+/// The secret value in `text` read from standard input. Unlike a bearer token
+/// the value is kept verbatim (trailing spaces and interior newlines are
+/// significant in PEM blocks and signing keys) apart from the single line
+/// ending a shell pipeline appends. Nothing left after that is refused, so
+/// an empty pipe never stores an empty secret.
+fn stdin_secret_value(text: String) -> Result<String> {
+    let value = strip_one_line_ending(text);
+    if value.is_empty() {
+        bail!(
+            "standard input was empty, so there is no secret value to store; pipe the value in, such as \
+             --value-stdin < key.txt"
+        );
+    }
+    Ok(value)
 }
 
 fn strip_one_line_ending(value: String) -> String {
@@ -11890,6 +11904,21 @@ mod secrets_certs_tests {
                 .to_string()
                 .contains("--value or --value-stdin")
         );
+    }
+
+    #[test]
+    fn an_empty_stdin_secret_value_is_refused_and_any_other_is_kept() {
+        for empty in ["", "\n", "\r\n"] {
+            let error = stdin_secret_value(empty.to_owned()).expect_err("nothing to store");
+            assert_eq!(
+                error.to_string(),
+                "standard input was empty, so there is no secret value to store; pipe the value in, such as \
+                 --value-stdin < key.txt",
+                "{empty:?}"
+            );
+        }
+        assert_eq!(stdin_secret_value(" \n".to_owned()).expect("a space"), " ");
+        assert_eq!(stdin_secret_value("sk_live\n".to_owned()).expect("a value"), "sk_live");
     }
 
     #[test]
