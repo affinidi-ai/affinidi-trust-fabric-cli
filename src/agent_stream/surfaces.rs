@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod features;
+mod list;
 mod lookup;
 mod update_prompt;
 
@@ -169,8 +170,16 @@ pub enum SurfaceCommand {
     /// List surfaces.
     ///
     /// Agent Stream leaves deleted surfaces out of the list. UPDATED is when
-    /// the surface was last saved. Use --output json for the full surfaces.
-    List,
+    /// the surface was last saved. --type lists one kind with the columns of
+    /// its dashboard page: for `llm`, NAME, ACCESS POINT, PROVIDER, MODEL,
+    /// STATUS, PROMPT GUARD, JUDGE, JURY, and LAST USED, which needs the
+    /// `dashboard.view` permission and shows `-` without it; for `ide`, NAME,
+    /// ROUTE, MODELS, and STATUS. Use --output json for the full surfaces.
+    List {
+        /// List only `llm` or `ide` surfaces, with that kind's columns.
+        #[arg(long = "type", value_name = "TYPE")]
+        kind: Option<SurfaceType>,
+    },
     /// Get a surface by ID or name, as the whole JSON document Agent Stream
     /// keeps.
     ///
@@ -615,7 +624,7 @@ pub async fn run(
 /// and the commands that send nothing need none.
 fn permissions_needed(command: &SurfaceCommand) -> Option<&'static str> {
     match command {
-        SurfaceCommand::List | SurfaceCommand::Get { .. } | SurfaceCommand::Features { id: Some(_) } => {
+        SurfaceCommand::List { .. } | SurfaceCommand::Get { .. } | SurfaceCommand::Features { id: Some(_) } => {
             Some("reading surfaces needs the `pipes.view` permission (`surfaces.view` does not cover them)")
         }
         SurfaceCommand::Create(args) if !args.dry_run => {
@@ -649,7 +658,8 @@ async fn run_with(
             }
             Ok(())
         }
-        SurfaceCommand::List => {
+        SurfaceCommand::List { kind: Some(kind) } => list::of_type(&connect().await?, kind, output).await,
+        SurfaceCommand::List { kind: None } => {
             let surfaces = connect()
                 .await?
                 .request(Method::GET, SURFACES_PATH, None)

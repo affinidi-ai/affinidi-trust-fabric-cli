@@ -1,0 +1,339 @@
+//! `fabric agent-stream surfaces list --type`: the surfaces of one kind, with
+//! the columns the dashboard shows on that kind's own page.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, bail};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::{SURFACES_PATH, SurfaceType};
+use crate::{
+    client::GatewayClient,
+    commands::{Output, print_list},
+    tables::{self, Scope},
+};
+
+/// Where Agent Stream serves the dashboard's numbers, which hold when each
+/// surface was last used.
+const STATS_PATH: &str = "/v1/dashboard/stats";
+
+/// Printed on standard error when the LAST USED column is empty because the
+/// dashboard's numbers could not be read.
+const LAST_USED_UNKNOWN_NOTE: &str = "note: LAST USED shows - because the usage numbers could not be read; reading \
+                                      them needs the `dashboard.view` permission";
+
+/// Lists the surfaces of kind `kind`. --output json prints them whole. Table
+/// output shows the dashboard's columns for that kind; for `llm` the time each
+/// surface was last used comes from one read of [`STATS_PATH`], made only when
+/// there is a surface to show, and shows `-` when that read fails.
+pub(super) async fn of_type(
+    client: &GatewayClient,
+    kind: SurfaceType,
+    output: Output,
+) -> Result<()> {
+    let listed = client
+        .request(Method::GET, SURFACES_PATH, None)
+        .await?;
+    let Value::Array(surfaces) = listed else {
+        bail!("Agent Stream answered the surface list with something other than a list");
+    };
+    let surfaces: Vec<Value> = surfaces
+        .into_iter()
+        .filter(|surface| {
+            surface
+                .pointer("/pipe_type/type")
+                .and_then(Value::as_str)
+                == Some(kind.pipe_type())
+        })
+        .collect();
+    if let Output::Json = output {
+        return print_list(&Value::Array(surfaces), output, &tables::AGENT_STREAM_SURFACES, Scope::All);
+    }
+    let (rows, layout) = match kind {
+        SurfaceType::Llm => {
+            let last_used = if surfaces.is_empty() {
+                Some(HashMap::new())
+            } else {
+                last_used(client).await
+            };
+            if last_used.is_none() {
+                eprintln!("{LAST_USED_UNKNOWN_NOTE}");
+            }
+            let rows = surfaces
+                .iter()
+                .map(|surface| llm_row(surface, last_used.as_ref()))
+                .collect();
+            (rows, &tables::AGENT_STREAM_LLM_SURFACES)
+        }
+        SurfaceType::Ide => (
+            surfaces
+                .iter()
+                .map(ide_row)
+                .collect(),
+            &tables::AGENT_STREAM_IDE_SURFACES,
+        ),
+    };
+    print_list(&Value::Array(rows), output, layout, Scope::All)
+}
+
+/// When each surface was last used, by surface id, from the dashboard's
+/// numbers, or `None` when they can't be read or are not shaped as expected.
+async fn last_used(client: &GatewayClient) -> Option<HashMap<String, String>> {
+    let stats = client
+        .request(Method::GET, STATS_PATH, None)
+        .await
+        .ok()?;
+    let pipe_stats = stats
+        .pointer("/metrics/pipe_stats")?
+        .as_array()?;
+    Some(
+        pipe_stats
+            .iter()
+            .filter_map(|entry| {
+                let id = entry
+                    .get("pipe_id")?
+                    .as_str()?;
+                let at = entry
+                    .get("last_activity")?
+                    .as_str()?;
+                Some((id.to_owned(), at.to_owned()))
+            })
+            .collect(),
+    )
+}
+
+/// One row of the `llm` table: the model is the provider's `model`, else its
+/// `name`, else its `deployment_name`, as each provider keeps it in another
+/// field; prompt guard is on when it has a request or response rule.
+fn llm_row(
+    surface: &Value,
+    last_used: Option<&HashMap<String, String>>,
+) -> Value {
+    let provider = surface.pointer("/pipe_type/provider");
+    let model = provider.and_then(|provider| {
+        ["model", "name", "deployment_name"]
+            .iter()
+            .find_map(|field| {
+                provider
+                    .get(field)?
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+            })
+    });
+    let guard_rules = ["request", "response"]
+        .iter()
+        .filter_map(|side| {
+            surface
+                .get("prompt_guard")?
+                .get(side)?
+                .as_array()
+        })
+        .map(Vec::len)
+        .sum::<usize>();
+    let id = surface
+        .get("id")
+        .and_then(Value::as_str);
+    json!({
+        "name": surface.get("name"),
+        "route": surface.get("route"),
+        "provider": provider.and_then(|provider| provider.get("provider_type")),
+        "model": model,
+        "status": surface.get("status"),
+        "prompt_guard": guard_rules > 0,
+        "judge": is_enabled(surface, "judge"),
+        "jury": is_enabled(surface, "jury"),
+        "last_used": id.and_then(|id| last_used?.get(id)),
+    })
+}
+
+/// One row of the `ide` table: MODELS counts the members of its catalog that
+/// name a surface, and how many of them the IDE is shown.
+fn ide_row(surface: &Value) -> Value {
+    let members: Vec<&Value> = surface
+        .pointer("/pipe_type/config/members")
+        .and_then(Value::as_array)
+        .map(|members| {
+            members
+                .iter()
+                .filter(|member| {
+                    member
+                        .get("pipe_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let exposed = members
+        .iter()
+        .filter(|member| member.get("expose") != Some(&Value::Bool(false)))
+        .count();
+    let models = if exposed == members.len() {
+        format!("{exposed} exposed")
+    } else {
+        format!("{exposed} exposed / {} total", members.len())
+    };
+    json!({
+        "name": surface.get("name"),
+        "route": surface.get("route"),
+        "models": models,
+        "status": surface.get("status"),
+    })
+}
+
+/// Whether the feature `field` of `surface` is switched on.
+fn is_enabled(
+    surface: &Value,
+    field: &str,
+) -> bool {
+    surface
+        .get(field)
+        .and_then(|feature| feature.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_stream::test_support::{scripted_agent_stream, start_lines, test_client};
+
+    const PIPES_LINE: &str = "GET /api/v1/pipes HTTP/1.1";
+    const STATS_LINE: &str = "GET /api/v1/dashboard/stats HTTP/1.1";
+    /// Two `llm` surfaces, the second with its model in `deployment_name`,
+    /// and one `ide` surface whose catalog hides one member and has one that
+    /// names no surface.
+    const LISTED: &str = r#"[
+        {"id":"s-1","name":"Support","route":"/support","status":"enabled",
+         "pipe_type":{"type":"llm","provider":{"provider_type":"openai","model":"gpt-4o"}},
+         "prompt_guard":{"request":[{"regex":{"action":"reject"}}],"response":[]},
+         "judge":{"enabled":true},"jury":{"enabled":false}},
+        {"id":"s-2","name":"Billing","status":"disabled",
+         "pipe_type":{"type":"llm","provider":{"provider_type":"azure_openai","model":"","deployment_name":"gpt4-eu"}}},
+        {"id":"i-1","name":"Cursor","route":"/ide","status":"enabled",
+         "pipe_type":{"type":"ide_catalog","config":{"members":[{"pipe_id":"s-1"},{"pipe_id":"s-2","expose":false},{"expose":true}]}}}
+    ]"#;
+    const LAST_USED: &str = "2026-12-08T01:02:03Z";
+    const STATS: &str =
+        r#"{"metrics":{"pipe_stats":[{"pipe_id":"s-1","last_activity":"2026-12-08T01:02:03Z"},{"pipe_id":"s-2"}]}}"#;
+
+    fn surfaces() -> Vec<Value> {
+        serde_json::from_str(LISTED).unwrap()
+    }
+
+    #[test]
+    fn the_llm_table_shows_the_dashboard_columns_and_when_each_surface_was_last_used() {
+        let used = HashMap::from([("s-1".to_owned(), LAST_USED.to_owned())]);
+        let rows: Vec<Value> = surfaces()[..2]
+            .iter()
+            .map(|surface| llm_row(surface, Some(&used)))
+            .collect();
+
+        let lines = tables::render_list(&tables::AGENT_STREAM_LLM_SURFACES, &rows);
+
+        let cells: Vec<Vec<&str>> = lines
+            .iter()
+            .map(|line| {
+                line.split("  ")
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                vec![
+                    "NAME",
+                    "ACCESS POINT",
+                    "PROVIDER",
+                    "MODEL",
+                    "STATUS",
+                    "PROMPT GUARD",
+                    "JUDGE",
+                    "JURY",
+                    "LAST USED"
+                ],
+                vec!["Support", "/support", "openai", "gpt-4o", "enabled", "yes", "yes", "no", LAST_USED],
+                vec!["Billing", "-", "azure_openai", "gpt4-eu", "disabled", "no", "no", "no", "-"],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_ide_table_counts_the_catalog_members_that_name_a_surface() {
+        let lines = tables::render_list(&tables::AGENT_STREAM_IDE_SURFACES, &[ide_row(&surfaces()[2])]);
+
+        let cells: Vec<Vec<&str>> = lines
+            .iter()
+            .map(|line| {
+                line.split("  ")
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [vec!["NAME", "ROUTE", "MODELS", "STATUS"], vec!["Cursor", "/ide", "1 exposed / 2 total", "enabled"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_llm_list_reads_the_surfaces_then_the_usage_numbers_once() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED),
+            ("GET /api/v1/dashboard/stats", "HTTP/1.1 200 OK", STATS),
+        ])
+        .await;
+        let client = test_client(&host).unwrap();
+
+        of_type(&client, SurfaceType::Llm, Output::Table)
+            .await
+            .expect("surfaces list --type llm");
+
+        assert_eq!(start_lines(&requests), [PIPES_LINE, STATS_LINE]);
+        assert_eq!(
+            last_used(&client).await,
+            Some(HashMap::from([("s-1".to_owned(), LAST_USED.to_owned())])),
+            "an entry with no last_activity is left out"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ide_list_an_empty_list_and_json_output_send_no_stats_read() {
+        for (body, kind, output) in [
+            (LISTED, SurfaceType::Ide, Output::Table),
+            ("[]", SurfaceType::Llm, Output::Table),
+            (LISTED, SurfaceType::Llm, Output::Json),
+        ] {
+            let (host, requests) = scripted_agent_stream(vec![("GET /api/v1/pipes", "HTTP/1.1 200 OK", body)]).await;
+
+            of_type(&test_client(&host).unwrap(), kind, output)
+                .await
+                .unwrap_or_else(|error| panic!("{kind:?} {output:?}: {error:#}"));
+
+            assert_eq!(start_lines(&requests), [PIPES_LINE], "{kind:?} {output:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_stats_read_leaves_last_used_empty_and_still_lists() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED),
+            ("GET /api/v1/dashboard/stats", "HTTP/1.1 403 Forbidden", r#"{"error":"forbidden"}"#),
+        ])
+        .await;
+        let client = test_client(&host).unwrap();
+
+        of_type(&client, SurfaceType::Llm, Output::Table)
+            .await
+            .expect("the list still prints");
+
+        assert_eq!(start_lines(&requests), [PIPES_LINE, STATS_LINE]);
+        assert_eq!(last_used(&client).await, None);
+        let row = llm_row(&surfaces()[0], None);
+        assert_eq!(row["last_used"], Value::Null, "shown as -");
+    }
+}
