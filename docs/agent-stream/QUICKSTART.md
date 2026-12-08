@@ -68,8 +68,7 @@ jq '{audit_enabled: true, audit_categories: ((.audit_categories // {}) + {polici
 An LLM Surface fronts one provider and model, at a route on the Agent Stream:
 
 ```sh
-fabric agent-stream surfaces create --id quickstart --name "Quickstart" \
-  --set pipe_type.type=llm \
+fabric agent-stream surfaces create --id quickstart --name "Quickstart" --type llm \
   --set pipe_type.provider.provider_type=openai \
   --set pipe_type.provider.model=gpt-4o-mini \
   --set pipe_type.provider.api_key_secret=openai-key \

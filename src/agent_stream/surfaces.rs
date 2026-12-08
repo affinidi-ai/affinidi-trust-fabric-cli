@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgGroup, Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use rand::RngCore;
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
@@ -42,8 +42,8 @@ const MAX_ID_LEN: usize = 128;
 const STATUS_DELETED: &str = "deleted";
 
 /// How to give a `pipe_type` on `create`.
-const CREATE_PIPE_TYPE_HINT: &str =
-    "with flags, add --set pipe_type.type=webhook --set pipe_type.endpoint=<url>, or give it in --file";
+const CREATE_PIPE_TYPE_HINT: &str = "with flags, add --type llm or --type ide, or --set pipe_type.type=webhook --set \
+                                     pipe_type.endpoint=<url>, or give it in --file";
 
 /// How to keep a `pipe_type` on `update`.
 const UPDATE_PIPE_TYPE_HINT: &str = "keep the `pipe_type` from `surfaces get`, or --set pipe_type.type to one of these";
@@ -176,9 +176,10 @@ pub enum SurfaceCommand {
     },
     /// Create a surface from flags or a complete JSON document.
     ///
-    /// With flags, --name is required and --set fills any other field, such
-    /// as `pipe_type.type`, except `id`, `created_at`, `updated_at`,
-    /// `tenant_id`, and `owner_user_id`, which the CLI or Agent Stream sets.
+    /// With flags, --name is required, --type picks an `llm` or `ide` surface,
+    /// and --set fills any other field, such as `pipe_type.provider`, except
+    /// `id`, `created_at`, `updated_at`, `tenant_id`, and `owner_user_id`,
+    /// which the CLI or Agent Stream sets.
     /// With --file, the document is sent as it is, apart from the two fields
     /// the CLI adds when the document has none: `id` (--id, else `s-` and 12
     /// random hex digits) and `created_at` (the current UTC time). An id holds
@@ -373,6 +374,12 @@ pub enum SurfaceCommand {
 
 /// Examples shown at the bottom of `surfaces create --help`.
 const CREATE_EXAMPLES: &str = r#"Examples:
+  Create an LLM surface for an OpenAI model:
+    fabric agent-stream surfaces create --name "Support bot" --type llm \
+      --set pipe_type.provider.provider_type=openai \
+      --set pipe_type.provider.model=gpt-4o-mini \
+      --set pipe_type.provider.api_key_secret=openai-key
+
   Create a webhook surface with a generated id:
     fabric agent-stream surfaces create --name "Sales hook" \
       --set pipe_type.type=webhook \
@@ -472,6 +479,12 @@ pub struct CreateArgs {
     /// What the surface is for.
     #[arg(long, conflicts_with = "file")]
     description: Option<String>,
+    /// The kind of surface: `llm` serves model calls, and `ide` lists other
+    /// surfaces' models for an IDE (Agent Stream's `ide_catalog`). Sets
+    /// `pipe_type.type`, so it can't be given with --set pipe_type.type. For a
+    /// webhook surface, use --set pipe_type.type=webhook.
+    #[arg(long = "type", value_enum, value_name = "TYPE", conflicts_with = "file")]
+    kind: Option<SurfaceType>,
     /// ID for the new surface: letters, digits, `-`, and `_`, up to 128
     /// characters. With --file, it fills a document that has no `id`, and a
     /// document with another `id` is refused. Defaults to `s-` and 12 random
@@ -530,6 +543,26 @@ pub struct UpdateArgs {
     /// Show what would change, and save nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// The kinds of surface the dashboard shows on pages of their own, which
+/// `create --type` and `list --type` take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SurfaceType {
+    /// A surface that serves model calls.
+    Llm,
+    /// A surface that lists other surfaces' models for an IDE.
+    Ide,
+}
+
+impl SurfaceType {
+    /// The `pipe_type.type` Agent Stream keeps for this kind.
+    pub(super) fn pipe_type(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Ide => "ide_catalog",
+        }
+    }
 }
 
 /// Runs one `surfaces` command. `connect` gives the client of the Agent
@@ -748,6 +781,10 @@ fn create_body(
             if let Some(description) = args.description {
                 body["description"] = Value::String(description);
             }
+            if let Some(kind) = args.kind {
+                check_type_flag_alone(&args.set)?;
+                body["pipe_type"] = json!({ "type": kind.pipe_type() });
+            }
             let patch = surface_patch::build_patch(&args.set, &[], &[], &[], &body)?;
             surface_validate::merge(&mut body, &patch);
             body
@@ -781,6 +818,18 @@ fn create_body(
     }
     check_status_value(&body)?;
     Ok((id, body))
+}
+
+/// Refuses a --set that also gives the type --type sets, so the type sent is
+/// never down to which flag wins.
+fn check_type_flag_alone(sets: &[String]) -> Result<()> {
+    let names_type = surface_patch::flag_paths(sets, &[], &[], &[])
+        .into_iter()
+        .any(|(_, path)| matches!(path, "pipe_type" | "pipe_type.type"));
+    if names_type {
+        bail!("--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type");
+    }
+    Ok(())
 }
 
 /// The `pipe_type.type` values Agent Stream reads, from the `PipeType`
@@ -1872,6 +1921,71 @@ mod tests {
         assert_eq!(printed["name"], "Sales");
         assert_eq!(printed["pipe_type"], json!({"type": "webhook", "endpoint": "https://hooks.example/in"}));
         assert!(printed["created_at"].is_string(), "{printed}");
+    }
+
+    #[test]
+    fn create_type_sets_the_pipe_type_agent_stream_keeps() {
+        for (kind, pipe_type) in [("llm", "llm"), ("ide", "ide_catalog")] {
+            let words = [
+                "surfaces",
+                "create",
+                "--name",
+                "Sales",
+                "--type",
+                kind,
+                "--set",
+                "pipe_type.config={\"members\":[]}",
+            ];
+
+            let printed: Value = serde_json::from_str(&printed_create_preview(&words, Output::Table)).expect("JSON");
+
+            assert_eq!(printed["pipe_type"]["type"], pipe_type, "{kind}");
+        }
+    }
+
+    #[test]
+    fn create_type_keeps_the_other_pipe_type_fields_given_with_set() {
+        let words = ["surfaces", "create", "--name", "Sales", "--type", "llm", "--set", "pipe_type.provider.model=m-1"];
+
+        let printed: Value = serde_json::from_str(&printed_create_preview(&words, Output::Table)).expect("JSON");
+
+        assert_eq!(printed["pipe_type"], json!({"type": "llm", "provider": {"model": "m-1"}}));
+    }
+
+    #[test]
+    fn create_type_is_refused_with_set_pipe_type_type() {
+        for set in ["pipe_type.type=webhook", "pipe_type={\"type\":\"webhook\"}"] {
+            let SurfaceCommand::Create(args) =
+                surface_command(&["surfaces", "create", "--name", "Sales", "--type", "llm", "--set", set])
+            else {
+                panic!("not `surfaces create`");
+            };
+
+            let error = preview_create(args, Output::Table).expect_err("two flags give the type");
+
+            assert_eq!(
+                error.to_string(),
+                "--type sets `pipe_type.type`, so leave `pipe_type.type` out of --set, or drop --type",
+                "{set}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_type_takes_only_llm_or_ide() {
+        let error = Cli::try_parse_from([
+            "fabric",
+            "agent-stream",
+            "surfaces",
+            "create",
+            "--name",
+            "Sales",
+            "--type",
+            "webhook",
+        ])
+        .expect_err("webhook has no --type value");
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[tokio::test]
