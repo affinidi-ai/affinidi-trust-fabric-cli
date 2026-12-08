@@ -181,6 +181,23 @@ pub async fn scripted_agent_stream(routes: Vec<Route>) -> (String, Arc<Mutex<Vec
     .await
 }
 
+/// The surface list [`scripted_surfaces`] answers with when a test gives
+/// none: one surface, `s-1`, named `Sales`.
+pub const ONE_SURFACE_LIST: Route = ("GET /api/v1/pipes", "HTTP/1.1 200 OK", r#"[{"id":"s-1","name":"Sales"}]"#);
+
+/// Like [`scripted_agent_stream`], with [`ONE_SURFACE_LIST`] answering the
+/// surface list when no route in `routes` is for it, so the name lookup of a
+/// `surfaces` command finds `s-1` by its ID.
+pub async fn scripted_surfaces(mut routes: Vec<Route>) -> (String, Arc<Mutex<Vec<String>>>) {
+    if !routes
+        .iter()
+        .any(|(start, _, _)| *start == ONE_SURFACE_LIST.0)
+    {
+        routes.push(ONE_SURFACE_LIST);
+    }
+    scripted_agent_stream(routes).await
+}
+
 /// Like [`scripted_agent_stream`], but each route answers once: a request
 /// gets the first unused route it begins with, which is then used up, so the
 /// same request can get a different answer each time it is sent.

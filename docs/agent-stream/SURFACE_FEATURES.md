@@ -7,12 +7,12 @@ Set the cost and safety features of an Agent Stream surface: rate limits, cost t
 | Command | What it does |
 | --- | --- |
 | [`surfaces features`](#list-the-features) | List every feature a surface can have. Needs no saved connection |
-| [`surfaces features <id>`](#see-the-features-of-a-surface) | Show the features a surface has, the variants that override each, and how to remove each |
-| [`surfaces add-feature <id> <feature>`](#add-or-change-a-feature) | Add a feature, replace its settings, or add one item to a list feature |
-| [`surfaces remove-feature <id> <feature>`](#remove-a-feature) | Remove a feature, one item of a list feature, or a whole list |
-| [`surfaces budget <id>`](#read-the-budget) | Show this month's spend against the monthly budget |
+| [`surfaces features <id-or-name>`](#see-the-features-of-a-surface) | Show the features a surface has, the variants that override each, and how to remove each |
+| [`surfaces add-feature <id-or-name> <feature>`](#add-or-change-a-feature) | Add a feature, replace its settings, or add one item to a list feature |
+| [`surfaces remove-feature <id-or-name> <feature>`](#remove-a-feature) | Remove a feature, one item of a list feature, or a whole list |
+| [`surfaces budget <id-or-name>`](#read-the-budget) | Show this month's spend against the monthly budget |
 
-All commands start with `fabric agent-stream`. Reading a surface needs the `pipes.view` permission, and `add-feature` and `remove-feature` need `pipes.edit` as well, since they read the surface before they save it. `surfaces budget` needs `metrics.view`.
+All commands start with `fabric agent-stream`. Each command that names a surface takes its ID or its name, which is looked up in the surface list; a name two surfaces share is refused with their IDs. Reading a surface needs the `pipes.view` permission, and `add-feature` and `remove-feature` need `pipes.edit` as well, since they read the surface before they save it. `surfaces budget` needs `metrics.view`.
 
 ## Features
 

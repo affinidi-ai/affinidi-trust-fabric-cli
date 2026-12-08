@@ -11,18 +11,21 @@ use crate::{
     tables,
 };
 
-/// The ID of the surface `reference` names. An exact ID in the surface list
-/// wins, then a surface whose `name` is `reference`. A name that more than one
-/// surface has is refused with their IDs, so the command never acts on the
-/// wrong one.
+/// The ID of the surface `reference` names, with the same rules and wording
+/// as `resolve_id` in `commands.rs`. An exact ID in the surface list wins,
+/// then a surface whose `name` is `reference`. A name that more than one
+/// surface has is refused with each one's ID and name, so the command never
+/// acts on the wrong one.
 ///
 /// Agent Stream leaves deleted surfaces out of the list, so a reference that
 /// matches nothing listed is read as an ID and the surface is read once by
 /// that ID: a deleted surface still opens, and an unknown one gets an error
 /// that points to `surfaces list` instead of Agent Stream's "Pipe not found".
-/// When the list fails or is not a JSON array, for example because the token
-/// lacks `pipes.view`, a reference shaped like an ID is used as typed, and any
-/// other reference is refused, since only the list can turn a name into an ID.
+/// When Agent Stream refuses the list with a 403, for example because the
+/// token lacks `pipes.view`, a reference shaped like an ID is used as typed,
+/// since an ID needs no list; any other reference is refused, since only the
+/// list can turn a name into an ID. Any other failed list read, and a list
+/// that is not a JSON array, are refused.
 pub(super) async fn surface_id(
     client: &GatewayClient,
     reference: &str,
@@ -31,59 +34,83 @@ pub(super) async fn surface_id(
         bail!("a surface ID or name can't be empty");
     }
     let shown = tables::flatten_capped(reference);
-    let listed = client
+    let listed = match client
         .request(Method::GET, SURFACES_PATH, None)
-        .await;
-    let surfaces = match listed {
-        Ok(Value::Array(surfaces)) => surfaces,
-        _ if check_id(reference).is_ok() => return Ok(reference.to_owned()),
-        Ok(_) => bail!("Agent Stream's surface list is not a JSON array, so the CLI can't look '{shown}' up"),
+        .await
+    {
+        Ok(listed) => listed,
         Err(error) => {
             let forbidden = response_status(&error) == Some(StatusCode::FORBIDDEN);
+            if forbidden && check_id(reference).is_ok() {
+                return Ok(reference.to_owned());
+            }
             let error = error.context(format!("list surfaces to find '{shown}'"));
             if forbidden {
                 bail!(
-                    "{error:#}; if the token lacks `pipes.view`, the CLI can't look names up, so pass the surface's ID"
+                    "{error:#}; if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's ID \
+                     instead"
                 );
             }
             return Err(error);
         }
     };
+    let surfaces = listed
+        .as_array()
+        .context("Agent Stream's surface list is not a JSON array")?;
     if surfaces
         .iter()
         .any(|surface| text(surface, "id") == Some(reference))
     {
         return Ok(reference.to_owned());
     }
-    let named: Vec<&Value> = surfaces
+    let mut named: Vec<&str> = Vec::new();
+    for surface in surfaces
         .iter()
         .filter(|surface| text(surface, "name") == Some(reference))
-        .collect();
+    {
+        let Some(id) = text(surface, "id") else {
+            bail!(
+                "Agent Stream listed a surface named '{shown}' without its id, so the CLI can't tell which one you \
+                 mean; pass the surface's ID instead"
+            );
+        };
+        if !named.contains(&id) {
+            named.push(id);
+        }
+    }
     match named.as_slice() {
         [] => by_id_as_typed(client, reference, &shown).await,
-        [surface] => text(surface, "id")
-            .map(str::to_owned)
-            .with_context(|| format!("Agent Stream listed the surface named '{shown}' without its ID; pass its ID")),
+        [id] => Ok((*id).to_owned()),
         _ => {
-            let ids = named
+            let candidates = named
                 .iter()
-                .map(|surface| format!("  {}", tables::flatten_capped(text(surface, "id").unwrap_or("-"))))
+                .map(|id| format!("  {}  (name: {shown})", tables::flatten_capped(id)))
                 .collect::<Vec<_>>()
                 .join("\n");
-            bail!("more than one surface is named '{shown}'; pass one of these IDs instead:\n{ids}")
+            bail!("'{shown}' matches more than one surface; pass one of these ids instead:\n{candidates}")
         }
     }
 }
 
 /// `reference` as an ID, once Agent Stream has a surface with it: one the
-/// list leaves out, such as a deleted surface.
+/// list leaves out, such as a deleted surface. A reference with a leading or
+/// trailing space gets a hint saying so in the not-found error.
 async fn by_id_as_typed(
     client: &GatewayClient,
     reference: &str,
     shown: &str,
 ) -> Result<String> {
-    let not_found =
-        || format!("no surface has the ID or name '{shown}'; run `fabric agent-stream surfaces list` to see them");
+    let hint = if reference.trim() != reference {
+        "; the reference starts or ends with a space, which may not be meant"
+    } else {
+        ""
+    };
+    let not_found = || {
+        format!(
+            "surface not found: no surface has the ID or name '{shown}'{hint}; run `fabric agent-stream surfaces \
+             list` to see them"
+        )
+    };
     if check_id(reference).is_err() {
         bail!(not_found());
     }
@@ -164,7 +191,7 @@ mod tests {
             error
                 .expect_err("ambiguous")
                 .to_string(),
-            "more than one surface is named 'Twin'; pass one of these IDs instead:\n  s-3\n  s-4"
+            "'Twin' matches more than one surface; pass one of these ids instead:\n  s-3  (name: Twin)\n  s-4  (name: Twin)"
         );
     }
 
@@ -176,7 +203,8 @@ mod tests {
             error
                 .expect_err("unknown")
                 .to_string(),
-            "no surface has the ID or name 'No such bot'; run `fabric agent-stream surfaces list` to see them"
+            "surface not found: no surface has the ID or name 'No such bot'; run `fabric agent-stream surfaces list` to \
+             see them"
         );
         assert_eq!(sent, [LIST_LINE]);
     }
@@ -193,7 +221,8 @@ mod tests {
             error
                 .expect_err("unknown")
                 .to_string(),
-            "no surface has the ID or name 'nope-d2'; run `fabric agent-stream surfaces list` to see them"
+            "surface not found: no surface has the ID or name 'nope-d2'; run `fabric agent-stream surfaces list` to see \
+             them"
         );
         assert_eq!(sent, [LIST_LINE, "GET /api/v1/pipes/nope-d2 HTTP/1.1"]);
     }
@@ -224,7 +253,7 @@ mod tests {
         let error = format!("{:#}", error.expect_err("names need the list"));
         assert!(error.starts_with("list surfaces to find 'Support bot'"), "{error}");
         assert!(
-            error.ends_with("if the token lacks `pipes.view`, the CLI can't look names up, so pass the surface's ID"),
+            error.ends_with("if the token lacks `pipes.view`, the CLI can't look names up; pass the surface's ID instead"),
             "{error}"
         );
     }
@@ -240,5 +269,56 @@ mod tests {
             "a surface ID or name can't be empty"
         );
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_surface_the_list_has_twice_is_one_match() {
+        let twice = r#"[{"id":"s-1","name":"Sales"},{"id":"s-1","name":"Sales"}]"#;
+
+        let (id, _) = resolved(vec![(LIST, "HTTP/1.1 200 OK", twice)], "Sales").await;
+
+        assert_eq!(id.expect("one surface"), "s-1");
+    }
+
+    #[tokio::test]
+    async fn a_name_with_a_space_at_either_end_gets_a_hint() {
+        let (error, _) = resolved(vec![LIST_ROUTE], "Support bot ").await;
+
+        assert_eq!(
+            error
+                .expect_err("no such name")
+                .to_string(),
+            "surface not found: no surface has the ID or name 'Support bot '; the reference starts or ends with a \
+             space, which may not be meant; run `fabric agent-stream surfaces list` to see them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_one_word_name_the_token_may_not_look_up_is_sent_as_an_id() {
+        let (id, sent) = resolved(vec![(LIST, "HTTP/1.1 403 Forbidden", "")], "Sales").await;
+
+        assert_eq!(id.expect("a one-word reference can be an ID"), "Sales");
+        assert_eq!(sent, [LIST_LINE]);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_fails_other_than_with_a_403_is_refused_even_for_an_id() {
+        let (error, sent) = resolved(vec![(LIST, "HTTP/1.1 500 Internal Server Error", "")], "s-1").await;
+
+        let error = format!("{:#}", error.expect_err("only a 403 falls back"));
+        assert!(error.starts_with("list surfaces to find 's-1'"), "{error}");
+        assert_eq!(sent, [LIST_LINE]);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_not_an_array_is_refused() {
+        let (error, _) = resolved(vec![(LIST, "HTTP/1.1 200 OK", "{}")], "s-1").await;
+
+        assert_eq!(
+            error
+                .expect_err("not a list")
+                .to_string(),
+            "Agent Stream's surface list is not a JSON array"
+        );
     }
 }

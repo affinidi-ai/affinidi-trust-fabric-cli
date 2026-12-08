@@ -593,10 +593,10 @@ impl SurfaceType {
 /// Stream to talk to. It is called only for a command that sends something,
 /// and only once the checks that need no connection pass, so `create
 /// --dry-run` and `features` with no id need no saved connection.
-/// `add-feature` and `remove-feature` refuse a bad id, feature name, or
-/// feature flag before one is made. `get`, `update`, `delete`, `features
-/// <id>`, and `budget` take a surface's ID or name, which
-/// [`lookup::surface_id`] turns into the ID after connecting. A `delete`
+/// `add-feature` and `remove-feature` refuse a bad feature name or feature
+/// flag before one is made. `get`, `update`, `delete`, `features <id>`,
+/// `add-feature`, `remove-feature`, and `budget` take a surface's ID or name,
+/// which [`lookup::surface_id`] turns into the ID after connecting. A `delete`
 /// without --yes asks at the terminal first, and is refused before anything
 /// is sent when there is no terminal to ask at. An `update` without --yes
 /// asks at a terminal with table output, and saves without asking when there
@@ -698,12 +698,16 @@ async fn run_with(
             Ok(())
         }
         SurfaceCommand::AddFeature(args) => {
-            let addition = args.checked()?;
-            print_change(features::add(&connect().await?, addition, output).await?)
+            let mut addition = args.checked()?;
+            let client = connect().await?;
+            addition.id = lookup::surface_id(&client, &addition.id).await?;
+            print_change(features::add(&client, addition, output).await?)
         }
         SurfaceCommand::RemoveFeature(args) => {
-            let removal = args.checked()?;
-            print_change(features::remove(&connect().await?, removal, output).await?)
+            let mut removal = args.checked()?;
+            let client = connect().await?;
+            removal.id = lookup::surface_id(&client, &removal.id).await?;
+            print_change(features::remove(&client, removal, output).await?)
         }
         SurfaceCommand::Budget { id } => {
             let client = connect().await?;
@@ -1642,7 +1646,7 @@ mod tests {
             AgentStreamCommand,
             test_support::{
                 CUT_OFF, HANG_UP, Route, ScriptedPrompter, UnusedKeyring, json_file, request_body, run_stream,
-                saved_login, scripted_agent_stream, sends_bearer, start_lines, stream_args, test_client,
+                saved_login, scripted_surfaces, sends_bearer, start_lines, stream_args, test_client,
             },
         },
         *,
@@ -1778,7 +1782,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_reads_every_surface_from_the_pipes_route() {
-        let (host, requests) = scripted_agent_stream(vec![("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
+        let (host, requests) = scripted_surfaces(vec![("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
 
         run_surfaces(&host, &["surfaces", "list"])
             .await
@@ -1805,7 +1809,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_reads_one_surface_by_id() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED]).await;
         let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
 
         let printed = get(&client, "s-1")
@@ -1819,7 +1823,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_fills_id_and_created_at() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
 
         run_surfaces(
             &host,
@@ -1847,7 +1851,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_keeps_a_chosen_id_and_the_created_at_of_a_file() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
         let file = json_file(
             r#"{"name":"Sales","pipe_type":{"type":"webhook","endpoint":"https://hooks.example/in"},"created_at":"2026-01-01T00:00:00Z"}"#,
         );
@@ -1865,7 +1869,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_id_fills_a_file_without_one_and_must_match_a_file_with_one() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
         let without_id = json_file(NEW_SURFACE);
         let mut with_id: Value = serde_json::from_str(NEW_SURFACE).unwrap();
         with_id["id"] = json!("sales_1");
@@ -1892,7 +1896,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_bad_id() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
         let too_long = "a".repeat(MAX_ID_LEN + 1);
         let file = json_file(r#"{"id":"../s-1","name":"Sales"}"#);
 
@@ -1921,7 +1925,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_set_on_fields_with_their_own_source_and_a_deleted_status() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
 
         for (set, expected) in [
             ("id=s-2", "--set can't change `id`: use --id"),
@@ -1957,7 +1961,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_a_surface_without_a_pipe_type() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "create", "--name", "Sales"])
             .await
@@ -1979,7 +1983,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_an_unknown_top_level_key_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
         let file = json_file(r#"{"name":"Sales","rate_limt":{"requests_per_minute":10}}"#);
 
         let error = run_surfaces(&host, &["surfaces", "create", "--file", path_of(&file)])
@@ -2011,7 +2015,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_dry_run_sends_nothing() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
 
         run_surfaces(
             &host,
@@ -2083,7 +2087,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ide_catalog_create_without_a_config_object_is_refused_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
         let attempts: [&[&str]; 3] = [
             &["surfaces", "create", "--name", "Catalog", "--type", "ide"],
             &["surfaces", "create", "--name", "Catalog", "--type", "ide", "--set", "pipe_type.config=none"],
@@ -2129,7 +2133,7 @@ mod tests {
 
     #[tokio::test]
     async fn both_dry_runs_print_the_same_json_shape() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let create_words =
             ["surfaces", "create", "--id", "s-9", "--name", "Sales", "--set", WEBHOOK_TYPE, "--set", WEBHOOK_ENDPOINT];
 
@@ -2169,7 +2173,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_reads_twice_then_puts_the_whole_changed_surface() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let printed = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Table)
             .await
@@ -2185,7 +2189,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_json_output_reads_the_saved_surface_back() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_STORED, GET_READ_BACK, PUT_ANSWERED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, GET_STORED, GET_READ_BACK, PUT_ANSWERED]).await;
 
         let printed = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Json)
             .await
@@ -2203,7 +2207,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_says_the_surface_was_saved_when_reading_it_back_fails() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_STORED, GET_FAILED, PUT_ANSWERED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, GET_STORED, GET_FAILED, PUT_ANSWERED]).await;
 
         let error = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Json)
             .await
@@ -2220,7 +2224,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_with_no_answer_to_the_save_says_it_may_have_been_saved() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_HUNG_UP]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_HUNG_UP]).await;
 
         let error = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Table)
             .await
@@ -2234,7 +2238,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_whose_answer_is_cut_off_says_it_may_have_been_saved() {
         let (host, requests) =
-            scripted_agent_stream(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", CUT_OFF, STORED)]).await;
+            scripted_surfaces(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", CUT_OFF, STORED)]).await;
 
         let error = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Table)
             .await
@@ -2248,7 +2252,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_answered_with_success_that_is_not_json_says_the_answer_could_not_be_read() {
         let (host, requests) =
-            scripted_agent_stream(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", "<html>saved</html>")])
+            scripted_surfaces(vec![GET_STORED, ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", "<html>saved</html>")])
                 .await;
 
         let error = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"], Output::Table)
@@ -2286,7 +2290,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_when_updated_at_moved() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_MOVED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, GET_MOVED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"])
             .await
@@ -2303,7 +2307,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_stops_when_the_surface_is_deleted_between_the_reads() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, GET_DELETED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, GET_DELETED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"])
             .await
@@ -2315,7 +2319,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_file_refuses_stale_copy() {
-        let (host, requests) = scripted_agent_stream(vec![GET_MOVED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_MOVED, PUT_SAVED]).await;
         let file = json_file(STORED);
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--file", path_of(&file)])
@@ -2333,7 +2337,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_deleted_surface() {
-        let (host, requests) = scripted_agent_stream(vec![GET_DELETED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_DELETED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "name=Renamed"])
             .await
@@ -2345,7 +2349,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_file_keeps_server_status_created_at_tenant_and_owner() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let mut edited: Value = serde_json::from_str(STORED).unwrap();
         edited["name"] = json!("Renamed");
         edited["status"] = json!("deleted");
@@ -2383,7 +2387,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_flags_on_fields_it_can_not_change_before_reading() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         for (flag, path, field) in [
             ("--set", "id=s-2", "id"),
@@ -2416,7 +2420,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_a_surface_left_without_a_pipe_type() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let mut without_type: Value = serde_json::from_str(STORED).unwrap();
         without_type
             .as_object_mut()
@@ -2447,7 +2451,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_a_status_other_than_enabled_or_disabled() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         for value in ["status=paused", "status=123", r#"status={"x":1}"#, "status="] {
             let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", value])
@@ -2465,7 +2469,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_a_status_other_than_enabled_or_disabled_before_sending() {
-        let (host, requests) = scripted_agent_stream(vec![POST_CREATED]).await;
+        let (host, requests) = scripted_surfaces(vec![POST_CREATED]).await;
 
         let error = run_surfaces(
             &host,
@@ -2496,7 +2500,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_keeps_a_pipe_type_a_newer_agent_stream_added() {
-        let (host, requests) = scripted_agent_stream(vec![GET_NEWER_TYPE, PUT_NEWER_TYPE]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_NEWER_TYPE, PUT_NEWER_TYPE]).await;
 
         run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "name=Sales EU"])
             .await
@@ -2508,7 +2512,7 @@ mod tests {
 
     #[tokio::test]
     async fn null_sets_get_advice_that_works_for_the_command() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED]).await;
 
         for (words, start) in [
             (vec!["surfaces", "update", "s-1", "--set", "status=null"], "`status` can't be null"),
@@ -2533,7 +2537,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_command_reads_the_surface_by_id() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED]).await;
 
         run_surfaces(&host, &["surfaces", "get", "s-1"])
             .await
@@ -2544,7 +2548,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_a_surface_without_updated_at() {
-        let (host, requests) = scripted_agent_stream(vec![GET_UNSTAMPED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_UNSTAMPED, PUT_SAVED]).await;
         let mut edited: Value = serde_json::from_str(UNSTAMPED).unwrap();
         edited["name"] = json!("Renamed");
         let file = json_file(&edited.to_string());
@@ -2565,7 +2569,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_refuses_status_flags_other_than_set_before_reading() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         for (flag, path, shown) in [
             ("--unset", "status", "status"),
@@ -2595,7 +2599,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_sets_status_to_disabled() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "status=disabled"])
             .await
@@ -2607,7 +2611,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_dry_run_sends_no_put() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let printed = printed_update(
             &host,
@@ -2626,7 +2630,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_file_dry_run_sends_no_put() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let mut edited: Value = serde_json::from_str(STORED).unwrap();
         edited["name"] = json!("Renamed");
         let file = json_file(&edited.to_string());
@@ -2652,7 +2656,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_refuses_unknown_top_level_key() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "judeg.enabled=false"])
             .await
@@ -2668,7 +2672,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_refuses_unknown_nested_key() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "judge.strictnes=lenient"])
             .await
@@ -2684,7 +2688,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_refuses_unknown_key_two_levels_down() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "judge.llm.modle=m-2"])
             .await
@@ -2700,7 +2704,7 @@ mod tests {
 
     #[tokio::test]
     async fn allow_new_field_lets_it_through() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(
             &host,
@@ -2715,7 +2719,7 @@ mod tests {
 
     #[tokio::test]
     async fn unset_of_a_missing_field_has_nothing_to_remove() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let typo = run_surfaces(&host, &["surfaces", "update", "s-1", "--unset", "judge.strictnes"])
             .await
@@ -2742,7 +2746,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_top_level_object_only_needs_a_known_name() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "rate_limit.requests_per_minute=60"])
             .await
@@ -2754,7 +2758,7 @@ mod tests {
     #[tokio::test]
     async fn a_top_level_field_the_stored_surface_has_is_known() {
         let (host, requests) =
-            scripted_agent_stream(vec![GET_NEWER, ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", NEWER)]).await;
+            scripted_surfaces(vec![GET_NEWER, ("PUT /api/v1/pipes/s-1", "HTTP/1.1 200 OK", NEWER)]).await;
         let mut edited: Value = serde_json::from_str(NEWER).unwrap();
         edited["shadow_mode"] = json!(true);
         let file = json_file(&edited.to_string());
@@ -2773,7 +2777,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_file_refuses_unknown_top_level_key() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let mut edited: Value = serde_json::from_str(STORED).unwrap();
         edited["rate_limt"] = json!({"requests_per_minute": 60});
         let file = json_file(&edited.to_string());
@@ -2792,7 +2796,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_file_refuses_unknown_nested_key_unless_allowed() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let mut edited: Value = serde_json::from_str(STORED).unwrap();
         edited["judge"]["llm"]["modle"] = json!("m-2");
         let file = json_file(&edited.to_string());
@@ -2815,7 +2819,7 @@ mod tests {
 
     #[tokio::test]
     async fn paths_with_brackets_or_positions_are_refused_with_an_agent_stream_example() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         for (words, start) in [
             (["--set", "variants[v-1].name=x"], "--set can't use brackets in 'variants[v-1].name'"),
@@ -2839,7 +2843,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_refuses_to_mark_a_surface_deleted() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let error = run_surfaces(&host, &["surfaces", "update", "s-1", "--set", "status=deleted"])
             .await
@@ -2856,7 +2860,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_update_that_changes_nothing_sends_no_put() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
 
         let table = printed_update(&host, &["surfaces", "update", "s-1", "--set", "name=Sales"], Output::Table)
             .await
@@ -2874,7 +2878,7 @@ mod tests {
     #[tokio::test]
     async fn delete_sends_one_delete_for_the_id() {
         let (host, requests) =
-            scripted_agent_stream(vec![("DELETE /api/v1/pipes/s-1", "HTTP/1.1 204 No Content", "")]).await;
+            scripted_surfaces(vec![("DELETE /api/v1/pipes/s-1", "HTTP/1.1 204 No Content", "")]).await;
 
         run_surfaces(&host, &["surfaces", "delete", "s-1", "--yes"])
             .await
@@ -2886,7 +2890,7 @@ mod tests {
     #[tokio::test]
     async fn a_reference_no_surface_has_that_breaks_the_id_rules_is_never_sent_in_a_path() {
         let (host, requests) =
-            scripted_agent_stream(vec![GET_STORED, ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
+            scripted_surfaces(vec![GET_STORED, ("GET /api/v1/pipes", "HTTP/1.1 200 OK", LISTED)]).await;
 
         for words in [
             vec!["surfaces", "get", "../access-tokens"],
@@ -2901,7 +2905,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .starts_with("no surface has the ID or name"),
+                    .starts_with("surface not found: no surface has the ID or name"),
                 "{words:?}: {error}"
             );
         }
@@ -2913,7 +2917,7 @@ mod tests {
         let named = r#"[{"id":"s-1","name":"Sales bot","pipe_type":{"type":"webhook"},"status":"enabled"}]"#;
         let budget = ("GET /api/v1/pipes/s-1/budget", "HTTP/1.1 200 OK", "{}");
         let keys = ("GET /api/v1/api-keys/s-1", "HTTP/1.1 200 OK", "[]");
-        let (host, requests) = scripted_agent_stream(vec![
+        let (host, requests) = scripted_surfaces(vec![
             ("GET /api/v1/pipes", "HTTP/1.1 200 OK", named),
             GET_STORED,
             PUT_SAVED,
@@ -2981,7 +2985,7 @@ mod tests {
                 "deleting a surface needs the `pipes.delete` permission",
             ),
         ] {
-            let (host, _) = scripted_agent_stream(routes).await;
+            let (host, _) = scripted_surfaces(routes).await;
 
             let error = run_surfaces(&host, &words)
                 .await
@@ -3003,7 +3007,7 @@ mod tests {
     async fn a_terms_gate_failure_on_a_surface_route_gets_the_terms_hint_once() {
         let body = r#"{"code":"TERMS_OPERATIONAL_FAILURE"}"#;
         let (host, _) =
-            scripted_agent_stream(vec![("GET /api/v1/pipes", "HTTP/1.1 503 Service Unavailable", body)]).await;
+            scripted_surfaces(vec![("GET /api/v1/pipes", "HTTP/1.1 503 Service Unavailable", body)]).await;
 
         let error = run_surfaces(&host, &["surfaces", "list"])
             .await
@@ -3055,7 +3059,7 @@ mod tests {
         routes: Vec<Route>,
         prompter: &mut ScriptedPrompter,
     ) -> (Result<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>, String) {
-        let (host, requests) = scripted_agent_stream(routes).await;
+        let (host, requests) = scripted_surfaces(routes).await;
         let result = run_with(surface_command(words), Output::Table, async || test_client(&host), prompter).await;
         (result, requests, host)
     }
@@ -3153,7 +3157,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_confirmed_update_reads_again_after_the_answer_then_prints_only_the_confirmation() {
-        let (host, requests) = scripted_agent_stream(vec![GET_STORED, PUT_SAVED]).await;
+        let (host, requests) = scripted_surfaces(vec![GET_STORED, PUT_SAVED]).await;
         let SurfaceCommand::Update(args) = surface_command(&["surfaces", "update", "s-1", "--set", "name=Renamed"])
         else {
             unreachable!()
