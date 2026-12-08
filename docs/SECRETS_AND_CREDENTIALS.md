@@ -49,7 +49,8 @@ printf '{"name":"Stripe live","secret_id":"stripe-live","value":"%s"}' "$STRIPE_
 Good to know:
 
 - The gateway stores the value **exactly as sent**. `--value` and `--file` send it unchanged, so a trailing newline that matters in a PEM block or signing key survives.
-- `--value-stdin` strips only the single line ending a shell pipeline appends, so it also removes a file's final newline. Empty input, or only a line ending, is refused before anything is sent.
+- `--value-stdin` strips only the single line ending a shell pipeline appends, so it also removes a file's final newline. Empty input, or only a line ending, is refused before the secret is sent.
+- An empty value is refused the same way from every flag: `--value ""` and a `--file` document with `"value": ""` are refused before the secret is sent.
 - The gateway also assigns each secret a UUID `id`, separate from `secret_id`. `list --output json` shows both.
 
 ### Read secrets

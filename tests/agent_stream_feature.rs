@@ -498,7 +498,7 @@ const REVEAL_WARNING: &str = "warning: this output contains a secret value in pl
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn secrets_create_with_an_empty_value_stdin_is_refused_before_sending() {
+fn secrets_create_with_an_empty_value_from_any_flag_is_refused_before_sending() {
     let (host, requests) = agent_stream_stand_in(vec![("POST /api/v1/secrets/new", "201 Created", STORED_SECRET)]);
 
     for piped in ["", "\n"] {
@@ -510,6 +510,16 @@ fn secrets_create_with_an_empty_value_stdin_is_refused_before_sending() {
 
         assert!(!create.status.success(), "{piped:?}");
         assert!(stderr(&create).contains("standard input was empty"), "{}", stderr(&create));
+    }
+    let document = r#"{"name":"Stripe live","secret_id":"stripe-live","value":""}"#;
+    for (args, piped) in [
+        (&["secrets", "create", "--name", "Stripe live", "--secret-id", "stripe-live", "--value", ""][..], ""),
+        (&["secrets", "create", "--file", "-"][..], document),
+    ] {
+        let create = fabric_on_stream(&host, args, piped);
+
+        assert!(!create.status.success(), "{args:?}");
+        assert!(stderr(&create).contains("the secret value is empty"), "{args:?}: {}", stderr(&create));
     }
     let sent = requests
         .lock()

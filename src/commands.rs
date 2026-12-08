@@ -9644,7 +9644,8 @@ pub(crate) struct SecretCreateArgs {
     #[arg(long, required_unless_present = "file")]
     pub(crate) secret_id: Option<String>,
     /// Secret value, stored exactly as given including any whitespace. It
-    /// stays in shell history; prefer --value-stdin.
+    /// stays in shell history; prefer --value-stdin. An empty value is
+    /// refused.
     #[arg(long, conflicts_with = "value_stdin")]
     pub(crate) value: Option<String>,
     /// Read the secret value from standard input. One trailing line ending
@@ -10039,6 +10040,7 @@ async fn run_secrets(
             } else {
                 secret_create_body(args)?
             };
+            refuse_empty_secret_value(&body)?;
             client
                 .request(Method::POST, &format!("{SECRETS_PATH}/new"), Some(body))
                 .await?
@@ -10194,6 +10196,19 @@ fn secret_create_body(args: SecretCreateArgs) -> Result<Value> {
     }
     reject_masked_values(&body)?;
     Ok(body)
+}
+
+/// Refuses a secret to create whose `value` is empty text, from --value,
+/// --value-stdin, or --file, so the same empty value gets the same answer
+/// from every flag.
+fn refuse_empty_secret_value(body: &Value) -> Result<()> {
+    if body.get("value").and_then(Value::as_str) == Some("") {
+        bail!(
+            "the secret value is empty, so there is nothing to store; give the value with --value, \
+             --value-stdin, or as \"value\" in --file"
+        );
+    }
+    Ok(())
 }
 
 /// Refuses a secret update document that sets `value` without an
@@ -11994,6 +12009,20 @@ mod secrets_certs_tests {
                 .to_string()
                 .contains("--value or --value-stdin")
         );
+    }
+
+    #[test]
+    fn an_empty_secret_value_from_value_or_a_file_is_refused_and_any_other_is_kept() {
+        let error = refuse_empty_secret_value(&json!({"name": "Stripe", "value": ""})).expect_err("empty");
+
+        assert_eq!(
+            error.to_string(),
+            "the secret value is empty, so there is nothing to store; give the value with --value, --value-stdin, \
+             or as \"value\" in --file"
+        );
+        for kept in [json!({"value": " "}), json!({"value": "sk_live"}), json!({"name": "Stripe"})] {
+            assert!(refuse_empty_secret_value(&kept).is_ok(), "{kept}");
+        }
     }
 
     #[test]
@@ -19664,7 +19693,8 @@ fn shown_once_notice(kind: &str) -> String {
 /// command knows the id and else the one in the answer. When the answer
 /// carries a secret in `secret_field` (a token or key the user has to keep),
 /// table output puts that secret alone on standard output and the
-/// [`Issued`] block on standard error: the answer's `name`, the labelled id,
+/// [`Issued`] block on standard error: the answer's `name`, else its
+/// `client_id`, which names an API key, the labelled id,
 /// the expiry (`expiry`, else the answer's `expires_at`), and where the
 /// secret went. A secret with control characters is refused, after the
 /// gateway made it, with an error that names it and its id. With no secret,
@@ -19688,9 +19718,14 @@ fn print_issued(
     let issued = Issued {
         verb,
         kind,
-        name: value
-            .get("name")
-            .and_then(Value::as_str),
+        name: ["name", "client_id"]
+            .iter()
+            .find_map(|field| {
+                value
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+            }),
         id,
     };
     if matches!(output, Output::Table)

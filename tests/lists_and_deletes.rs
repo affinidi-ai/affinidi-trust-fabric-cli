@@ -844,7 +844,7 @@ fn rotating_an_access_token_names_it_and_prints_the_new_token() {
 
 #[test]
 fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_on_standard_error() {
-    let created = r#"{"key_id":"k-1","secret":"sk_live","status":"active","expires_at":"2020-01-01T00:00:00Z"}"#;
+    let created = r#"{"key_id":"k-1","secret":"sk_live","agent_id":"s-1","client_id":"billing"}"#;
     let create_routes = || vec![reply("POST", "/v1/api-keys/s-1", "200 OK", created)];
     let rotate_routes = || vec![reply("POST", "/v1/api-keys/s-1/k-1/rotate", "200 OK", created)];
 
@@ -856,11 +856,11 @@ fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_
     assert_eq!(rotate.stdout, "sk_live\n");
     assert_eq!(
         create.stderr,
-        format!("Created API key\n  id: k-1\n  expires: 2020-01-01T00:00:00Z\n{SECRET_TO_FILE}\n")
+        format!("Created API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n")
     );
     assert_eq!(
         rotate.stderr,
-        format!("Rotated API key\n  id: k-1\n  expires: 2020-01-01T00:00:00Z\n{SECRET_TO_FILE}\n")
+        format!("Rotated API key 'billing'\n  id: k-1\n{SECRET_TO_FILE}\n")
     );
     let printed: serde_json::Value = serde_json::from_str(&json.stdout).expect("json");
     assert_eq!(printed["secret"], "sk_live");

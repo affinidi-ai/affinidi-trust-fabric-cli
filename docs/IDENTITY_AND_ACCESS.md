@@ -192,7 +192,7 @@ SECRET=$(fabric agent-gateway api-keys create <surface-id> --client-id billing)
 | Output | Where |
 | --- | --- |
 | The secret, alone | Standard output (table mode) |
-| The same result block that tokens use: `Created API key`, then `  id: <key-id>`, `  expires:` when the answer gives one, and `  secret:` | Standard error |
+| The same result block that tokens use: `Created API key '<client-id>'`, then `  id: <key-id>`, `  expires:` when the answer gives one, and `  secret:` | Standard error |
 | One `note:` about the secret, with `--output json` | Standard error |
 | The whole response | Standard output, with `--output json` |
 
