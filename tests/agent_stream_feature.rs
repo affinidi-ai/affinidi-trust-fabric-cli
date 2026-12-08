@@ -1139,6 +1139,29 @@ fn audit_list_prints_the_agent_gateway_table_with_no_truncation_note() {
     assert!(!stdout(&json).contains("eyJ.secret.jwt"), "{}", stdout(&json));
 }
 
+/// An Agent Stream audit page from a build after v1.0.2, which names the event
+/// time `occurred_at` and gives each event an `event_id`.
+#[cfg(feature = "agent-stream")]
+const AUDIT_PAGE_WITH_OCCURRED_AT: &str = r#"{"events":[{"event_id":"0b6f3c1e-7d2a-4c9e-9f41-2a8d5e6b7c10","occurred_at":"2026-12-08T05:58:19.807609+00:00","event":"user_tokens_revoked","detail":"0 tokens revoked","via_fabric":false}],"total":1,"page":1,"page_size":100,"total_pages":1,"category_counts":{"user_tokens_revoked":1}}"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn audit_list_prints_the_occurred_at_time_in_the_timestamp_column() {
+    let (host, _) =
+        agent_stream_stand_in(vec![("GET /api/v1/audit?limit=100&page=1", "200 OK", AUDIT_PAGE_WITH_OCCURRED_AT)]);
+
+    let table = fabric_on_stream(&host, &["audit", "list"], "");
+
+    assert_eq!(
+        stdout(&table),
+        "TIMESTAMP                         EVENT                SURFACE  DECISION  DETAIL\n\
+         2026-12-08T05:58:19.807609+00:00  user_tokens_revoked  -        -         0 tokens revoked\n",
+        "{}",
+        stderr(&table)
+    );
+    assert_eq!(stderr_beyond_the_environment_note(&table), "");
+}
+
 #[cfg(feature = "agent-stream")]
 #[test]
 fn settings_set_warns_about_the_agent_stream_audit_field_and_prints_the_read_back() {

@@ -6,7 +6,7 @@ Create, version, preview, and roll back the prompt templates of an Agent Stream.
 
 | Command | What it does |
 | --- | --- |
-| [`prompts list`](#read-templates) | List templates: id, name, status, version numbers, default version. Never their messages |
+| [`prompts list`](#read-templates) | List templates: id, name, status, version numbers, default version, and when each was last updated. Never their messages |
 | [`prompts get <id>`](#read-templates) | Show one template, messages included |
 | [`prompts create`](#create-a-template) | Create a template from text files or a JSON document |
 | [`prompts update <id>`](#change-a-template) | Change the name, description, or status, or replace the whole template |
