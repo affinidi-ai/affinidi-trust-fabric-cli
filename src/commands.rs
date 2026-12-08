@@ -18,6 +18,7 @@ use crate::{
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
+    issued::Issued,
     product::{self, Given, Product},
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
@@ -19600,15 +19601,16 @@ fn shown_once_notice(kind: &str) -> String {
     format!("note: this is the only time the {kind} secret is shown, so store it securely now.")
 }
 
-/// Prints the answer to a create or a rotate. Table output is the confirmation
-/// line, `Created <kind> '<id>'`, using `requested_id` when the command knows
-/// the id and else the one in the answer. When the answer carries a secret in
-/// `secret_field` (a token or key the user has to keep), standard output is
-/// that secret alone and the confirmation goes to standard error. A secret
-/// with control characters is refused, after the gateway made it, with an
-/// error that names the id. `--output json` prints the answer as it
-/// is, and an answer with neither an id nor a secret is printed as the shared
-/// printer would.
+/// Prints the answer to a create or a rotate, using `requested_id` when the
+/// command knows the id and else the one in the answer. When the answer
+/// carries a secret in `secret_field` (a token or key the user has to keep),
+/// table output puts that secret alone on standard output and the
+/// [`Issued`] block, the answer's `name` and then the labelled id, on
+/// standard error. A secret with control characters is refused, after the
+/// gateway made it, with an error that names it and its id. With no secret,
+/// table output is the confirmation line, `Created <kind> '<id>'`.
+/// `--output json` prints the answer as it is, and an answer with neither an
+/// id nor a secret is printed as the shared printer would.
 fn print_issued(
     value: &Value,
     output: Output,
@@ -19621,6 +19623,14 @@ fn print_issued(
         .and_then(|field| value.get(field))
         .and_then(Value::as_str);
     let id = requested_id.or_else(|| id_from_response(value));
+    let issued = Issued {
+        verb,
+        kind,
+        name: value
+            .get("name")
+            .and_then(Value::as_str),
+        id,
+    };
     if matches!(output, Output::Table)
         && secret.is_some_and(|secret| {
             secret
@@ -19629,10 +19639,7 @@ fn print_issued(
                 || sanitize_whole(secret) != secret
         })
     {
-        let what = match id {
-            Some(id) => confirmation_line(verb, kind, id),
-            None => format!("{verb} {kind}"),
-        };
+        let what = issued.described();
         let remedy = if verb == "Created" {
             "Revoke it, or rotate it with --output json to get a new secret."
         } else {
@@ -19652,17 +19659,14 @@ fn print_issued(
         return print_value(value, output);
     }
     // A secret goes alone to standard output, so `$(...)` captures just that;
-    // the confirmation then moves to standard error.
-    if let Some(id) = id {
-        let line = confirmation_line(verb, kind, id);
-        if secret.is_some() {
-            eprintln!("{line}");
-        } else {
-            println!("{line}");
-        }
-    }
+    // the block saying what was made goes to standard error.
     if let Some(secret) = secret {
+        for line in issued.lines() {
+            eprintln!("{line}");
+        }
         println!("{secret}");
+    } else if let Some(id) = id {
+        println!("{}", confirmation_line(verb, kind, id));
     }
     Ok(())
 }

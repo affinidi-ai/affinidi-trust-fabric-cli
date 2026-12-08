@@ -750,7 +750,7 @@ fn creating_an_access_token_prints_the_token_alone_and_the_confirmation_on_stand
     assert!(
         table
             .stderr
-            .contains("Created access token 't-1'"),
+            .contains("Created access token 'ci'\n  id: t-1\n"),
         "{}",
         table.stderr
     );
@@ -799,7 +799,7 @@ fn rotating_an_access_token_names_it_and_prints_the_new_token() {
     assert!(
         table
             .stderr
-            .contains("Rotated access token 't-1'"),
+            .contains("Rotated access token\n  id: t-1\n"),
         "{}",
         table.stderr
     );
@@ -820,14 +820,14 @@ fn creating_and_rotating_an_api_key_print_the_secret_alone_and_the_confirmation_
     assert!(
         create
             .stderr
-            .contains("Created API key 'k-1'"),
+            .contains("Created API key\n  id: k-1\n"),
         "{}",
         create.stderr
     );
     assert!(
         rotate
             .stderr
-            .contains("Rotated API key 'k-1'"),
+            .contains("Rotated API key\n  id: k-1\n"),
         "{}",
         rotate.stderr
     );
@@ -1154,21 +1154,21 @@ fn an_api_key_line_names_the_key_even_when_the_answer_has_other_ids_inside() {
     assert!(
         create
             .stderr
-            .contains("Created API key 'k-1'"),
+            .contains("Created API key\n  id: k-1\n"),
         "{}",
         create.stderr
     );
     assert!(
         rotate
             .stderr
-            .contains("Rotated API key 'k-1'"),
+            .contains("Rotated API key\n  id: k-1\n"),
         "{}",
         rotate.stderr
     );
     assert!(
         token
             .stderr
-            .contains("Rotated access token 't-1'"),
+            .contains("Rotated access token\n  id: t-1\n"),
         "{}",
         token.stderr
     );
@@ -1177,7 +1177,7 @@ fn an_api_key_line_names_the_key_even_when_the_answer_has_other_ids_inside() {
 #[test]
 fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     let created = |secret: &str| {
-        vec![reply("POST", "/v1/access-tokens", "200 OK", format!(r#"{{"id":"t-1","token":"{secret}"}}"#))]
+        vec![reply("POST", "/v1/access-tokens", "200 OK", format!(r#"{{"id":"t-1","name":"ci","token":"{secret}"}}"#))]
     };
     let escape =
         fabric(created("agpat_\\u001b[31mred"), &["tokens", "create", "--name", "ci", "--scope", "surfaces.view"]);
@@ -1195,8 +1195,9 @@ fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     for out in [&escape, &bidi] {
         assert_eq!(out.stdout, "");
         assert!(
-            out.stderr
-                .contains("Created access token 't-1' but its secret contains control characters and was not printed"),
+            out.stderr.contains(
+                "Created access token 'ci' (id: t-1) but its secret contains control characters and was not printed"
+            ),
             "{}",
             out.stderr
         );
@@ -1211,7 +1212,7 @@ fn a_secret_with_control_characters_is_refused_with_the_id_and_a_way_out() {
     assert!(
         rotated
             .stderr
-            .contains("Rotated access token 't-1' but its secret contains control characters"),
+            .contains("Rotated access token (id: t-1) but its secret contains control characters"),
         "{}",
         rotated.stderr
     );

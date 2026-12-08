@@ -233,13 +233,14 @@ The gateway keeps only a hash of the secret, so creation is the one time it is s
 
 | Output | Standard output | Standard error |
 | --- | --- | --- |
-| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | `Created access token '<id>'` and a `note:` about the secret |
+| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | `Created access token '<name>'`, then `  id: <id>` on its own line, and a `note:` about the secret |
 | `--output json` | The whole response, secret included | The `note:` about the secret |
 
 Good to know:
 
 - The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
-- In table mode, a secret containing control characters is not printed, even though the token has been created. The CLI tells you to revoke the token, or rotate it with `--output json` to get a new secret.
+- When the answer has no name, the first line is `Created access token` with no name, and the ID still sits on the `id:` line.
+- In table mode, a secret containing control characters is not printed, even though the token has been created. The error names the token and its ID, such as `Created access token 'ci-read' (id: <id>) but its secret contains control characters and was not printed`, and tells you to revoke the token, or rotate it with `--output json` to get a new secret.
 
 <details>
 <summary>Why the gateway refuses a scope</summary>
@@ -288,7 +289,7 @@ When standard input isn't a terminal the prompt could never be answered, so `rev
 fabric agent-gateway tokens rotate <token-id> --yes
 ```
 
-`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively.
+`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively. It prints the new secret as `create` does, under `Rotated access token`, with the token's name when the answer has one, then the `id:` line.
 
 > [!CAUTION]
 > The old secret stops working immediately, and the new one is shown only once. Update every script that uses the token.

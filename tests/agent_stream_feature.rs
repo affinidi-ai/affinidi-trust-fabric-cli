@@ -638,7 +638,7 @@ fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() 
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_shown_once\n");
-    assert!(stderr(&output).contains("Created API key 'ak_1'"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Created API key\n  id: ak_1\n"), "{}", stderr(&output));
     assert_eq!(
         sent_body(&requests, "POST /api/v1/api-keys/pipe-1"),
         serde_json::json!({"client_id": "billing", "labels": {"team": "ops"}})
@@ -718,7 +718,7 @@ fn api_keys_rotate_prints_the_new_secret_alone_and_names_the_new_key() {
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_new_secret\n");
-    assert!(stderr(&output).contains("Rotated API key 'ak_2'"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Rotated API key\n  id: ak_2\n"), "{}", stderr(&output));
     assert!(!stderr(&output).contains("ask_new_secret"), "{}", stderr(&output));
 }
 

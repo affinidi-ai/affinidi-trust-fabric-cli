@@ -10,6 +10,7 @@ mod expiry;
 mod features;
 mod integration_masking;
 mod interactive;
+mod issued;
 mod product;
 mod surface_patch;
 mod surface_validate;
