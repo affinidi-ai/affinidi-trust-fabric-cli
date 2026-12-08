@@ -2873,6 +2873,15 @@ async fn run_shared_command(
             .with_grant_count(client)
             .await
             .with_transfer(transfer.as_ref());
+        if let SharedCommand::Secrets {
+            command: SecretCommand::Delete { secret },
+            ..
+        } = &command
+        {
+            for line in crate::agent_stream::secret_usage::lines_before_delete(client, secret).await {
+                eprintln!("{line}");
+            }
+        }
         if !prompter
             .ask(confirmation.verb, confirmation.id, confirmation.question(client))
             .await?

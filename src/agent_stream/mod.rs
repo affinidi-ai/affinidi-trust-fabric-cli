@@ -32,6 +32,7 @@ mod prompts;
 mod providers;
 mod records;
 mod request;
+pub(crate) mod secret_usage;
 mod secrets;
 mod settings;
 mod surfaces;

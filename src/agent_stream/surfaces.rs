@@ -34,7 +34,7 @@ mod features;
 mod lookup;
 
 /// Where Agent Stream serves its surfaces.
-const SURFACES_PATH: &str = "/v1/pipes";
+pub(super) const SURFACES_PATH: &str = "/v1/pipes";
 /// The route of a surface's API keys, by surface id.
 const API_KEYS_PATH: &str = "/v1/api-keys";
 
