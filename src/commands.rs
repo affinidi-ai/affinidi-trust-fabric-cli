@@ -15611,8 +15611,8 @@ pub(crate) async fn read_target(
         Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => Err(status_error(
             StatusCode::NOT_FOUND,
             format!(
-                "{error:#}; it doesn't exist, or this login can't see it. Nothing was asked or sent; pass --yes to \
-                 send the request anyway"
+                "{error:#}; it doesn't exist, or this login can't see it. Nothing was changed; pass --yes to send \
+                 the request anyway"
             ),
         )),
         Err(_) => Ok(None),

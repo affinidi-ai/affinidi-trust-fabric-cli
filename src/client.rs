@@ -872,8 +872,9 @@ fn agent_stream_unauthorized(
 ) -> String {
     let message = if access_token && detail.is_some_and(|detail| SESSION_ONLY_REFUSALS.contains(&detail)) {
         "Agent Stream accepted the access token, but this route takes only the session token of a signed-in \
-         browser; log in with that session token using `fabric agent-stream login`, or make the change in the \
-         Agent Stream dashboard"
+         browser; log in with that session token under its own name, for example `fabric agent-stream \
+         --connection browser login`, so the access-token login stays, or make the change in the Agent Stream \
+         dashboard"
     } else if access_token {
         "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
          owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"

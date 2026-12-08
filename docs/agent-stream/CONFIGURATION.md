@@ -265,7 +265,7 @@ fabric agent-stream integrations delete <id>
 fabric agent-stream integrations delete <id> --yes
 ```
 
-The command asks first: `Delete integration '<name>' (<id>) on <host>? [y/N]`. Agent Stream also removes the integration from the trigger lists of `/v1/users/integrations`, `/v1/identities/integrations`, and `/v1/gateways/<ID>/integrations`. Without a terminal and without `--yes`, the command refuses before it sends anything. When the read answers 404, the command stops without asking or sending anything, because the integration doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
+The command asks first: `Delete integration '<name>' (<id>) on <host>? [y/N]`. Agent Stream also removes the integration from the trigger lists of `/v1/users/integrations`, `/v1/identities/integrations`, and `/v1/gateways/<ID>/integrations`. Without a terminal and without `--yes`, the command refuses before it sends anything. The command reads the integration first to name it. When that read answers 404, the command stops without asking or changing anything, because the integration doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 
 ### Test or trigger an integration
 

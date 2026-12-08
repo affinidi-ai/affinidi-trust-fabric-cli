@@ -278,7 +278,7 @@ fabric agent-gateway tokens revoke <token-id> --yes
 
 `revoke` asks `Revoke access token '<name>' (<id>) on <host>? [y/N]` on standard error and revokes only on `y` or `yes`. Any other answer leaves the token alone and exits successfully. Pass `--yes` or `-y` to skip the prompt.
 
-When standard input isn't a terminal the prompt could never be answered, so `revoke` without `--yes` fails there and sends nothing. `revoke` reads the token before it asks, to name it. When that read answers 404, it stops without asking or sending anything, because the token doesn't exist or this login can't see it. `--yes` skips the read and sends the revoke anyway.
+When standard input isn't a terminal the prompt could never be answered, so `revoke` without `--yes` fails there and sends nothing. `revoke` reads the token before it asks, to name it. When that read answers 404, it stops without asking or changing anything, because the token doesn't exist or this login can't see it. `--yes` skips the read and sends the revoke anyway.
 
 > [!CAUTION]
 > A revoke can't be undone. If this CLI is logged in with the token you revoke, that saved connection stops working too.

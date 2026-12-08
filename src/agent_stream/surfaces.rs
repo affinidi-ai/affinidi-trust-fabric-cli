@@ -766,10 +766,7 @@ async fn delete_question(
         .and_then(status_of)
         == Some(STATUS_DELETED)
     {
-        bail!(
-            "surface '{}' is already deleted. Nothing was asked or sent; pass --yes to send the delete anyway",
-            sanitize_whole(id)
-        );
+        bail!("surface '{}' is already deleted, so nothing was changed", sanitize_whole(id));
     }
     let target = target_on_host(client, surface.as_ref(), &["name"], id);
     let keys = client
@@ -3048,10 +3045,7 @@ mod tests {
             run_surfaces_answering(&["surfaces", "delete", "s-1"], vec![GET_DELETED, DELETE_OK], &mut prompter).await;
 
         let error = result.expect_err("the surface is already deleted");
-        assert_eq!(
-            error.to_string(),
-            "surface 's-1' is already deleted. Nothing was asked or sent; pass --yes to send the delete anyway"
-        );
+        assert_eq!(error.to_string(), "surface 's-1' is already deleted, so nothing was changed");
         assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
         assert_eq!(past_lookup(&requests), [GET_LINE]);
     }
