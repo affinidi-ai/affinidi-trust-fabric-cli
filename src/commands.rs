@@ -17233,10 +17233,11 @@ fn write_audit_table(
 /// `{"policy_decision": {...}}`, so the table cannot read them in place. A
 /// missing field is left out and prints as `-`; `detail` is the gateway's own
 /// note on the event, such as how many tokens a revocation removed. The time
-/// is `occurred_at`, else `timestamp`: Agent Stream v1.0.2 and earlier, and
-/// Agent Gateway, send `timestamp`, while Agent Stream after v1.0.2 sends
-/// `occurred_at` (agent-stream `src/delegation_vault/audit.rs`, `EventStamp`
-/// and `stored_stamp`, commit ce893aa).
+/// is `occurred_at` when it is set and not `null`, else `timestamp`: Agent
+/// Stream v1.0.2 and earlier, and Agent Gateway, send `timestamp`, while Agent
+/// Stream after v1.0.2 sends `occurred_at` (agent-stream
+/// `src/delegation_vault/audit.rs`, `EventStamp` and `stored_stamp`, commit
+/// ce893aa).
 fn audit_row(event: &Value) -> Value {
     let (name, details) = match event.get("event") {
         Some(Value::String(name)) => (Some(name.as_str()), None),
@@ -17252,7 +17253,10 @@ fn audit_row(event: &Value) -> Value {
             .and_then(Value::as_str)
     };
     json!({
-        "timestamp": event.get("occurred_at").or_else(|| event.get("timestamp")),
+        "timestamp": event
+            .get("occurred_at")
+            .filter(|time| !time.is_null())
+            .or_else(|| event.get("timestamp")),
         "event": name,
         "surface_id": event
             .get("surface_id")
@@ -18205,6 +18209,17 @@ mod observability_tests {
             "surface_id": "sales",
         });
         assert_eq!(audit_line(&event), "2026-12-08T05:52:29Z  consent_granted  sales    -         -");
+    }
+
+    #[test]
+    fn audit_row_reads_timestamp_when_occurred_at_is_null() {
+        let event = json!({
+            "occurred_at": null,
+            "timestamp": "2026-09-21T10:00:00Z",
+            "event": "consent_granted",
+            "surface_id": "sales",
+        });
+        assert_eq!(audit_line(&event), "2026-09-21T10:00:00Z  consent_granted  sales    -         -");
     }
 
     /// A reviewer saw nothing after creating an identity with every audit
