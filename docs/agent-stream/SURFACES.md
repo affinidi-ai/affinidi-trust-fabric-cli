@@ -208,6 +208,7 @@ Good to know:
 
 - The command asks first unless you pass `--yes`. The question counts only the API keys your login can list, and the delete also removes keys your login can't see.
 - Without a terminal, the command refuses before sending anything unless `--yes` is given.
+- Without `--yes`, the command reads the surface before it asks. A surface that is already deleted is refused. When the read answers 404, the command stops without asking or sending anything, because the surface doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 
 ## Related
 

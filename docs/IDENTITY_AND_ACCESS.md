@@ -234,6 +234,7 @@ The quoted name is the key's `client_id`. `rotate` adds that the current secret 
 Good to know:
 
 - When standard input is not a terminal, the prompt could never be answered, so the command without `--yes` fails before the key lookup and sends nothing.
+- The command reads the key before it asks, to name it. When the gateway answers that read with 404, the command stops without asking or sending anything, because the key doesn't exist or this login can't see it. On Agent Gateway v1.0.6 and earlier, that read also answers 404 for a key whose surface was deleted, which the delete still removes. `--yes` skips the read and sends the request anyway.
 - `rotate` returns a new secret, shown only once, exactly as `create` does: the secret alone on standard output, and the result block, starting `Rotated API key`, on standard error.
 - The gateway refuses to rotate a key that has already been revoked. Replace a revoked key with a new one.
 

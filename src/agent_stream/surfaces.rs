@@ -22,8 +22,8 @@ use crate::{
         sanitize_for_terminal, sanitize_whole,
     },
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_name, entity_path, named_on_host,
-        print_list, print_outcome, read_json, refuse_without_terminal, unix_now,
+        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_path, print_list, print_outcome,
+        read_json, read_target, refuse_without_terminal, target_on_host, unix_now,
     },
     rfc3339::rfc3339_utc,
     surface_patch,
@@ -286,8 +286,9 @@ pub enum SurfaceCommand {
     /// question names the surface and how many of its API keys your login can
     /// list; the delete also removes keys your login can't see. Without a
     /// terminal the command refuses before sending anything unless --yes is
-    /// given. When it asks, a surface that is already deleted, or that Agent
-    /// Stream doesn't have, is refused instead of asked about.
+    /// given. Without --yes, a surface that is already deleted, or that Agent
+    /// Stream doesn't show this login, is refused before the question. --yes
+    /// sends the delete without reading the surface.
     #[command(after_long_help = DELETE_EXAMPLES)]
     Delete {
         /// ID or name of the surface (see `fabric agent-stream surfaces list`).
@@ -749,30 +750,28 @@ pub(super) fn print_change(printed: Option<String>) -> Result<()> {
 /// login can list. Agent Stream filters that list by the login's scope but
 /// deletes every key of the surface, unless a Fabric surface has the same id,
 /// so the keys are named even when the login lists none, and the number is
-/// left out when the list can't be read. Fails, so nothing is asked, when
-/// Agent Stream doesn't have the surface or already marks it deleted, which
-/// it would otherwise accept again and report as a fresh delete.
+/// left out when the list can't be read. The surface is read as every
+/// question reads its target, through [`read_target`], so a 404 stops the
+/// command before it asks. A surface Agent Stream already marks deleted is
+/// refused too, since Agent Stream would accept the delete again and report
+/// it as a fresh one.
 async fn delete_question(
     client: &GatewayClient,
     path: &str,
     id: &str,
 ) -> Result<String> {
-    let surface = match client
-        .request(Method::GET, path, None)
-        .await
-    {
-        Ok(surface) => Some(surface),
-        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => return Err(error),
-        Err(_) => None,
-    };
+    let surface = read_target(client, path).await?;
     if surface
         .as_ref()
         .and_then(status_of)
         == Some(STATUS_DELETED)
     {
-        bail!("surface '{}' is already deleted", sanitize_whole(id));
+        bail!(
+            "surface '{}' is already deleted. Nothing was asked or sent; pass --yes to send the delete anyway",
+            sanitize_whole(id)
+        );
     }
-    let target = named_on_host(client, surface.and_then(|surface| entity_name(&surface, &["name"])), id);
+    let target = target_on_host(client, surface.as_ref(), &["name"], id);
     let keys = client
         .request(Method::GET, &entity_path(API_KEYS_PATH, id), None)
         .await
@@ -3049,7 +3048,31 @@ mod tests {
             run_surfaces_answering(&["surfaces", "delete", "s-1"], vec![GET_DELETED, DELETE_OK], &mut prompter).await;
 
         let error = result.expect_err("the surface is already deleted");
-        assert_eq!(error.to_string(), "surface 's-1' is already deleted");
+        assert_eq!(
+            error.to_string(),
+            "surface 's-1' is already deleted. Nothing was asked or sent; pass --yes to send the delete anyway"
+        );
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(past_lookup(&requests), [GET_LINE]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_a_surface_its_route_answers_404_for_is_refused_with_a_hint_instead_of_asked() {
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let (result, requests, _) = run_surfaces_answering(
+            &["surfaces", "delete", "s-1"],
+            vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 404 Not Found", r#"{"error":"Pipe not found: s-1"}"#), DELETE_OK],
+            &mut prompter,
+        )
+        .await;
+
+        let error = result.expect_err("the read found no surface");
+        assert_eq!(crate::client::response_status(&error), Some(StatusCode::NOT_FOUND));
+        let text = format!("{error:#}");
+        assert!(text.contains("Pipe not found: s-1"), "{text}");
+        assert!(text.contains("this login can't see it"), "{text}");
+        assert!(text.contains("pass --yes to send the request anyway"), "{text}");
         assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
         assert_eq!(past_lookup(&requests), [GET_LINE]);
     }

@@ -231,6 +231,7 @@ Good to know:
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
 - Answering anything else prints `Aborted. <What> '<id>' was not deleted.` (or `revoked`) and exits 0.
+- `certificates delete`, `credential-providers delete`, and `delegation-vault revoke` read the target before they ask, to name it. When the read answers 404, the command stops without asking or sending anything, because the target doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 - Without a terminal and without `--yes`, the command refuses before it sends anything: `refusing to delete '<name>' without confirmation in a non-interactive session; pass --yes to skip the prompt`.
 
 ### Tenants

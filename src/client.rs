@@ -849,10 +849,17 @@ const AGENT_STREAM_TERMS_REQUIRED: &str = "Agent Stream refused the request beca
                                            dashboard, then run the command again";
 
 /// What Agent Stream answers, as a 401, on a route whose handler reads the
-/// caller from a session token alone, such as its notification create,
-/// update and delete routes, to an access token the route's permission check
-/// already accepted. An access token it does not accept gets a 401 with no
-/// body, so these say the route, not the token, is the problem.
+/// caller from a session token alone, to an access token the route's
+/// permission check already accepted: `create_notification`,
+/// `update_notification` and `delete_notification` in
+/// `src/integrations/handlers.rs`, checked against `affinidi-ai/agent-stream`
+/// at commit `58ec15f`. They take any `Authorization: Bearer` value as the
+/// session token, and the CLI always sends one, so an access token gets
+/// `Invalid session`; `Missing session token` only comes back to a request
+/// with no Bearer header, and is matched for completeness. An access token
+/// Agent Stream does not accept at all gets a 401 with no body, so these say
+/// the route, not the token, is the problem. If Agent Stream rewords them, the
+/// message blames the token again.
 const SESSION_ONLY_REFUSALS: [&str; 2] = ["Invalid session", "Missing session token"];
 
 /// What a 401 from Agent Stream means: an access token that it does not
@@ -865,7 +872,8 @@ fn agent_stream_unauthorized(
 ) -> String {
     let message = if access_token && detail.is_some_and(|detail| SESSION_ONLY_REFUSALS.contains(&detail)) {
         "Agent Stream accepted the access token, but this route takes only the session token of a signed-in \
-         browser, so the request needs a session token, not an access token"
+         browser; log in with that session token using `fabric agent-stream login`, or make the change in the \
+         Agent Stream dashboard"
     } else if access_token {
         "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
          owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"
@@ -2492,7 +2500,12 @@ mod tests {
 
     #[test]
     fn a_session_only_route_refusing_an_access_token_blames_the_route_not_the_token() {
-        for body in [&b"Invalid session"[..], b"Missing session token"] {
+        for body in [
+            &b"Invalid session"[..],
+            b"Missing session token",
+            br#"{"error":"Invalid session"}"#,
+            br#"{"message":"Invalid session"}"#,
+        ] {
             let error = product_error(
                 Product::AgentStream,
                 Credential::AccessToken,

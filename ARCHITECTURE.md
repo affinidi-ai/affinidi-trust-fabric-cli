@@ -193,10 +193,14 @@ Gateway, as they always have, and `Agent Stream` otherwise. On both products, a 
 rejected` says the transfer's proof was rejected, not the token, and that an earlier
 transfer that got no answer may have gone through; `GatewayClient::request` passes the
 route to `product_error` so no other route gets that wording. On Agent Stream,
-`product_error` also words three answers itself. A 401, which comes with an empty body,
-says what it means for the token in use: a session that ended (after a while without
-use, and by default 12 hours after sign-in), or an access token that is revoked,
-expired, or owned by a user who is no longer approved. A 403 with the code
+`product_error` also words three answers itself. A 401 says what it means for the token
+in use: a session that ended (after a while without use, and by default 12 hours after
+sign-in), or an access token that is revoked, expired, or owned by a user who is no
+longer approved, which Agent Stream answers with an empty body. The exception is an
+access token refused with `Invalid session` or `Missing session token`
+(`SESSION_ONLY_REFUSALS`): the notification create, update and delete handlers read the
+caller from a session token alone, after the route's permission check accepted the
+access token, so that 401 says the route takes only a browser session. A 403 with the code
 `TERMS_ACCEPTANCE_REQUIRED` and no message says to accept the Terms and Conditions in
 the Agent Stream dashboard; when Agent Stream sends its own message, as it does for an
 access token, that message is shown. A 403 with an empty body names the role, the
@@ -495,14 +499,19 @@ then hands the command to its `run_with` with `AtTheTerminal` as the `Prompter`;
 call `run_with` with a `ScriptedPrompter`. `run_with` asks through `ask_first` just before
 the delete or save, after the checks that need no answer, so a bad id or a version that
 can't be removed is refused without a question. The question names the record through
-`describe_target`, which reads its name from the record's own route, except where the
-command has already read the record: `prompts remove-version` and `providers delete` name it
-from that read through `records::named_target`. The question also says what Agent Stream
+`describe_target`, which reads its name from the record's own route through
+`read_target`. A 404 there stops the command before the question, with an error that
+says the record doesn't exist or this login can't see it, keeps the 404 status, and says
+that `--yes` sends the request anyway, since Agent Stream also answers 404 to a read
+outside the token's scope. Any other failed read leaves the name out of the question.
+Where the command has already read the record, the question names it from that read:
+`prompts remove-version` and `providers delete` do so through `records::named_target`. The question also says what Agent Stream
 deletes with the record: a surface's question names the surface's API keys and how many
 `/v1/api-keys/<id>` lists, which Agent Stream filters by the login's scope although the
 delete removes every key unless a Fabric surface has the same id, and a provider's says whether it is built-in or custom and what
 that means for the surfaces on it, including that Agent Stream ignores a custom provider
-whose id a built-in one has in another case. With `--yes`, none of those reads are made.
+whose id a built-in one has in another case. A surface's question also refuses a
+surface Agent Stream already marks deleted. With `--yes`, none of those reads are made.
 
 `fabric agent-stream providers` (in [`agent_stream/providers.rs`](src/agent_stream/providers.rs))
 manages the Model catalog, which Agent Stream keeps in two stores. `Catalog::read` reads

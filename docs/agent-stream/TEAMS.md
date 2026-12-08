@@ -94,7 +94,7 @@ fabric agent-stream members delete 6f1c2d3e-0000-4000-8000-000000000001
 - A member still in a team can't be deleted. Remove it from each team first; Agent Stream's refusal names the teams.
 - A built-in member, such as `anonymous`, can't be deleted. Disable it instead.
 - Agent Stream keeps the deleted member's record, so usage already counted against it still resolves, and stops recognising callers by its identifiers. The member's usage metrics are deleted.
-- The command asks `Delete member '<name>' (<id>) on <host> and its usage metrics? [y/N]` before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything.
+- The command asks `Delete member '<name>' (<id>) on <host> and its usage metrics? [y/N]` before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything. When the read answers 404, the command stops without asking or sending anything, because the member doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 
 ## Teams
 
@@ -153,7 +153,7 @@ fabric agent-stream teams remove-member 0b7e4a52-0000-4000-8000-000000000001 api
 fabric agent-stream teams delete 0b7e4a52-0000-4000-8000-000000000001
 ```
 
-Its members stay, and its usage metrics are deleted. A built-in team, such as `anonymous`, can't be deleted; disable it instead. The command asks before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything.
+Its members stay, and its usage metrics are deleted. A built-in team, such as `anonymous`, can't be deleted; disable it instead. The command asks before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything. When the read answers 404, the command stops without asking or sending anything, because the team doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 
 ## Limits
 

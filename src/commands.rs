@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     client::{
         GatewayClient, TERMS_ACCEPTANCE_REQUIRED, id_from_response, pretty_json_for_terminal, response_code,
-        response_status, sanitize_for_terminal, sanitize_multiline, sanitize_whole,
+        response_status, sanitize_for_terminal, sanitize_multiline, sanitize_whole, status_error,
     },
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
@@ -15587,25 +15587,59 @@ fn grantable_scopes(permissions: &Value) -> Vec<String> {
     scopes
 }
 
+/// Reads the entity at `path` that a question is about, before asking it.
+/// `None` when the read is refused for another reason, so the question shows
+/// the id alone and the action's own route decides.
+///
+/// A 404 stops the command before it asks, because asking about something the
+/// read can't find mostly ends in the same 404 after a yes. A 404 is not
+/// always final, though: Agent Stream answers a read of a record outside the
+/// token's scope with 404 while the write answers 403 with the reason, and
+/// Agent Gateway v1.0.0 to v1.0.6 answers 404 for an API key whose surface was
+/// deleted while its delete still removes the key. So the error says the
+/// target may only be out of this login's sight, keeps the 404 status for
+/// `--output json`, and says that `--yes` sends the request anyway.
+pub(crate) async fn read_target(
+    client: &GatewayClient,
+    path: &str,
+) -> Result<Option<Value>> {
+    match client
+        .request(Method::GET, path, None)
+        .await
+    {
+        Ok(entity) => Ok(Some(entity)),
+        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => Err(status_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "{error:#}; it doesn't exist, or this login can't see it. Nothing was asked or sent; pass --yes to \
+                 send the request anyway"
+            ),
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `'name' (id) on host` for a target [`read_target`] read, naming it by the
+/// first of `fields` it has, or `id on host` when it has none or was not read.
+pub(crate) fn target_on_host(
+    client: &GatewayClient,
+    entity: Option<&Value>,
+    fields: &[&str],
+    id: &str,
+) -> String {
+    named_on_host(client, entity.and_then(|entity| entity_name(entity, fields)), id)
+}
+
 /// Names what a prompt is about as `'name' (id) on host`, reading the name
-/// from the entity's own route. The name is left out when the gateway has none
-/// or refuses the read, so the prompt still shows the id and host. When the
-/// route answers 404 there is nothing to act on, so its error is returned and
-/// the command stops before asking.
+/// from the entity's own route through [`read_target`], so a 404 stops the
+/// command before it asks.
 pub(crate) async fn describe_target(
     client: &GatewayClient,
     path: &str,
     id: &str,
 ) -> Result<String> {
-    let name = match client
-        .request(Method::GET, path, None)
-        .await
-    {
-        Ok(entity) => entity_name(&entity, &["name", "client_id"]),
-        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => return Err(error),
-        Err(_) => None,
-    };
-    Ok(named_on_host(client, name, id))
+    let entity = read_target(client, path).await?;
+    Ok(target_on_host(client, entity.as_ref(), &["name", "client_id"], id))
 }
 
 /// [`describe_target`], reading the name from the entity whose id, in one of
@@ -15644,7 +15678,7 @@ async fn describe_listed(
 
 /// The name a prompt shows for an entity: the first of `keys` that is set,
 /// made safe for a terminal.
-pub(crate) fn entity_name(
+fn entity_name(
     entity: &Value,
     keys: &[&str],
 ) -> Option<String> {
@@ -15658,7 +15692,7 @@ pub(crate) fn entity_name(
 }
 
 /// `'name' (id) on host`, or `id on host` without a name.
-pub(crate) fn named_on_host(
+fn named_on_host(
     client: &GatewayClient,
     name: Option<String>,
     id: &str,
@@ -22699,7 +22733,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_confirmation_is_not_built_for_a_target_that_answers_not_found() {
+    async fn the_confirmation_is_not_built_for_a_target_that_answers_not_found_and_says_yes_sends_it_anyway() {
         let host = one_shot_server("HTTP/1.1 404 Not Found", r#"{"error":"Token not found"}"#).await;
         let client = GatewayClient::new(&host, "agpat_valid").unwrap();
 
@@ -22708,12 +22742,10 @@ mod tests {
             .expect_err("there is nothing to ask about");
 
         assert_eq!(response_status(&error), Some(StatusCode::NOT_FOUND));
-        assert!(
-            error
-                .to_string()
-                .contains("Token not found"),
-            "{error}"
-        );
+        let text = error.to_string();
+        assert!(text.contains("Token not found"), "{text}");
+        assert!(text.contains("it doesn't exist, or this login can't see it"), "{text}");
+        assert!(text.contains("pass --yes to send the request anyway"), "{text}");
     }
 
     #[tokio::test]
