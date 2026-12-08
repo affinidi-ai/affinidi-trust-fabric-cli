@@ -573,17 +573,17 @@ fn config_list_prints_the_saved_connections_with_the_current_one_marked() {
 }
 
 #[test]
-fn tokens_list_uses_the_shared_table_with_status_and_a_scope_summary() {
+fn tokens_list_uses_the_shared_table_with_status_a_scope_summary_and_last_used() {
     let body = r#"{"access_tokens":[
-        {"id":"t-1","name":"ci","scopes":["surfaces.view","policies.view"],"created_at":"2026-09-01T00:00:00Z","expires_at":"2026-12-01T00:00:00Z"},
+        {"id":"t-1","name":"ci","scopes":["surfaces.view","policies.view"],"created_at":"2026-09-01T00:00:00Z","expires_at":"2026-12-01T00:00:00Z","last_used_at":"2026-09-02T10:00:00Z"},
         {"id":"t-2","name":"old\nbot","scopes":[],"created_at":"2026-08-01T00:00:00Z","revoked_at":"2026-08-02T00:00:00Z"}]}"#;
     let out = fabric(vec![reply("GET", "/v1/access-tokens", "200 OK", body)], &["tokens", "list"]);
 
     assert_eq!(
         out.stdout,
-        "NAME     ID   STATUS   SCOPES                       CREATED               EXPIRES\n\
-         ci       t-1  ACTIVE   surfaces.view,policies.view  2026-09-01T00:00:00Z  2026-12-01T00:00:00Z\n\
-         old bot  t-2  REVOKED  full role                    2026-08-01T00:00:00Z  never\n"
+        "NAME     ID   STATUS   SCOPES                       CREATED               EXPIRES               LAST USED\n\
+         ci       t-1  ACTIVE   surfaces.view,policies.view  2026-09-01T00:00:00Z  2026-12-01T00:00:00Z  2026-09-02T10:00:00Z\n\
+         old bot  t-2  REVOKED  full role                    2026-08-01T00:00:00Z  never                 -\n"
     );
 }
 

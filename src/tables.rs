@@ -136,6 +136,7 @@ pub static TOKENS: Layout = Layout {
         col("SCOPES", &["scopes"]),
         col("CREATED", &["created_at"]),
         col("EXPIRES", &["expires_at"]),
+        col("LAST USED", &["last_used_at"]),
     ],
 };
 

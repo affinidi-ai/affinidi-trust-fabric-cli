@@ -200,6 +200,7 @@ fabric agent-gateway tokens get <token-id>
 | `STATUS` | `REVOKED` once the token has been revoked or has expired, `ACTIVE` otherwise |
 | `SCOPES` | Scope names joined with commas, up to 40 characters, ending with `+N more` for the ones that didn't fit. A name is never cut in half. A token created with `--full-role` shows `full role` |
 | `CREATED`, `EXPIRES` | Creation and expiry times |
+| `LAST USED` | When the token was last used, or `-` when it has never been used |
 
 `get` prints the token's whole record as JSON. `get` and `--output json` show the full scope list.
 

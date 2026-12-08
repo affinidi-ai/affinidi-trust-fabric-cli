@@ -15134,7 +15134,7 @@ mod identity_access_tests {
             (&tables::PAYMENTS, "ID  STORE  SURFACE  STATUS  AMOUNT  CURRENCY  CREATED"),
             (&tables::AUDIT, "TIMESTAMP  EVENT  SURFACE  DECISION  DETAIL"),
             (&tables::GENERIC, "NAME  ID  DESCRIPTION"),
-            (&tables::TOKENS, "NAME  ID  STATUS  SCOPES  CREATED  EXPIRES"),
+            (&tables::TOKENS, "NAME  ID  STATUS  SCOPES  CREATED  EXPIRES  LAST USED"),
         ] {
             assert_eq!(tables::render_list(layout, &[json!({})])[0], header);
         }
@@ -15719,7 +15719,7 @@ fn print_access_token_table(value: &Value) {
 /// A token as the cells of [`tables::TOKENS`]: the status and the scope
 /// summary are worked out here, since the gateway sends neither as one value.
 fn access_token_entry(token: &Value) -> Value {
-    let [name, id, status, scopes, created_at, expires_at] = access_token_row(token);
+    let [name, id, status, scopes, created_at, expires_at, last_used_at] = access_token_row(token);
     json!({
         "name": name,
         "id": id,
@@ -15727,11 +15727,12 @@ fn access_token_entry(token: &Value) -> Value {
         "scopes": scopes,
         "created_at": created_at,
         "expires_at": expires_at,
+        "last_used_at": last_used_at,
     })
 }
 
 /// Formats a single token object as one table row of cell values.
-fn access_token_row(token: &Value) -> [String; 6] {
+fn access_token_row(token: &Value) -> [String; 7] {
     let field = |key: &str| {
         token
             .get(key)
@@ -15760,7 +15761,8 @@ fn access_token_row(token: &Value) -> [String; 6] {
         "-" => "never".to_owned(),
         expires => table_cell(expires),
     };
-    [name, id, status, scopes, created, expires]
+    let last_used = table_cell(&field("last_used_at"));
+    [name, id, status, scopes, created, expires, last_used]
 }
 
 /// SCOPES cell of a token with no scope list, which holds its creator's whole
@@ -23168,6 +23170,7 @@ mod tests {
             "created_at": "2027-01-01T00:00:00Z",
             "expires_at": "2028-01-01T00:00:00Z",
             "revoked_at": null,
+            "last_used_at": "2027-01-02T08:00:00Z",
         });
         let row = access_token_row(&token);
         assert_eq!(
@@ -23179,8 +23182,20 @@ mod tests {
                 "surfaces.view,surfaces.edit".to_owned(),
                 "2027-01-01T00:00:00Z".to_owned(),
                 "2028-01-01T00:00:00Z".to_owned(),
+                "2027-01-02T08:00:00Z".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_token_never_used_shows_a_dash_for_last_used() {
+        for token in [
+            json!({"id": "tok_5", "name": "new"}),
+            json!({"id": "tok_5", "name": "new", "last_used_at": null}),
+            json!({"id": "tok_5", "name": "new", "last_used_at": ""}),
+        ] {
+            assert_eq!(access_token_row(&token)[6], "-", "{token}");
+        }
     }
 
     #[test]
