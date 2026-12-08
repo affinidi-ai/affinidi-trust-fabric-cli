@@ -648,7 +648,7 @@ fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() 
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_shown_once\n");
-    assert!(stderr(&output).contains("Created API key\n  id: ak_1\n"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Created API key 'billing'\n  id: ak_1\n"), "{}", stderr(&output));
     assert_eq!(
         sent_body(&requests, "POST /api/v1/api-keys/pipe-1"),
         serde_json::json!({"client_id": "billing", "labels": {"team": "ops"}})
@@ -728,7 +728,7 @@ fn api_keys_rotate_prints_the_new_secret_alone_and_names_the_new_key() {
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_new_secret\n");
-    assert!(stderr(&output).contains("Rotated API key\n  id: ak_2\n"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Rotated API key 'billing'\n  id: ak_2\n"), "{}", stderr(&output));
     assert!(!stderr(&output).contains("ask_new_secret"), "{}", stderr(&output));
 }
 
@@ -910,7 +910,7 @@ fn stream_only_deletes_with_yes_send_the_delete_without_asking() {
         (&["teams", "delete", "t-1", "--yes"], "DELETE /api/v1/teams/t-1", None),
         (&["prompts", "delete", "greeter", "--yes"], "DELETE /api/v1/prompts/greeter", None),
     ] {
-        let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", "")]);
+        let (host, requests) = agent_stream_stand_in(vec![(route, "204 No Content", ""), SURFACE_LIST_ROUTE]);
 
         let output = fabric_on_stream(&host, words, "");
 
@@ -2534,7 +2534,9 @@ fn surfaces_against(
     words: &[&str],
     body: &'static str,
 ) -> (Output, Vec<String>) {
-    let (host, requests) = host_answering(AGENT_STREAM_PERMISSIONS, body);
+    let probe = PROBE_REQUEST.trim_end_matches(" HTTP/1.1");
+    let (host, requests) =
+        host_replying(vec![(probe, "200 OK", AGENT_STREAM_PERMISSIONS), SURFACE_LIST_ROUTE], ("200 OK", body));
     let args: Vec<&str> = ["agent-stream"]
         .into_iter()
         .chain(words.iter().copied())
@@ -2633,6 +2635,7 @@ fn surfaces_add_feature_reads_the_surface_twice_saves_it_and_lists_the_change() 
         requests,
         [
             PROBE_REQUEST,
+            "GET /api/v1/pipes HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "PUT /api/v1/pipes/s-1 HTTP/1.1"
@@ -2663,6 +2666,7 @@ fn surfaces_add_feature_with_output_json_prints_one_json_value_and_its_notes_on_
     let (host, requests) = agent_stream_stand_in(vec![
         ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
         ("PUT /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
+        SURFACE_LIST_ROUTE,
     ]);
 
     let output = fabric_on_stream(
@@ -2688,6 +2692,7 @@ fn surfaces_add_feature_with_output_json_prints_one_json_value_and_its_notes_on_
         request_lines(&requests),
         [
             PROBE_REQUEST,
+            "GET /api/v1/pipes HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "GET /api/v1/pipes/s-1 HTTP/1.1",
             "PUT /api/v1/pipes/s-1 HTTP/1.1",
@@ -2703,6 +2708,7 @@ fn a_surface_save_agent_stream_refuses_shows_its_reason_and_fails() {
     let (host, requests) = agent_stream_stand_in(vec![
         ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_WITH_FEATURES),
         ("PUT /api/v1/pipes/s-1", "400 Bad Request", REFUSAL),
+        SURFACE_LIST_ROUTE,
     ]);
 
     let output = fabric_on_stream(
@@ -2722,6 +2728,10 @@ fn a_surface_save_agent_stream_refuses_shows_its_reason_and_fails() {
         Some("PUT /api/v1/pipes/s-1 HTTP/1.1")
     );
 }
+
+/// The surface list route for commands that look `s-1` up by ID or name.
+#[cfg(feature = "agent-stream")]
+const SURFACE_LIST_ROUTE: Reply = ("GET /api/v1/pipes", "200 OK", r#"[{"id":"s-1","name":"Sales"}]"#);
 
 /// An LLM surface on Anthropic, as `providers connect` reads it.
 #[cfg(feature = "agent-stream")]
@@ -2912,6 +2922,7 @@ fn providers_connect_hints_run_as_written() {
         let (host, requests) = agent_stream_stand_in(vec![
             ("GET /api/v1/pipes/s-1", "200 OK", SURFACE_ON_ANTHROPIC),
             ("PUT /api/v1/pipes/s-1", "200 OK", "{}"),
+            SURFACE_LIST_ROUTE,
         ]);
         let run = fabric_on_stream(&host, &["surfaces", "update", "s-1", "--allow-new-field", "--set", set], "");
         assert!(run.status.success(), "{set}: {}", stderr(&run));
