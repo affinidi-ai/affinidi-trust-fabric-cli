@@ -60,7 +60,7 @@ fabric agent-stream> policies get block-pii
 fabric agent-stream> quit
 ```
 
-It works like the Agent Gateway shell above: global options given at the start become defaults, a single command can override them, and a failed command prints its error while the shell keeps running.
+It works like the Agent Gateway shell above: global options given at the start become defaults, a single command can override them, and a failed command prints its error while the shell keeps running. With `--output json` the error is one JSON object on standard error, as described in [Standard error](SCRIPTING_AND_OUTPUT.md#standard-error).
 
 Good to know:
 

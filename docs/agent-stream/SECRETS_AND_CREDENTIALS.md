@@ -36,6 +36,7 @@ Good to know:
 - The `secret_id` must be unique and can't be changed later.
 - `--type` is any text and is stored as given. Leave it out for the default, `General`.
 - `--value-stdin` removes one trailing line ending. Use `--file` when a final newline matters, as in a PEM block.
+- An empty value is refused before the secret is sent: empty input to `--value-stdin`, or only a line ending, `--value ""`, and a `--file` document with `"value": ""`.
 
 ### Read secrets
 
@@ -46,7 +47,7 @@ fabric agent-stream secrets get stripe-live
 fabric agent-stream secrets get "Stripe live" --reveal
 ```
 
-`list` prints `NAME  ID  SECRET ID  TYPE  DESCRIPTION` and never carries values. `get` takes the `id`, `secret_id`, or name, and prints the value as `<hidden; pass --reveal to show>` unless you pass `--reveal`. A `secret_id` or name that matches more than one secret is refused, so pass the `id` instead.
+`list` prints `NAME  ID  SECRET ID  TYPE  DESCRIPTION` and never carries values. `get` takes the `id`, `secret_id`, or name, and prints the value as `<hidden; pass --reveal to show>` unless you pass `--reveal`. With `--reveal`, a `warning:` line on standard error comes before the value, so the plain-text value is not shared or logged by accident. A `secret_id` or name that matches more than one secret is refused, so pass the `id` instead.
 
 Agent Stream sends the value only while `secrets.reveal_values` is on in its `agent-stream.json` configuration file, which it is by default. While it is off, `--reveal` prints the record without a value and says why on standard error.
 
@@ -71,6 +72,8 @@ Agent Stream ignores `value` unless `update_value` is `true`, and still reports 
 error: the document sets "value" without "update_value": true, and Agent Stream would keep the stored secret; add "update_value": true to replace it, or drop "value" to leave it alone
 ```
 
+A document with `"value": ""` and `"update_value": true` would blank the stored secret, so the CLI refuses it too, before sending it.
+
 ### Delete a secret
 
 ```sh
@@ -78,14 +81,23 @@ fabric agent-stream secrets delete "Stripe live"
 fabric agent-stream secrets delete stripe-live --yes
 ```
 
-The command asks first, naming the secret it matched:
+The command asks first, naming the secret it matched. Before the question, it names the surfaces your token can see that use the secret in a key or header reference:
 
 ```text
+warning: 1 surface uses secret 'stripe-live', and stops working once it is deleted:
+  Billing (s-1a2b3c4d5e6f)
+note: only surfaces this token can see were checked; providers, integrations, and metrics settings that use this secret are not
 Delete secret 'Stripe live' (21d44b2b-...) on https://stream.example.com? [y/N]
 ```
 
+Good to know:
+
+- When no surface uses the secret, a `note:` says so instead.
+- When the secret list or the surface list can't be read, a `warning:` says the check did not run, so check the surfaces yourself before you answer. The question is still asked.
+- With `--yes`, nothing is checked or asked.
+
 > [!CAUTION]
-> **Agent Stream does not check whether anything still refers to the secret.** Configuration that uses `$SECRET:<secret-id>` stops working. The `identity-hash-pepper` secret, tagged `system`, keeps caller hashes stable across restarts, and deleting it changes every caller hash.
+> **Agent Stream does not check whether anything still refers to the secret.** The CLI checks surfaces only, so providers, integrations, and metrics settings that use `$SECRET:<secret-id>` stop working without a warning. The `identity-hash-pepper` secret, tagged `system`, keeps caller hashes stable across restarts, and deleting it changes every caller hash.
 
 ## Certificates
 
@@ -211,7 +223,7 @@ Good to know:
 
 ### Masked values
 
-`secrets get`, `create`, and `update` print the value as `<hidden; pass --reveal to show>`. The CLI refuses any request body that still carries that mask, because it would be stored as the credential. For a certificate, which has no `--reveal`, the refusal says to remove the masked field to keep the stored key, or to put the real value in its place.
+`secrets get`, `create`, and `update` print the value as `<hidden; pass --reveal to show>`, unless you pass `--reveal`, which prints a `warning:` line on standard error first. The CLI refuses any request body that still carries that mask, because it would be stored as the credential. For a certificate, which has no `--reveal`, the refusal says to remove the masked field to keep the stored key, or to put the real value in its place.
 
 ### Commands that ask first
 

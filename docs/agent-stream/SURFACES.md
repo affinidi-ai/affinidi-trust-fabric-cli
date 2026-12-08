@@ -8,35 +8,50 @@ To add or change a cost or safety feature of a surface, such as a rate limit or 
 
 | Command | What it does |
 | --- | --- |
-| [`surfaces list`](#list-and-read-surfaces) | List surfaces: id, name, type, status, route, and when each was last saved |
-| [`surfaces get <id>`](#list-and-read-surfaces) | Show one surface as the whole JSON document Agent Stream keeps |
+| [`surfaces list`](#list-and-read-surfaces) | List surfaces: id, name, type, status, route, and when each was last saved. `--type llm` or `--type ide` shows the columns of that kind's dashboard page |
+| [`surfaces get <id-or-name>`](#list-and-read-surfaces) | Show one surface as the whole JSON document Agent Stream keeps |
 | [`surfaces create`](#create-a-surface) | Create a surface from flags or a complete JSON document |
-| [`surfaces update <id>`](#change-a-surface) | Change fields with `--set`, `--unset`, `--add`, and `--remove`, or replace the surface with a JSON document |
-| [`surfaces delete <id>`](#delete-a-surface) | Delete a surface |
+| [`surfaces update <id-or-name>`](#change-a-surface) | Change fields with `--set`, `--unset`, `--add`, and `--remove`, or replace the surface with a JSON document |
+| [`surfaces delete <id-or-name>`](#delete-a-surface) | Delete a surface |
 
-All commands start with `fabric agent-stream`. Reading needs the `pipes.view` permission. Creating and changing need `pipes.edit`, and `update` also needs `pipes.view`, since it reads the surface before it saves it. Deleting needs `pipes.delete`.
+All commands start with `fabric agent-stream`. Each command that names a surface takes its ID or its name, which is looked up in the surface list; a name two surfaces share is refused with their IDs. Reading needs the `pipes.view` permission. Creating and changing need `pipes.edit`, and `update` also needs `pipes.view`, since it reads the surface before it saves it. Deleting needs `pipes.delete`.
 
 ## List and read surfaces
 
 ```sh
 fabric agent-stream surfaces list
+fabric agent-stream surfaces list --type llm
 fabric agent-stream surfaces get s-1a2b3c4d5e6f
+fabric agent-stream surfaces get "Sales hook"
 ```
 
 `surfaces list` prints the columns `ID`, `NAME`, `TYPE`, `STATUS`, `ROUTE`, and `UPDATED`. `UPDATED` is when the surface was last saved. Use `--output json` for the full surfaces.
+
+`--type` lists one kind of surface, with its ID first and then the columns of that kind's dashboard page:
+
+| `--type` | Columns |
+| --- | --- |
+| `llm` | `ID`, `NAME`, `ACCESS POINT`, `PROVIDER`, `MODEL`, `STATUS`, `PROMPT GUARD`, `JUDGE`, `JURY`, and `LAST USED` |
+| `ide` | `ID`, `NAME`, `ROUTE`, `MODELS`, and `STATUS` |
 
 `surfaces get` prints the whole surface as JSON, with either output format.
 
 Good to know:
 
 - `list` leaves deleted surfaces out.
-- `get` still returns a deleted surface, with `status` set to `deleted`, because Agent Stream keeps it for its usage history.
+- Webhook surfaces show only in the plain `list`, since `--type` takes `llm` or `ide`.
+- `LAST USED` needs the `dashboard.view` permission. When the usage numbers can't be read, it shows `-` and a note on standard error says why: the missing permission for a 403, otherwise the status or error.
+- `get` still returns a deleted surface by its ID, with `status` set to `deleted`, because Agent Stream keeps it for its usage history. A name is looked up in the list, which leaves deleted surfaces out, so pass the ID.
 
 ## Create a surface
 
-From flags:
+From flags, an `llm` surface and a webhook surface:
 
 ```sh
+fabric agent-stream surfaces create --name "Support bot" --type llm \
+  --set pipe_type.provider.provider_type=openai \
+  --set pipe_type.provider.model=gpt-4o-mini \
+  --set pipe_type.provider.api_key_secret=openai-key
 fabric agent-stream surfaces create --name "Sales hook" \
   --set pipe_type.type=webhook \
   --set pipe_type.endpoint=https://hooks.example.com/in
@@ -58,13 +73,15 @@ fabric agent-stream surfaces create --file surface.json
 | `--name` | Surface name. Required unless `--file` is given |
 | `--description` | What the surface is for |
 | `--id` | ID for the new surface. Defaults to `s-` and 12 random hex digits |
-| `--set <path>=<value>` | Any other field, as a dot path such as `pipe_type.type`. Repeatable |
+| `--type` | `llm` for a surface that serves model calls, or `ide` for one that lists other surfaces' models for an IDE (Agent Stream's `ide_catalog`). It sets `pipe_type.type`, so it can't be given with `--set pipe_type.type`. For a webhook surface, use `--set pipe_type.type=webhook` |
+| `--set <path>=<value>` | Any other field, as a dot path such as `pipe_type.provider.model`. Repeatable |
 | `--file`, `-f` | JSON document of the surface, or `-` for standard input |
 | `--dry-run` | Print the document that would be sent, and send nothing |
 
 The CLI checks these before the token or the surface is sent:
 
 - `pipe_type.type` is `llm`, `webhook`, or `ide_catalog`.
+- An `llm` surface has a `pipe_type.provider` object, and an `ide_catalog` surface has a `pipe_type.config` object, such as `--set 'pipe_type.config={"members":[]}'` for an empty catalog.
 - `status`, if given, is `enabled` or `disabled`.
 - Every top-level field name is one Agent Stream knows, because Agent Stream drops a field it does not know without an error. Names below the top level are not checked, since there is no stored surface to compare them with.
 - The id holds only letters, digits, `-`, and `_`, up to 128 characters.
@@ -89,6 +106,7 @@ fabric agent-stream surfaces update s-1a2b3c4d5e6f --set rate_limit.requests_per
 ```text
 Changes:
   rate_limit.requests_per_minute: 60 -> 120
+Save these changes to surface 'Sales hook' (s-1a2b3c4d5e6f)? [y/N] y
 Updated surface 's-1a2b3c4d5e6f'
 ```
 
@@ -101,6 +119,7 @@ Updated surface 's-1a2b3c4d5e6f'
 | `--file`, `-f` | Complete surface JSON that replaces the stored surface, or `-` for standard input. Can't be used with the flags above |
 | `--allow-new-field` | Let a flag or `--file` add a field inside an object the surface already has, which that object does not have yet |
 | `--dry-run` | Show what would change, and save nothing |
+| `--yes`, `-y` | Save without asking |
 
 ### Values and list items
 
@@ -156,7 +175,9 @@ A name inside an object the surface does not have yet, or inside a list item, is
 > [!WARNING]
 > Agent Stream has no version check of its own. A save that lands in the short gap between the CLI's last read and its send is still overwritten. A surface with no `updated_at` is refused, since the CLI can't tell whether it was saved meanwhile.
 
-After the save, table output lists each changed field with its old and new value. `--output json` prints the surface as Agent Stream has it then, read back after the save. A change that leaves the surface as it is sends nothing, and prints `Surface '<id>' already matches, so nothing was sent.`
+At a terminal with table output, `update` lists each changed field with its old and new value, then asks `Save these changes to surface '<name>' (<id>)? [y/N]`, or names only `'<id>'` when the surface has no name. Any answer other than yes prints `Aborted. Surface '<id>' was not changed.` and saves nothing. The question comes before the CLI reads the surface again, so a save by someone else while you answer still stops the command. It does not ask with `--yes`, `--dry-run`, `--output json`, or `--file -`, when nothing changes, or when standard input or standard error is not a terminal. A script you run from your own terminal does get the question, so pass `--yes` there.
+
+After the save, table output prints the `Updated surface` line, after the list of changes when no question showed it. `--output json` prints the surface as Agent Stream has it then, read back after the save. A change that leaves the surface as it is sends nothing, and prints `Surface '<id>' already matches, so nothing was sent.`
 
 `--dry-run` prints the same list of changes, or with `--output json` the changes and the whole new surface, and saves nothing. Agent Stream has no dry run, so its own checks, such as a route another surface uses or the block on a surface past its drift baseline, only run on a real save.
 

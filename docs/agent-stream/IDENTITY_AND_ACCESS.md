@@ -139,7 +139,7 @@ KEY=$(fabric agent-stream api-keys create <surface-id> --client-id billing --lab
 fabric agent-stream api-keys create <surface-id> --file api-key.json
 ```
 
-The secret is printed once, alone on standard output, and `Created API key '<key-id>'` goes to standard error. So `$(...)` captures only the secret. `--output json` prints the whole answer, secret included. Agent Stream keeps only a hash of the secret.
+The secret is printed once, alone on standard output, so `$(...)` captures only the secret. A result block goes to standard error: `Created API key '<client-id>'`, then `  id: <key-id>`, `  expires:` when the answer gives one, and `  secret:` (see [Capture a new ID or secret](../SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)). `--output json` prints the whole answer, secret included, and one `note:` about the secret on standard error. Agent Stream keeps only a hash of the secret.
 
 A key made with flags never expires. To give it a lifetime, use a `--file` document with `expires_in_seconds`:
 
@@ -171,7 +171,7 @@ Revoke API key 'billing' (askey_96f6...) on https://stream.example.com of Surfac
 
 Good to know:
 
-- `rotate` prints the new secret the way `create` does, and its confirmation line names the **new** key's ID.
+- `rotate` prints the new secret the way `create` does, and its result block, starting `Rotated API key`, has the **new** key's ID on the `id:` line.
 - A revoked key can't be rotated, so create a new key instead.
 - `--actor` is free text, `api` by default, and is not checked against the signed-in user. On `revoke`, Agent Stream only writes it to its own log. On `rotate`, it is stored as the new key's `issuer.actor`.
 - `--agent-id` names the Surface and skips looking the key up, as on [Agent Gateway](../IDENTITY_AND_ACCESS.md#how-api-keys-are-addressed).
