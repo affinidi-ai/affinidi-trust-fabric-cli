@@ -97,12 +97,13 @@ fn warning(
     users: &[(String, String)],
 ) -> Vec<String> {
     let count = users.len();
-    let surfaces = if count == 1 {
-        "surface uses"
+    let (surfaces, stop) = if count == 1 {
+        ("surface uses", "stops")
     } else {
-        "surfaces use"
+        ("surfaces use", "stop")
     };
-    let mut lines = vec![format!("warning: {count} {surfaces} secret '{shown}', and stop working once it is deleted:")];
+    let mut lines =
+        vec![format!("warning: {count} {surfaces} secret '{shown}', and {stop} working once it is deleted:")];
     lines.extend(
         users
             .iter()
@@ -202,6 +203,16 @@ mod tests {
             ]
         );
         assert_eq!(start_lines(&requests), ["GET /api/v1/pipes HTTP/1.1"]);
+    }
+
+    #[test]
+    fn one_surface_using_the_secret_gets_the_singular_verbs() {
+        let lines = warning("openai", &[("Chat".to_string(), "s-1".to_string())]);
+
+        assert_eq!(
+            lines,
+            ["warning: 1 surface uses secret 'openai', and stops working once it is deleted:", "  Chat (s-1)"]
+        );
     }
 
     #[test]
