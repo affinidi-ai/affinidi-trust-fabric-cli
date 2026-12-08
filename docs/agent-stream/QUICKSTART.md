@@ -20,6 +20,8 @@ fabric agent-stream whoami
 
 Without `--token-stdin`, `login` reads piped standard input as the token, and at a terminal asks for it without echo. The connection is saved as `default`, apart from any Agent Gateway connection; see [Agent Stream](../AUTHENTICATION.md#agent-stream) in the authentication guide.
 
+`whoami` shows the user's `role`. With an access token it also prints a `note:` on standard error, because the token's scopes can be narrower than that role, so a command the role allows can still be refused.
+
 ## 2. Pick an LLM provider
 
 The Model catalog lists the LLM providers Agent Stream knows, with their models and prices:
