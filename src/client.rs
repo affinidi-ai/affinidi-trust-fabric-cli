@@ -872,9 +872,10 @@ fn agent_stream_unauthorized(
 ) -> String {
     let message = if access_token && detail.is_some_and(|detail| SESSION_ONLY_REFUSALS.contains(&detail)) {
         "Agent Stream accepted the access token, but this route takes only the session token of a signed-in \
-         browser; log in with that session token under its own name, for example `fabric agent-stream \
-         --connection browser login`, so the access-token login stays, or make the change in the Agent Stream \
-         dashboard"
+         browser. Log in with that session token under its own name with `fabric agent-stream --connection \
+         browser login --host <host>`, then run this command again with `--connection browser`. `login` makes \
+         `browser` the current connection, so `fabric agent-stream config use <name>` switches back to the \
+         access-token login afterwards. Or make the change in the Agent Stream dashboard"
     } else if access_token {
         "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
          owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"
@@ -2501,11 +2502,11 @@ mod tests {
 
     #[test]
     fn a_session_only_route_refusing_an_access_token_blames_the_route_not_the_token() {
-        for body in [
-            &b"Invalid session"[..],
-            b"Missing session token",
-            br#"{"error":"Invalid session"}"#,
-            br#"{"message":"Invalid session"}"#,
+        for (body, said) in [
+            (&b"Invalid session"[..], "Invalid session"),
+            (b"Missing session token", "Missing session token"),
+            (br#"{"error":"Invalid session"}"#, "Invalid session"),
+            (br#"{"message":"Invalid session"}"#, "Invalid session"),
         ] {
             let error = product_error(
                 Product::AgentStream,
@@ -2516,9 +2517,17 @@ mod tests {
                 &[],
             );
 
-            let text = error.to_string();
-            assert!(text.starts_with("Agent Stream accepted the access token, but this route takes only"), "{text}");
-            assert!(!text.contains("revoked"), "{text}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Agent Stream accepted the access token, but this route takes only the session token of a \
+                     signed-in browser. Log in with that session token under its own name with `fabric agent-stream \
+                     --connection browser login --host <host>`, then run this command again with `--connection \
+                     browser`. `login` makes `browser` the current connection, so `fabric agent-stream config use \
+                     <name>` switches back to the access-token login afterwards. Or make the change in the Agent \
+                     Stream dashboard (Agent Stream said: {said})"
+                )
+            );
         }
         let session = product_error(
             Product::AgentStream,
