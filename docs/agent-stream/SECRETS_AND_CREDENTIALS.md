@@ -230,8 +230,9 @@ Good to know:
 `secrets delete`, `certificates delete`, `credential-providers delete`, `delegation-vault revoke`, and `delegation-vault revoke-user` ask on standard error, and go ahead only on `y` or `yes`, in any letter case.
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
-- Answering anything else exits 0 and prints `Aborted. <What> '<id>' was not deleted.` for a delete, `Aborted. Grant '<id>' was not revoked.` for `revoke`, and `Aborted. The grants of user hash '<hash>' were not revoked.` for `revoke-user`.
-- Without a terminal and without `--yes`, the command refuses before it sends anything, naming what you typed: `refusing to delete '<name>' without confirmation in a non-interactive session; pass --yes to skip the prompt`. The two revokes say `refusing to revoke` instead.
+- Answering anything else prints `Aborted. <What> '<id>' was not deleted.` (or `revoked`) and exits 0.
+- `certificates delete`, `credential-providers delete`, and `delegation-vault revoke` read the target before they ask, to name it. When the read answers 404, the command stops without asking or changing anything, because the target doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
+- Without a terminal and without `--yes`, the command refuses before it sends anything: `refusing to delete '<name>' without confirmation in a non-interactive session; pass --yes to skip the prompt`.
 
 ### Tenants
 

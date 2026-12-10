@@ -848,6 +848,20 @@ const AGENT_STREAM_TERMS_REQUIRED: &str = "Agent Stream refused the request beca
                                            accepted its Terms and Conditions; accept them in the Agent Stream \
                                            dashboard, then run the command again";
 
+/// What Agent Stream answers, as a 401, on a route whose handler reads the
+/// caller from a session token alone, to an access token the route's
+/// permission check already accepted: `create_notification`,
+/// `update_notification` and `delete_notification` in
+/// `src/integrations/handlers.rs`, checked against `affinidi-ai/agent-stream`
+/// at commit `58ec15f`. They take any `Authorization: Bearer` value as the
+/// session token, and the CLI always sends one, so an access token gets
+/// `Invalid session`; `Missing session token` only comes back to a request
+/// with no Bearer header, and is matched for completeness. An access token
+/// Agent Stream does not accept at all gets a 401 with no body, so these say
+/// the route, not the token, is the problem. If Agent Stream rewords them, the
+/// message blames the token again.
+const SESSION_ONLY_REFUSALS: [&str; 2] = ["Invalid session", "Missing session token"];
+
 /// What a 401 from Agent Stream means: an access token that it does not
 /// accept, because it is revoked or expired or its owner is no longer
 /// approved, or a session that has ended. `detail` is what the server said,
@@ -856,7 +870,13 @@ fn agent_stream_unauthorized(
     access_token: bool,
     detail: Option<&str>,
 ) -> String {
-    let message = if access_token {
+    let message = if access_token && detail.is_some_and(|detail| SESSION_ONLY_REFUSALS.contains(&detail)) {
+        "Agent Stream accepted the access token, but this route takes only the session token of a signed-in \
+         browser. Log in with that session token under its own name with `fabric agent-stream --connection \
+         browser login --host <host>`, then run this command again with `--connection browser`. `login` makes \
+         `browser` the current connection, so `fabric agent-stream config use <name>` switches back to the \
+         access-token login afterwards. Or make the change in the Agent Stream dashboard"
+    } else if access_token {
         "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
          owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"
     } else {
@@ -2477,6 +2497,51 @@ mod tests {
             error.to_string(),
             "Agent Stream did not accept the access token, which happens once it is revoked or expires, or once its \
              owner is no longer approved; log in again with a valid one using `fabric agent-stream login`"
+        );
+    }
+
+    #[test]
+    fn a_session_only_route_refusing_an_access_token_blames_the_route_not_the_token() {
+        for (body, said) in [
+            (&b"Invalid session"[..], "Invalid session"),
+            (b"Missing session token", "Missing session token"),
+            (br#"{"error":"Invalid session"}"#, "Invalid session"),
+            (br#"{"message":"Invalid session"}"#, "Invalid session"),
+        ] {
+            let error = product_error(
+                Product::AgentStream,
+                Credential::AccessToken,
+                Route::Other,
+                StatusCode::UNAUTHORIZED,
+                body,
+                &[],
+            );
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Agent Stream accepted the access token, but this route takes only the session token of a \
+                     signed-in browser. Log in with that session token under its own name with `fabric agent-stream \
+                     --connection browser login --host <host>`, then run this command again with `--connection \
+                     browser`. `login` makes `browser` the current connection, so `fabric agent-stream config use \
+                     <name>` switches back to the access-token login afterwards. Or make the change in the Agent \
+                     Stream dashboard (Agent Stream said: {said})"
+                )
+            );
+        }
+        let session = product_error(
+            Product::AgentStream,
+            Credential::SessionToken,
+            Route::Other,
+            StatusCode::UNAUTHORIZED,
+            b"Invalid session",
+            &[],
+        );
+        assert!(
+            session
+                .to_string()
+                .starts_with("Agent Stream did not accept the session token"),
+            "{session}"
         );
     }
 

@@ -290,8 +290,9 @@ On this page, these commands ask on standard error before they act, and go ahead
 Good to know:
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
-- Answering anything else prints an `Aborted.` line and exits 0, such as `Aborted. Policy '<id>' was not deleted.` Each command uses its own verb, and `rotate-keys` says `Aborted. The keys of identity '<id>' were not rotated.`.
-- Without a terminal and without `--yes`, the command refuses before it sends anything, with its own verb: `refusing to delete '<id>' without confirmation in a non-interactive session; pass --yes to skip the prompt`, or `refusing to revoke`, `refusing to rotate`, `refusing to transfer`, `refusing to deactivate`, or `refusing to rotate the keys of`.
+- Answering anything else prints `Aborted. <What> '<id>' was not deleted.` (or revoked, rotated, and so on) and exits 0.
+- `api-keys`, `jwt-verification-strategies delete`, and `policies delete` read the target before they ask, to name it. When the read answers 404, the command stops without asking or changing anything, because the target doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
+- Without a terminal and without `--yes`, the command refuses before it sends anything: `refusing to delete '<id>' without confirmation in a non-interactive session; pass --yes to skip the prompt`.
 
 ## Related
 
