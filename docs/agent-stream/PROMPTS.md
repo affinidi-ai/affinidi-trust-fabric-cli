@@ -165,4 +165,4 @@ fabric agent-stream prompts get support-greeter > template.json
 fabric agent-stream prompts delete support-greeter
 ```
 
-Requests that name the template are refused from then on. A template with the same id can be created again later. The command asks before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything.
+Requests that name the template are refused from then on. A template with the same id can be created again later. The command asks before it deletes, and only `y` or `yes` goes ahead. Pass `--yes` (or `-y`) to skip the question, for scripts. Without a terminal and without `--yes`, it refuses before sending anything. The command reads the template first to name it. When that read answers 404, the command stops without asking or changing anything, because the template doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.

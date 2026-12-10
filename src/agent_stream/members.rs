@@ -546,7 +546,7 @@ async fn run_with(
         MemberCommand::Delete { id, yes } => {
             let path = MEMBERS.record_path(&id)?;
             let question = async {
-                format!("Delete member {} and its usage metrics?", describe_target(&client, &path, &id).await)
+                Ok(format!("Delete member {} and its usage metrics?", describe_target(&client, &path, &id).await?))
             };
             let aborted = format!("Aborted. Member '{}' was not deleted.", sanitize_whole(&id));
             if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {

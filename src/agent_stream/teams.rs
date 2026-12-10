@@ -531,8 +531,9 @@ async fn run_with(
         }
         TeamCommand::Delete { id, yes } => {
             let path = TEAMS.record_path(&id)?;
-            let question =
-                async { format!("Delete team {} and its usage metrics?", describe_target(&client, &path, &id).await) };
+            let question = async {
+                Ok(format!("Delete team {} and its usage metrics?", describe_target(&client, &path, &id).await?))
+            };
             let aborted = format!("Aborted. Team '{}' was not deleted.", sanitize_whole(&id));
             if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {
                 return Ok(());

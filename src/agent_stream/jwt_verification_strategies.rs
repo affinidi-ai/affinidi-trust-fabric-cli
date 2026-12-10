@@ -239,6 +239,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delete_of_a_strategy_agent_stream_does_not_have_fails_before_the_question() {
+        let (host, requests) = scripted_agent_stream(vec![(
+            "GET /api/v1/jwt-verification-strategies/j-1",
+            "HTTP/1.1 404 Not Found",
+            r#"{"error":"Strategy 'j-1' not found"}"#,
+        )])
+        .await;
+        let mut prompter = ScriptedPrompter::answering(true);
+
+        let error = run_shared_with(&client(host), delete(false), Output::Table, &mut prompter)
+            .await
+            .expect_err("there is no strategy to delete");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Strategy 'j-1' not found"),
+            "{error}"
+        );
+        assert!(prompter.questions.is_empty(), "{:?}", prompter.questions);
+        assert_eq!(start_lines(&requests), ["GET /api/v1/jwt-verification-strategies/j-1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
     async fn a_delete_answered_yes_sends_the_delete_after_the_question() {
         let (host, requests) = scripted_agent_stream(vec![
             ("GET /api/v1/jwt-verification-strategies/j-1", "HTTP/1.1 200 OK", STRATEGY),

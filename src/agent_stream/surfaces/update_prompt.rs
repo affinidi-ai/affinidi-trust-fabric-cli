@@ -109,7 +109,7 @@ mod tests {
         let mut prompter = ScriptedPrompter::without_terminal();
 
         let error = prompter
-            .ask("update", "s-1", async { String::from("Save?") })
+            .ask("update", "s-1", async { Ok(String::from("Save?")) })
             .await
             .expect_err("nobody can answer");
 

@@ -425,13 +425,13 @@ impl Prompter for ScriptedPrompter {
         &mut self,
         verb: &str,
         id: &str,
-        question: impl std::future::Future<Output = String>,
+        question: impl std::future::Future<Output = Result<String>>,
     ) -> Result<bool> {
         if !self.at_terminal {
             return Err(crate::commands::no_terminal_refusal(verb, id));
         }
         self.questions
-            .push(question.await);
+            .push(question.await?);
         Ok(self.answer)
     }
 

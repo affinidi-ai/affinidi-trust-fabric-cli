@@ -485,7 +485,8 @@ async fn run_with(
         }
         PromptCommand::Delete { id, yes } => {
             let path = PROMPTS.record_path(&id)?;
-            let question = async { format!("Delete prompt template {}?", describe_target(&client, &path, &id).await) };
+            let question =
+                async { Ok(format!("Delete prompt template {}?", describe_target(&client, &path, &id).await?)) };
             let aborted = format!("Aborted. Prompt template '{}' was not deleted.", sanitize_whole(&id));
             if !ask_first(prompter, yes, "delete", &id, question, &aborted).await? {
                 return Ok(());
@@ -519,11 +520,11 @@ async fn run_with(
             // Stream would refuse is refused without asking.
             check_template(&after, Some(&before))?;
             let question = async {
-                format!(
+                Ok(format!(
                     "Remove version {} of prompt template {}? Agent Stream keeps no copy of it.",
                     args.version,
                     records::named_target(&client, &before, &args.id)
-                )
+                ))
             };
             let aborted = format!(
                 "Aborted. Version {} of prompt template '{}' was not removed.",
