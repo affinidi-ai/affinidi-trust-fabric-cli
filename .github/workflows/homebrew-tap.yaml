@@ -2,9 +2,13 @@ name: homebrew-tap
 
 # Once the release workflow passes on a tag `v<version>`, opens a pull request
 # on affinidi-ai/homebrew-tap that moves the fabric cask to that version, with
-# the sha256 of both macOS archives from the release's SHA256SUMS. A CODEOWNER
-# of the tap reviews and merges it, so nothing reaches brew users before that.
-# See scripts/homebrew-cask.sh and scripts/open-tap-pr.sh. To retry, run it by
+# the sha256 of both macOS archives from the release's SHA256SUMS. Before that,
+# it checks each macOS archive has the attestation the release workflow made
+# for the tag and matches its SHA256SUMS line, so a swapped archive never
+# reaches the cask; a release from before the attestations fails here. A
+# CODEOWNER of the tap reviews and merges the pull request, so nothing reaches
+# brew users before that. See scripts/verify-macos-archives.sh,
+# scripts/homebrew-cask.sh and scripts/open-tap-pr.sh. To retry, run it by
 # hand on main with the tag.
 on:
   workflow_run:
@@ -43,6 +47,10 @@ jobs:
     # The release bot's secrets live in this environment, which only main can
     # use. A workflow_run always runs from main.
     environment: main
+    # Reads the attestations of the macOS archives.
+    permissions:
+      contents: read
+      attestations: read
     steps:
       # The tag of a release run is its head_branch. It and the tag typed in
       # by hand are only used once they look like v1.2.3. If the repository
@@ -84,7 +92,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          gh release download "v${VERSION}" --pattern SHA256SUMS --dir dist
+          gh release download "v${VERSION}" --dir dist \
+            --pattern SHA256SUMS \
+            --pattern "fabric-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            --pattern "fabric-${VERSION}-x86_64-apple-darwin.tar.gz"
+          # Logs the gh version attestation verify ran with.
+          gh --version
+          scripts/verify-macos-archives.sh "${VERSION}" dist
           scripts/homebrew-cask.sh "${VERSION}" dist/SHA256SUMS > dist/fabric.rb
           cat dist/fabric.rb
 

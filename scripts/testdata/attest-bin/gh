@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stands in for `gh attestation verify <archive> ... --format json --jq <expr>`
+# in scripts/test-release-scripts.sh. Each call's arguments are added as one
+# line to FAKE_GH_CALLS. It answers with the attestations in the JSON file
+# FAKE_GH_ATTESTATIONS, shaped like gh's output. The archive named in
+# FAKE_GH_FAIL makes it fail with the error FAKE_GH_ERROR, by default the 404
+# of a release from before the release workflow attested the macOS archives.
+set -euo pipefail
+
+: "${FAKE_GH_CALLS:?}" "${FAKE_GH_ATTESTATIONS:?}"
+echo "$*" >> "${FAKE_GH_CALLS}"
+args=("$@")
+if [ "$#" -lt 5 ] || [ "$1 $2" != "attestation verify" ] || [ "${args[$# - 2]}" != "--jq" ]; then
+  echo "fake gh: unexpected arguments: $*" >&2
+  exit 2
+fi
+if [ "$(basename -- "$3")" = "${FAKE_GH_FAIL:-}" ]; then
+  echo "Error: ${FAKE_GH_ERROR:-HTTP 404: Not Found}" >&2
+  exit 1
+fi
+jq --raw-output "${args[$# - 1]}" "${FAKE_GH_ATTESTATIONS}"

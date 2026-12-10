@@ -185,7 +185,7 @@ Before approving, check that:
 
 - the title and \`version\` are ${version}, from the tag v${version} that was released, and the ${release_run} passed;
 - \`url\` is \`https://github.com/affinidi-ai/affinidi-trust-fabric-cli/releases/download/v#{version}/fabric-#{version}-#{arch}-apple-darwin.tar.gz\`, the versioned release archive;
-- both \`sha256\` values match the release's \`SHA256SUMS\`;
+- the \`homebrew-tap\` workflow run that opened this pull request printed \`attestation and sha256 verified\` for both macOS archives, and both \`sha256\` values match the cask it printed;
 - the cask has no \`preflight\`, \`postflight\`, \`system_command\`, \`xattr\` or quarantine handling;
 - the \`cask\` check on this pull request passed.
 EOF

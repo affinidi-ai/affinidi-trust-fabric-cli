@@ -8,6 +8,8 @@
 # archives to SHA256SUMS once, even on a re-run, scripts/release-sums.sh
 # rebuilds a release's SHA256SUMS only when it is missing,
 # scripts/homebrew-cask.sh renders the cask from a SHA256SUMS,
+# scripts/verify-macos-archives.sh passes only macOS archives attested under
+# their own name by the release workflow of their tag and matching SHA256SUMS,
 # scripts/open-tap-pr.sh opens the tap pull request once, even on a re-run,
 # when the tap's main holds an older version, none once main holds the cask
 # or a newer one, and stops when main's version isn't X.Y.Z, and
@@ -317,6 +319,152 @@ check_cask_stops "with the macOS lines given twice" 9.9.9 "${cask_dir}/twice"
 check_cask_stops "with a tag instead of a version" v9.9.9 "${testdata}/SHA256SUMS-9.9.9"
 check_cask_stops "with a version that isn't X.Y.Z" 9.9 "${testdata}/SHA256SUMS-9.9.9"
 check_cask_stops "with no SHA256SUMS" 9.9.9 "${cask_dir}/missing"
+
+# verify-macos-archives.sh checks the attestation of both macOS archives with
+# the release workflow of the tag as the signer, then their SHA256SUMS lines.
+# scripts/testdata/attest-bin/gh stands in for `gh attestation verify`.
+verify_dir="${work_dir}/verify"
+gh_calls="${work_dir}/gh-calls"
+attestations="${work_dir}/attestations.json"
+verify_archives=(fabric-9.9.9-aarch64-apple-darwin.tar.gz fabric-9.9.9-x86_64-apple-darwin.tar.gz)
+# Puts both macOS archives and their SHA256SUMS in verify_dir, and one
+# attestation that lists both, as the release workflow makes it.
+setup_verify_dir() {
+  rm -rf "${verify_dir}" "${gh_calls}"
+  mkdir -p "${verify_dir}"
+  for name in "${verify_archives[@]}"; do
+    echo "archive ${name}" > "${verify_dir}/${name}"
+  done
+  printf '%s\n' "${linux_sums}" > "${verify_dir}/SHA256SUMS"
+  for name in "${verify_archives[@]}"; do
+    printf '%s  %s\n' "$(hash_of "${verify_dir}/${name}")" "${name}" >> "${verify_dir}/SHA256SUMS"
+  done
+  # shellcheck disable=SC2016 # $arm and the rest are jq variables, not shell ones.
+  jq --null-input \
+    --arg arm "${verify_archives[0]}" --arg arm_sha256 "$(hash_of "${verify_dir}/${verify_archives[0]}")" \
+    --arg intel "${verify_archives[1]}" --arg intel_sha256 "$(hash_of "${verify_dir}/${verify_archives[1]}")" \
+    '[{verificationResult: {statement: {subject: [
+      {name: $arm, digest: {sha256: $arm_sha256}},
+      {name: $intel, digest: {sha256: $intel_sha256}}
+    ]}}}]' > "${attestations}"
+}
+run_verify() {
+  local version="$1"
+  shift
+  env "PATH=${testdata}/attest-bin:${PATH}" "FAKE_GH_CALLS=${gh_calls}" "FAKE_GH_ATTESTATIONS=${attestations}" "$@" \
+    "${root}/scripts/verify-macos-archives.sh" "${version}" "${verify_dir}" \
+    > "${work_dir}/verify.log" 2>&1
+}
+# Checks the script stopped with an error that names the given archive or file.
+check_verify_stops() {
+  local what="$1" name="$2" version="$3"
+  shift 3
+  if run_verify "${version}" "$@"; then
+    fail "verify-macos-archives.sh passed ${what}"
+  elif ! grep -q "^error: .*${name}" "${work_dir}/verify.log"; then
+    fail "verify-macos-archives.sh stopped ${what} without an error that names ${name}:"
+    cat "${work_dir}/verify.log" >&2
+  fi
+}
+# Checks the log holds the given line.
+check_verify_says() {
+  local what="$1" line="$2"
+  if ! grep -qxF "${line}" "${work_dir}/verify.log"; then
+    fail "verify-macos-archives.sh didn't say '${line}' ${what}:"
+    cat "${work_dir}/verify.log" >&2
+  fi
+}
+
+setup_verify_dir
+if ! run_verify 9.9.9; then
+  fail "verify-macos-archives.sh failed on attested archives that match SHA256SUMS:"
+  cat "${work_dir}/verify.log" >&2
+fi
+subjects_jq='.[].verificationResult.statement.subject[] | "\(.digest.sha256)  \(.name)"'
+expected_calls="$(
+  for name in "${verify_archives[@]}"; do
+    echo "attestation verify ${verify_dir}/${name} --repo affinidi-ai/affinidi-trust-fabric-cli --cert-identity https://github.com/affinidi-ai/affinidi-trust-fabric-cli/.github/workflows/release.yaml@refs/tags/v9.9.9 --deny-self-hosted-runners --format json --jq ${subjects_jq}"
+  done
+)"
+if [ "$(cat "${gh_calls}" 2> /dev/null)" != "${expected_calls}" ]; then
+  fail "verify-macos-archives.sh didn't check each attestation against the release workflow of v9.9.9:"
+  diff <(printf '%s\n' "${expected_calls}") "${gh_calls}" >&2 || true
+fi
+
+setup_verify_dir
+check_verify_stops "when the Intel archive has no attestation" "${verify_archives[1]}" 9.9.9 \
+  "FAKE_GH_FAIL=${verify_archives[1]}"
+if [ "$(tail -n 1 "${work_dir}/verify.log")" != "If v9.9.9 was released before the release workflow attested the macOS archives, it has none and is already in the tap. Otherwise, fix the cause of gh's error and run this again." ]; then
+  fail "verify-macos-archives.sh didn't end with the hint about releases before the attestations:"
+  cat "${work_dir}/verify.log" >&2
+fi
+
+setup_verify_dir
+check_verify_stops "when gh fails with a server error" "${verify_archives[0]}" 9.9.9 \
+  "FAKE_GH_FAIL=${verify_archives[0]}" "FAKE_GH_ERROR=HTTP 500: Internal Server Error"
+check_verify_says "when gh fails with a server error" "Error: HTTP 500: Internal Server Error"
+check_verify_says "when gh fails with a server error" \
+  "error: gh couldn't verify an attestation of ${verify_archives[0]} from https://github.com/affinidi-ai/affinidi-trust-fabric-cli/.github/workflows/release.yaml@refs/tags/v9.9.9; see gh's error above"
+
+# Both archives are attested, but each is uploaded under the other's name with
+# its SHA256SUMS line edited to match, so only the names give it away.
+setup_verify_dir
+mv "${verify_dir}/${verify_archives[0]}" "${verify_dir}/swap"
+mv "${verify_dir}/${verify_archives[1]}" "${verify_dir}/${verify_archives[0]}"
+mv "${verify_dir}/swap" "${verify_dir}/${verify_archives[1]}"
+printf '%s\n' "${linux_sums}" > "${verify_dir}/SHA256SUMS"
+for name in "${verify_archives[@]}"; do
+  printf '%s  %s\n' "$(hash_of "${verify_dir}/${name}")" "${name}" >> "${verify_dir}/SHA256SUMS"
+done
+check_verify_stops "when the two archives are swapped" "${verify_archives[0]}" 9.9.9
+check_verify_says "when the two archives are swapped" \
+  "error: the attestation from https://github.com/affinidi-ai/affinidi-trust-fabric-cli/.github/workflows/release.yaml@refs/tags/v9.9.9 doesn't list ${verify_archives[0]} with its sha256 $(hash_of "${verify_dir}/${verify_archives[0]}")"
+
+setup_verify_dir
+echo "swapped archive" > "${verify_dir}/${verify_archives[0]}"
+check_verify_stops "when an archive isn't the attested one" "${verify_archives[0]}" 9.9.9
+
+# The attestation covers the archive, but SHA256SUMS says something else.
+setup_verify_dir
+sed "s/^[0-9a-f]*  ${verify_archives[0]}\$/$(printf '0%.0s' {1..64})  ${verify_archives[0]}/" \
+  "${verify_dir}/SHA256SUMS" > "${verify_dir}/SHA256SUMS.new"
+mv "${verify_dir}/SHA256SUMS.new" "${verify_dir}/SHA256SUMS"
+check_verify_stops "when an archive doesn't match its SHA256SUMS line" "${verify_archives[0]}" 9.9.9
+
+setup_verify_dir
+grep -v x86_64-apple-darwin "${verify_dir}/SHA256SUMS" > "${verify_dir}/SHA256SUMS.new"
+mv "${verify_dir}/SHA256SUMS.new" "${verify_dir}/SHA256SUMS"
+check_verify_stops "when SHA256SUMS has no line for an archive" "${verify_archives[1]}" 9.9.9
+check_verify_says "when SHA256SUMS has no line for an archive" \
+  "error: ${verify_dir}/SHA256SUMS has no line for ${verify_archives[1]}"
+
+setup_verify_dir
+intel_line="$(grep x86_64-apple-darwin "${verify_dir}/SHA256SUMS")"
+echo "${intel_line}" >> "${verify_dir}/SHA256SUMS"
+check_verify_stops "when SHA256SUMS has two lines for an archive" "${verify_archives[1]}" 9.9.9
+check_verify_says "when SHA256SUMS has two lines for an archive" \
+  "error: ${verify_dir}/SHA256SUMS doesn't hold one sha256 for ${verify_archives[1]}"
+
+setup_verify_dir
+: > "${verify_dir}/SHA256SUMS"
+check_verify_stops "with an empty SHA256SUMS" SHA256SUMS 9.9.9
+rm "${verify_dir}/SHA256SUMS"
+check_verify_stops "with no SHA256SUMS" SHA256SUMS 9.9.9
+
+setup_verify_dir
+rm "${verify_dir}/${verify_archives[1]}"
+check_verify_stops "when an archive is missing" "${verify_archives[1]}" 9.9.9
+
+setup_verify_dir
+if run_verify v9.9.9; then
+  fail "verify-macos-archives.sh passed a tag instead of a version"
+fi
+if run_verify 9.9; then
+  fail "verify-macos-archives.sh passed a version that isn't X.Y.Z"
+fi
+if [ -e "${gh_calls}" ]; then
+  fail "verify-macos-archives.sh asked for an attestation with a bad version"
+fi
 
 # open-tap-pr.sh runs against a tap that is a local bare repository.
 # scripts/testdata/tap-bin/gh stands in for GitHub. new_tap starts the tap
