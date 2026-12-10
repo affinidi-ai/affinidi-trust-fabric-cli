@@ -22,7 +22,9 @@ pub enum PolicyCommand {
     /// its --policy-type: `package agentstream.policy` for `appliance`,
     /// `package llm.policy` for `llm`, or `package ide.policy` for `ide`.
     /// Agent Stream refuses any other package. The new policy is enabled as
-    /// soon as it is created.
+    /// soon as it is created. With --output json it prints the policy as
+    /// stored, read back after the create, so `created_at` is filled in; if
+    /// that read fails, it prints the create answer with a warning.
     #[command(after_long_help = CREATE_EXAMPLES)]
     Create {
         /// ID for the new policy definition, used to refer to it from other
@@ -193,10 +195,36 @@ mod tests {
     use crate::{
         agent_stream::test_support::{scripted_agent_stream, start_lines},
         client::GatewayClient,
-        commands::{Cli, Output, SharedCommand, run_shared},
+        commands::{self, Cli, Output, SharedCommand, run_shared},
     };
 
     const TOKEN: &str = "aspat_test";
+
+    /// What Agent Stream answers a create with: the request as sent.
+    const CREATE_ANSWER: &str = r#"{"id":"p-1","name":"Block PII","policy_type":"llm","created_at":""}"#;
+    /// The same policy as stored.
+    const STORED: &str =
+        r#"{"id":"p-1","name":"Block PII","policy_type":"llm","created_at":"2026-12-01T10:00:00Z","version":1}"#;
+
+    fn create_command(rego: &tempfile::NamedTempFile) -> PolicyCommand {
+        PolicyCommand::Create {
+            id: "p-1".to_owned(),
+            name: "Block PII".to_owned(),
+            description: String::new(),
+            policy_type: PolicyType::Llm,
+            policy_file: rego.path().to_path_buf(),
+        }
+    }
+
+    fn create(rego: &tempfile::NamedTempFile) -> SharedCommand {
+        SharedCommand::policies(create_command(rego))
+    }
+
+    fn rego_file() -> tempfile::NamedTempFile {
+        let rego = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(rego.path(), "package llm.policy\n").expect("write the Rego source");
+        rego
+    }
 
     fn client(host: String) -> GatewayClient {
         GatewayClient::for_agent_stream(host, TOKEN).expect("client")
@@ -279,6 +307,81 @@ mod tests {
         assert_eq!(body["policy_type"], "llm");
         assert_eq!(body["policy"], "package llm.policy\n");
         assert_eq!(body["enabled"], true);
+    }
+
+    /// What `policies create --output json` prints with `client`: the value
+    /// the shared runner hands to the printer.
+    async fn created_json(client: &GatewayClient) -> serde_json::Value {
+        let rego = rego_file();
+        commands::run_policies(client, create_command(&rego).into(), Output::Json)
+            .await
+            .expect("create")
+    }
+
+    #[tokio::test]
+    async fn create_with_json_output_prints_the_stored_policy_on_both_products() {
+        for product_client in
+            [client as fn(String) -> GatewayClient, |host| GatewayClient::new(host, "agpat_test").expect("client")]
+        {
+            let (host, requests) = scripted_agent_stream(vec![
+                ("POST /api/v1/policy-definitions", "HTTP/1.1 201 Created", CREATE_ANSWER),
+                ("GET /api/v1/policy-definitions/p-1", "HTTP/1.1 200 OK", STORED),
+            ])
+            .await;
+
+            let shown = created_json(&product_client(host)).await;
+
+            assert_eq!(shown["created_at"], "2026-12-01T10:00:00Z");
+            assert_eq!(shown["version"], 1);
+            assert_eq!(
+                start_lines(&requests),
+                ["POST /api/v1/policy-definitions HTTP/1.1", "GET /api/v1/policy-definitions/p-1 HTTP/1.1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_with_table_output_sends_only_the_create() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("POST /api/v1/policy-definitions", "HTTP/1.1 201 Created", CREATE_ANSWER),
+            ("GET /api/v1/policy-definitions/p-1", "HTTP/1.1 200 OK", STORED),
+        ])
+        .await;
+        let rego = rego_file();
+
+        run_shared(&client(host), create(&rego), Output::Table)
+            .await
+            .expect("create");
+
+        assert_eq!(start_lines(&requests), ["POST /api/v1/policy-definitions HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_create_answer_that_has_its_created_at_is_printed_without_a_read_back() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("POST /api/v1/policy-definitions", "HTTP/1.1 201 Created", STORED),
+            ("GET /api/v1/policy-definitions/p-1", "HTTP/1.1 200 OK", STORED),
+        ])
+        .await;
+
+        let shown = created_json(&client(host)).await;
+
+        assert_eq!(shown, serde_json::from_str::<serde_json::Value>(STORED).unwrap());
+        assert_eq!(start_lines(&requests), ["POST /api/v1/policy-definitions HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_back_still_succeeds_with_the_create_answer() {
+        let (host, requests) = scripted_agent_stream(vec![
+            ("POST /api/v1/policy-definitions", "HTTP/1.1 201 Created", CREATE_ANSWER),
+            ("GET /api/v1/policy-definitions/p-1", "HTTP/1.1 403 Forbidden", r#"{"error":"Insufficient permissions"}"#),
+        ])
+        .await;
+
+        let shown = created_json(&client(host)).await;
+
+        assert_eq!(shown, serde_json::from_str::<serde_json::Value>(CREATE_ANSWER).unwrap());
+        assert_eq!(start_lines(&requests).len(), 2);
     }
 
     #[tokio::test]
