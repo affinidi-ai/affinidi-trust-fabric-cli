@@ -538,47 +538,55 @@ pub async fn on_surface(
                 .collect();
             pretty_json_for_terminal(&Value::Array(features))
         }
-        Output::Table if shown.is_empty() => Ok(format!(
-            "Surface '{id}' has none of the features set; `fabric agent-stream surfaces features` lists them."
-        )),
         Output::Table => {
             let deleted = status_of(&surface) == Some(STATUS_DELETED);
-            let rows: Vec<Vec<String>> = shown
-                .iter()
-                .map(|(feature, value, variants)| {
-                    let remove = match (value, feature.kind) {
-                        (None, _) => "-".to_owned(),
-                        (Some(_), _) if deleted => "-".to_owned(),
-                        (Some(_), Kind::Setting) => {
-                            format!("fabric agent-stream surfaces remove-feature {id} {}", feature.key)
-                        }
-                        (Some(_), Kind::List { item_id }) => format!(
-                            "fabric agent-stream surfaces remove-feature {id} {} (--item {} | --all)",
-                            feature.key,
-                            item_placeholder(item_id)
-                        ),
-                    };
-                    let variants = if variants.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        variants.join(", ")
-                    };
-                    vec![
-                        feature.key.to_owned(),
-                        feature.field.to_owned(),
-                        state(&surface, feature, *value),
-                        variants,
-                        remove,
-                    ]
-                })
-                .collect();
-            let mut lines = format_rows(&["FEATURE", "FIELD", "STATE", "VARIANTS", "REMOVE WITH"], &rows);
+            let mut lines = if shown.is_empty() {
+                vec![format!(
+                    "Surface '{id}' has none of the features set; `fabric agent-stream surfaces features` lists them."
+                )]
+            } else {
+                feature_rows(id, &surface, &shown, deleted)
+            };
             if deleted {
                 lines.push(format!("\nSurface '{id}' is deleted, so its features can't be changed."));
             }
             Ok(lines.join("\n"))
         }
     }
+}
+
+/// The table of the features `shown` for the surface `id`, one row each, with
+/// no `remove-feature` command when the surface is `deleted`.
+fn feature_rows(
+    id: &str,
+    surface: &Value,
+    shown: &[(&Feature, Option<&Value>, Vec<String>)],
+    deleted: bool,
+) -> Vec<String> {
+    let rows: Vec<Vec<String>> = shown
+        .iter()
+        .map(|(feature, value, variants)| {
+            let remove = match (value, feature.kind) {
+                (None, _) => "-".to_owned(),
+                (Some(_), _) if deleted => "-".to_owned(),
+                (Some(_), Kind::Setting) => {
+                    format!("fabric agent-stream surfaces remove-feature {id} {}", feature.key)
+                }
+                (Some(_), Kind::List { item_id }) => format!(
+                    "fabric agent-stream surfaces remove-feature {id} {} (--item {} | --all)",
+                    feature.key,
+                    item_placeholder(item_id)
+                ),
+            };
+            let variants = if variants.is_empty() {
+                "-".to_owned()
+            } else {
+                variants.join(", ")
+            };
+            vec![feature.key.to_owned(), feature.field.to_owned(), state(surface, feature, *value), variants, remove]
+        })
+        .collect();
+    format_rows(&["FEATURE", "FIELD", "STATE", "VARIANTS", "REMOVE WITH"], &rows)
 }
 
 /// The value of `feature` in `surface` when it is set: a setting that is
@@ -1828,6 +1836,44 @@ mod tests {
                 "",
                 "Surface 's-1' is deleted, so its features can't be changed.",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_surface_with_no_features_set_still_says_it_is_deleted() {
+        let deleted = r#"{"id":"s-1","name":"Sales","status":"deleted"}"#;
+        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", deleted)]).await;
+        let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
+
+        let table = on_surface(&client, "s-1", Output::Table)
+            .await
+            .expect("features s-1");
+
+        assert_eq!(
+            table
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "Surface 's-1' has none of the features set; `fabric agent-stream surfaces features` lists them.",
+                "",
+                "Surface 's-1' is deleted, so its features can't be changed.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_surface_with_no_features_set_says_only_that() {
+        let live = r#"{"id":"s-1","name":"Sales","status":"enabled"}"#;
+        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes/s-1", "HTTP/1.1 200 OK", live)]).await;
+        let client = GatewayClient::for_agent_stream(&host, ACCESS_TOKEN).unwrap();
+
+        let table = on_surface(&client, "s-1", Output::Table)
+            .await
+            .expect("features s-1");
+
+        assert_eq!(
+            table,
+            "Surface 's-1' has none of the features set; `fabric agent-stream surfaces features` lists them."
         );
     }
 
