@@ -14,7 +14,7 @@ To add or change a cost or safety feature of a surface, such as a rate limit or 
 | [`surfaces update <id-or-name>`](#change-a-surface) | Change fields with `--set`, `--unset`, `--add`, and `--remove`, or replace the surface with a JSON document |
 | [`surfaces delete <id-or-name>`](#delete-a-surface) | Delete a surface |
 
-All commands start with `fabric agent-stream`. Each command that names a surface takes its ID or its name, which is looked up in the surface list; a name two surfaces share is refused with their IDs. Reading needs the `pipes.view` permission. Creating and changing need `pipes.edit`, and `update` also needs `pipes.view`, since it reads the surface before it saves it. Deleting needs `pipes.delete`.
+All commands start with `fabric agent-stream`. Each command that names a surface takes its ID or its name, which is looked up in the surface list; a name two surfaces share is refused with their IDs. Reading needs the `pipes.view` permission. Creating and changing need `pipes.edit`, and `update` also needs `pipes.view`, since it reads the surface before it saves it. Deleting needs `pipes.delete`. Looking a name up reads the surface list, so a name also needs `pipes.view`. Without it, pass the ID. A one-word name is then sent as an ID, since the two can't be told apart, and Agent Stream answers `Pipe not found`.
 
 ## List and read surfaces
 
@@ -60,6 +60,8 @@ fabric agent-stream surfaces create --name "Sales hook" \
 ```text
 Created surface 's-1a2b3c4d5e6f'
 ```
+
+`api_key_secret` names the `secret_id` of a secret that already exists, here one made with `fabric agent-stream secrets create --secret-id openai-key`. Agent Stream refuses a surface whose secret it can't find, with `Secret reference is not accessible`. See [Secrets and credentials](SECRETS_AND_CREDENTIALS.md).
 
 From a JSON document, checked first with `--dry-run`:
 
@@ -135,7 +137,8 @@ fabric agent-stream surfaces update s-1a2b3c4d5e6f --remove usage_limits=tokens
 Good to know:
 
 - An item already in the list is refused by `--add`. Remove it first to replace it.
-- Removes run before adds, so a `--remove` and an `--add` of the same item in one command replace it in place, keeping its order. An added object with no `id` keeps the `id` of the item it replaces.
+- Removes run before adds, so a `--remove` and an `--add` of the same item in one command replace it in place, keeping its order.
+- An added object with no `id` takes the removed item's place and `id` when it has the removed item's `alias`, or holds every field the `--remove` gave as JSON, for example `--remove usage_limits='{"monthly_token_cap":2}' --add usage_limits='{"monthly_token_cap":2,"enabled":false}'`. Otherwise it is added at the end without an `id`, so after a `--remove` by `id`, give the new object that `id`. Agent Stream refuses a `usage_limits` item with no `id`.
 - `--add` on a list the surface does not have yet starts the list.
 - `--set` can't set a field to `null`. Use `--unset` instead.
 
@@ -206,7 +209,7 @@ Its governance records move to an archive.
 
 Good to know:
 
-- The command asks first unless you pass `--yes`. The question counts only the API keys your login can list, and the delete also removes keys your login can't see.
+- The command asks first unless you pass `--yes`. The question counts only the API keys your login can list, and the delete also removes keys your login can't see. When your login can't read the surface or list its keys, the question leaves out the name or the count.
 - Without a terminal, the command refuses before sending anything unless `--yes` is given.
 - Without `--yes`, the command reads the surface before it asks. A surface that is already deleted is refused. When the read answers 404, the command stops without asking or changing anything, because the surface doesn't exist or this login can't see it. `--yes` skips the read and sends the request anyway.
 

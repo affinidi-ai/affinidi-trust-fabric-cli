@@ -110,7 +110,7 @@ On Agent Stream:
 
 - `show` leaves out the ID of the secret that holds the collector credential, `opentelemetry.auth.secret_id`. An `opentelemetry.auth` without `secret_id`, as `show` prints it, keeps the stored secret.
 - Sending the collector credential from another secret, or to another endpoint, needs the `secrets.view` permission.
-- A new export endpoint must resolve to a public address.
+- While `opentelemetry.enabled` is `true`, a new export endpoint must resolve to a public address. With export off, any endpoint is saved.
 - An access token bound to a tenant can't change this configuration.
 - The document can also set `opentelemetry.instance_id`, which is exported as `service.instance.id`.
 
@@ -131,12 +131,14 @@ Good to know:
 ### Test an OTLP endpoint
 
 ```sh
-fabric agent-stream metrics test-endpoint https://otel.example.com:4318
+fabric agent-stream metrics test-endpoint https://<your-collector>:4318
 ```
+
+A collector that accepts the connection answers:
 
 ```json
 {
-  "message": "Reached the collector at otel.example.com:4318. This checks that it accepts connections, not that it speaks OTLP.",
+  "message": "Reached the collector at <your-collector>:4318. This checks that it accepts connections, not that it speaks OTLP.",
   "success": true
 }
 ```
@@ -146,7 +148,7 @@ Agent Stream only opens a TCP connection, with a 5-second timeout, and sends no 
 Agent Stream refuses:
 
 - A scheme other than `http` or `https`: `Endpoint must be an http:// or https:// URL with a host`.
-- An address that is not public, unless it is the endpoint the saved metrics configuration exports to: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`.
+- An address that is not public, unless it is the endpoint the saved metrics configuration exports to while export is on: `OpenTelemetry endpoint must resolve to a public collector address; private, loopback, link-local and cloud metadata targets are refused`. A host name that doesn't resolve gets the same refusal at once. The saved export endpoint skips this check, so when its host doesn't resolve, the answer is `Could not reach the collector` after the 5 seconds.
 
 ### Delete old metrics
 

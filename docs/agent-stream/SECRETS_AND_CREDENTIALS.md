@@ -223,11 +223,11 @@ Good to know:
 
 ### Masked values
 
-`secrets get`, `create`, and `update` print the value as `<hidden; pass --reveal to show>`, unless you pass `--reveal`, which prints a `warning:` line on standard error first. The CLI refuses any request body that still carries that mask, because it would be stored as the credential. For a certificate, which has no `--reveal`, the refusal says to remove the masked field to keep the stored key, or to put the real value in its place.
+`secrets get`, and `secrets create` and `update` with `--output json`, print the value as `<hidden; pass --reveal to show>`, unless you pass `--reveal`, which prints a `warning:` line on standard error first. The CLI refuses any request body that still carries that mask, because it would be stored as the credential. For a certificate, which has no `--reveal`, the refusal says to remove the masked field to keep the stored key, or to put the real value in its place.
 
 ### Commands that ask first
 
-`secrets delete`, `certificates delete`, `credential-providers delete`, `delegation-vault revoke`, and `delegation-vault revoke-user` ask on standard error, and go ahead only on `y` or `yes`.
+`secrets delete`, `certificates delete`, `credential-providers delete`, `delegation-vault revoke`, and `delegation-vault revoke-user` ask on standard error, and go ahead only on `y` or `yes`, in any letter case.
 
 - Pass `--yes` (or `-y`) to skip the question, for scripts.
 - Answering anything else prints `Aborted. <What> '<id>' was not deleted.` (or `revoked`) and exits 0.

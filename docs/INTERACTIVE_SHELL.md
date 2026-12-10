@@ -26,7 +26,7 @@ Good to know:
 
 - Type commands without the `fabric agent-gateway` prefix. They use the same parser and options as one-shot commands. A failed command prints its error, and the shell keeps running.
 - Type `help` to list commands, and `exit` or `quit` to leave.
-- `fabric agent-gateway` with no command prints its help. It doesn't open the shell.
+- `fabric agent-gateway` with no command prints its help on standard error and exits 2. With `FABRIC_HOST` or `FABRIC_TOKEN` set, it prints an error that lists the commands instead. Either way, it doesn't open the shell.
 
 ## Set defaults for the session
 
@@ -66,7 +66,7 @@ Good to know:
 
 - `exit`, `quit`, or Ctrl-D leaves the shell. Ctrl-C clears the current line.
 - History lasts for the session only, and skips any line that types a value for `--token`, `--pat`, `--value`, or `--password`.
-- `fabric agent-stream` with no command prints its help. It doesn't open the shell.
+- `fabric agent-stream` with no command prints its help on standard error and exits 2. With `FABRIC_HOST` or `FABRIC_TOKEN` set, it prints an error that lists the commands instead. Either way, it doesn't open the shell.
 
 ## Related
 
