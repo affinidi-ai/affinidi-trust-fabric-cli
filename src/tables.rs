@@ -3,7 +3,10 @@
 
 use serde_json::Value;
 
-use crate::client::{sanitize_for_terminal, sanitize_whole};
+use crate::{
+    client::{sanitize_for_terminal, sanitize_whole},
+    product::Product,
+};
 
 /// Longest a normal cell gets before it is cut short with `...`.
 const NORMAL_WIDTH: usize = 40;
@@ -133,6 +136,7 @@ pub static TOKENS: Layout = Layout {
         col("SCOPES", &["scopes"]),
         col("CREATED", &["created_at"]),
         col("EXPIRES", &["expires_at"]),
+        col("LAST USED", &["last_used_at"]),
     ],
 };
 
@@ -156,6 +160,128 @@ pub static SURFACES: Layout = Layout {
         col("ROUTE", &["access_point.route"]),
         wide("TARGET", &["target.endpoint"]),
         col("TRANSIT POINTS", &["transit.points"]),
+    ],
+};
+
+/// The members of an Agent Stream, as `fabric agent-stream members list`
+/// and the members table of `teams get` show them.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_MEMBERS: Layout = Layout {
+    empty: "No members yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("STATUS", &["status"]),
+        wide("IDENTIFIERS", &["identifier_list"]),
+        col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The teams of an Agent Stream, as `fabric agent-stream teams list` shows
+/// them.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_TEAMS: Layout = Layout {
+    empty: "No teams yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("STATUS", &["status"]),
+        col("MEMBERS", &["member_count"]),
+        col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The surfaces of an Agent Stream, as `fabric agent-stream surfaces list`
+/// shows them.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_SURFACES: Layout = Layout {
+    empty: "No surfaces yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("TYPE", &["pipe_type.type"]),
+        col("STATUS", &["status"]),
+        col("ROUTE", &["route"]),
+        col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The `llm` surfaces of an Agent Stream, as `fabric agent-stream surfaces
+/// list --type llm` shows them: the ID, so a name two surfaces share can be
+/// told apart, then the columns of the dashboard's LLM page, from rows its
+/// list module builds.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_LLM_SURFACES: Layout = Layout {
+    empty: "No LLM surfaces yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("ACCESS POINT", &["route"]),
+        col("PROVIDER", &["provider"]),
+        col("MODEL", &["model"]),
+        col("STATUS", &["status"]),
+        col("PROMPT GUARD", &["prompt_guard"]),
+        col("JUDGE", &["judge"]),
+        col("JURY", &["jury"]),
+        col("LAST USED", &["last_used"]),
+    ],
+};
+
+/// The `ide` surfaces of an Agent Stream, as `fabric agent-stream surfaces
+/// list --type ide` shows them: the ID, then the columns of the dashboard's
+/// IDE page.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_IDE_SURFACES: Layout = Layout {
+    empty: "No IDE surfaces yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("ROUTE", &["route"]),
+        col("MODELS", &["models"]),
+        col("STATUS", &["status"]),
+    ],
+};
+
+/// The prompt templates of an Agent Stream, as `fabric agent-stream prompts
+/// list` shows them: never their messages.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_PROMPTS: Layout = Layout {
+    empty: "No enabled prompt templates. Disabled ones are not listed; read one with `prompts get <id>`.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("STATUS", &["status"]),
+        col("VERSIONS", &["version_numbers"]),
+        col("DEFAULT", &["default_version"]),
+        col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The providers of an Agent Stream's Model catalog, as `fabric agent-stream
+/// providers list` shows them.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_PROVIDERS: Layout = Layout {
+    empty: "No providers yet.",
+    columns: &[
+        id(&["enum_value"]),
+        whole("NAME", &["name"]),
+        col("SOURCE", &["source"]),
+        col("ENABLED", &["enabled"]),
+        col("MODELS", &["model_count"]),
+    ],
+};
+
+/// The models of one provider, as `fabric agent-stream providers models`
+/// shows them. Prices are USD per 1,000 tokens.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_MODELS: Layout = Layout {
+    empty: "No models yet.",
+    columns: &[
+        whole("MODEL", &["value"]),
+        whole("NAME", &["name"]),
+        col("ENABLED", &["enabled"]),
+        col("INPUT", &["cost_per_1k_input"]),
+        col("OUTPUT", &["cost_per_1k_output"]),
     ],
 };
 
@@ -354,16 +480,104 @@ pub static API_KEYS: Layout = Layout {
 };
 
 pub static CONNECTION_SETTINGS: Layout = Layout {
-    empty: "No gateway connections yet.",
+    empty: "No Agent Gateway connections yet.",
     columns: &[whole("NAME", &["name"]), whole("HOST", &["host"]), col("CURRENT", &["current"])],
 };
 
 /// The saved Agent Stream connections, as `fabric agent-stream config list` shows them.
-#[cfg(feature = "agent-stream")]
 pub static AGENT_STREAM_CONNECTIONS: Layout = Layout {
     empty: "No Agent Stream connections yet.",
     columns: &[whole("NAME", &["name"]), whole("HOST", &["host"]), col("CURRENT", &["current"])],
 };
+
+/// An Agent Stream's governance records, as `governance records list` shows
+/// them. Each row is the summary the command builds, never the prompt
+/// content.
+#[cfg(feature = "agent-stream")]
+pub static GOVERNANCE_RECORDS: Layout = Layout {
+    empty: "No governance records yet.",
+    columns: &[
+        whole("TIMESTAMP", &["timestamp"]),
+        id(&["record_id"]),
+        col("OUTCOME", &["outcome"]),
+        col("MODEL", &["model"]),
+        col("TOKENS", &["total_tokens"]),
+        col("COST", &["cost"]),
+        whole("SEQ", &["seq"]),
+    ],
+};
+
+/// The surfaces that have governance records.
+#[cfg(feature = "agent-stream")]
+pub static GOVERNANCE_SURFACES: Layout = Layout {
+    empty: "No surfaces have governance records yet.",
+    columns: &[id(&["surface_id"]), whole("NAME", &["surface_name"])],
+};
+
+/// Which LLM Surfaces record governance records and export them.
+#[cfg(feature = "agent-stream")]
+pub static GOVERNANCE_COVERAGE: Layout = Layout {
+    empty: "No LLM Surfaces yet.",
+    columns: &[
+        id(&["surface_id"]),
+        whole("NAME", &["surface_name"]),
+        col("RECORDING", &["governance_recording"]),
+        col("EXPORT", &["governance_export"]),
+        col("PIPE EVENTS", &["pipe_events"]),
+    ],
+};
+
+/// The result of checking each surface's governance record chain.
+#[cfg(feature = "agent-stream")]
+pub static GOVERNANCE_VERIFY: Layout = Layout {
+    empty: "No surfaces have governance records yet.",
+    columns: &[
+        id(&["surface_id"]),
+        col("VALID", &["valid"]),
+        col("RECORDS", &["count"]),
+        col("PROBLEM", &["problem"]).or("none"),
+        wide("ERROR", &["error"]),
+    ],
+};
+
+/// A surface's drift verdict, one row per dimension.
+#[cfg(feature = "agent-stream")]
+pub static DRIFT_DIMENSIONS: Layout = Layout {
+    empty: "No drift dimensions returned.",
+    columns: &[
+        col("DIMENSION", &["dimension"]),
+        col("STATUS", &["status"]),
+        col("BASELINE", &["baseline"]),
+        col("CURRENT", &["current"]),
+        col("CHANGE", &["relative_change"]),
+        col("SAMPLES", &["sample_count"]),
+    ],
+};
+
+/// Drift replay runs, newest first.
+#[cfg(feature = "agent-stream")]
+pub static DRIFT_RUNS: Layout = Layout {
+    empty: "No drift runs yet.",
+    columns: &[
+        id(&["id"]),
+        whole("SURFACE", &["surface_id"]),
+        whole("TARGET", &["target_surface_id"]),
+        col("STATUS", &["status"]),
+        col("TRIGGER", &["trigger"]),
+        whole("RAN AT", &["ran_at"]),
+        col("PASSED", &["passed"]),
+        col("TOTAL", &["total"]),
+        col("COST USD", &["cost_usd"]),
+    ],
+};
+
+/// How `config list` of `product` shows its saved connections.
+pub fn connections(product: Product) -> &'static Layout {
+    match product {
+        Product::AgentGateway => &CONNECTION_SETTINGS,
+        Product::AgentStream => &AGENT_STREAM_CONNECTIONS,
+    }
+}
 
 /// Renders a list as a header row and one row per entry, or the layout's
 /// "nothing yet" line when the list is empty. Rows that are not objects are
@@ -486,6 +700,15 @@ pub fn table_cell(text: &str) -> String {
 /// its value whole.
 pub fn whole_cell(text: &str) -> String {
     dash_if_blank(flatten(text))
+}
+
+/// An amount in US dollars to the cent, such as `$12.50`, or `-` when it is
+/// not a number.
+#[cfg(feature = "agent-stream")]
+pub fn dollars(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_f64)
+        .map_or_else(|| "-".to_owned(), |amount| format!("${amount:.2}"))
 }
 
 fn dash_if_blank(cell: String) -> String {
@@ -817,6 +1040,15 @@ mod tests {
         assert_eq!(render_scoped(&SECRETS, &[], Scope::Filtered), ["No matching secrets."]);
         assert_eq!(render_scoped(&PAYMENTS, &[], Scope::Partial), ["No payments returned."]);
         assert_eq!(render_scoped(&AUDIT, &[], Scope::Filtered), ["No matching audit events."]);
+    }
+
+    #[cfg(feature = "agent-stream")]
+    #[test]
+    fn an_empty_prompts_list_says_disabled_templates_are_not_listed() {
+        assert_eq!(
+            render_scoped(&AGENT_STREAM_PROMPTS, &[], Scope::All),
+            ["No enabled prompt templates. Disabled ones are not listed; read one with `prompts get <id>`."]
+        );
     }
 
     #[test]

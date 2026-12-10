@@ -49,7 +49,8 @@ printf '{"name":"Stripe live","secret_id":"stripe-live","value":"%s"}' "$STRIPE_
 Good to know:
 
 - The gateway stores the value **exactly as sent**. `--value` and `--file` send it unchanged, so a trailing newline that matters in a PEM block or signing key survives.
-- `--value-stdin` strips only the single line ending a shell pipeline appends, so it also removes a file's final newline.
+- `--value-stdin` strips only the single line ending a shell pipeline appends, so it also removes a file's final newline. Empty input, or only a line ending, is refused before the secret is sent.
+- An empty value is refused from every flag: `--value ""` and a `--file` document with `"value": ""` are refused before the secret is sent. `secrets update` refuses an empty value too (see [Update a secret](#update-a-secret)).
 - The gateway also assigns each secret a UUID `id`, separate from `secret_id`. `list --output json` shows both.
 
 ### Read secrets
@@ -74,6 +75,7 @@ printf '{"value":"%s","update_value":true,"description":"Billing API key"}' "$NE
 > [!WARNING]
 >
 > - **Set `update_value: true` to change the value.** The gateway ignores `value` without it and still reports success, so the CLI refuses a document that sets `value` without an `update_value` key.
+> - **An empty value is refused.** A document with `"value": ""` and `"update_value": true` would blank the stored secret, so the CLI refuses it before the secret is looked up or sent, with its own message.
 > - **Restate `description`.** The gateway replaces it with whatever the document carries, so leaving it out clears the stored description, even when you only meant to rotate the value.
 
 ### Delete a secret
@@ -138,7 +140,7 @@ These rules apply to both the `secrets` and `certificates` commands.
 
 ### Values are masked in output
 
-Secret values and certificate private keys are masked in the output of `get`, `create`, and `update`. Pass `--reveal` to print them.
+Secret values and certificate private keys are masked in the output of `get`, `create`, and `update`. Pass `--reveal` to print them. When `secrets` prints a value this way, a `warning:` line on standard error comes first, so the plain-text value is not shared or logged by accident.
 
 > [!IMPORTANT]
 > **Never send a masked document back.** The mask is a real string, so it would be stored as the credential. The CLI refuses any request body that still contains it, whether from `--file` or from `fabric agent-gateway api --data`. Either re-read the record with `--reveal`, or remove the masked field to keep the stored credential.
