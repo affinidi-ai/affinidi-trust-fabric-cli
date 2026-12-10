@@ -66,21 +66,21 @@ impl CredentialStore for MemoryCredentials {
     }
 }
 
-/// A credential store whose every call fails as the OS keyring does on a
-/// Linux machine with no D-Bus session to reach a Secret Service over, such
-/// as a server with no desktop session.
-#[cfg(target_os = "linux")]
+/// A credential store whose every call fails as the OS keyring does where
+/// none can be reached: a Linux machine with no D-Bus session to reach a
+/// Secret Service over, or a Mac with no default keychain.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct NoKeyring;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl NoKeyring {
     fn unreachable<T>(action: &str) -> Result<T> {
-        Err(anyhow::Error::new(keyring::Error::PlatformFailure(Box::new(secret_service::Error::Unavailable)))
+        Err(anyhow::Error::new(crate::credentials::unreachable_keyring_error())
             .context(format!("{action} in OS keyring")))
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl CredentialStore for NoKeyring {
     fn product(&self) -> Product {
         Product::AgentStream
