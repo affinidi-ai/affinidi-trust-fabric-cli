@@ -364,12 +364,15 @@ fixed prefix.
 
 In `run_and_print`, a value is printed by one of three paths:
 
-- A delete or update with a confirmation prints one line from `confirmation_line`, such
-  as `Deleted issuer 'i-1'`, through `print_outcome`. `users delete` takes its line from
-  `user_delete_line`: `Disabled user '<id>'` when Agent Stream answers `{"outcome":
-  "kept"}`, because it kept the record of a user who signs in through an identity
-  provider, with a `note:` on standard error saying so, and `Deleted user '<id>'`
-  otherwise.
+- A delete or update with a confirmation prints one line from
+  `confirmation::product_confirmation_line`, through `print_outcome`: Agent Gateway's
+  `Deleted issuer 'i-1'`, or Agent Stream's `Deleted issuer, id: 'i-1'`, which comes from
+  `confirmation::stream_confirmation_line`, the one builder every Agent Stream
+  confirmation uses, the Agent Stream-only groups included. `users delete` takes its line
+  from `user_delete_line`: `Disabled user, id: '<id>'` when Agent Stream answers
+  `{"outcome": "kept"}`, because it kept the record of a user who signs in through an
+  identity provider, with a `note:` on standard error saying so, and `Deleted user, id:
+  '<id>'` otherwise.
 - A list with a layout prints through `print_list`, which renders a `tables::Layout`
   with `tables::render_scoped`.
 - Anything else goes through `print_created_or_value`: `print_issued` for a create, else

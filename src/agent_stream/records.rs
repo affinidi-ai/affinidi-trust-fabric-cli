@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
-    commands::{Output, confirmation_line, entity_path},
+    commands::{Output, entity_path},
+    confirmation::stream_confirmation_line,
     surface_validate::{self, Change},
     tables,
 };
@@ -559,7 +560,7 @@ pub async fn save_listed(
         .map_err(|error| unanswered_write(error, || lost_save_advice(kind, id)))?;
     match output {
         Output::Table => {
-            Ok(Some(format!("{}\n{}", change_summary(changes), confirmation_line("Updated", kind.noun, id))))
+            Ok(Some(format!("{}\n{}", change_summary(changes), stream_confirmation_line("Updated", kind.noun, id))))
         }
         Output::Json => pretty_json_for_terminal(&saved).map(Some),
     }

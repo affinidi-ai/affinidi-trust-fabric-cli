@@ -29,7 +29,7 @@ fabric agent-stream secrets create --name "Stripe live" --secret-id stripe-live 
 fabric agent-stream secrets create --file secret.json
 ```
 
-The flags and the `--file` document are the same as in [Create a secret on Agent Gateway](../SECRETS_AND_CREDENTIALS.md#create-a-secret). Table output prints `Created secret '<id>'`.
+The flags and the `--file` document are the same as in [Create a secret on Agent Gateway](../SECRETS_AND_CREDENTIALS.md#create-a-secret). Table output prints `Created secret, id: '<id>'`.
 
 Good to know:
 

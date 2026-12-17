@@ -2,7 +2,7 @@
 //! answer carries a secret, such as an access token or an API key, so the
 //! secret can go alone to standard output.
 
-use crate::{rfc3339::rfc3339_seconds, tables};
+use crate::{product::Product, rfc3339::rfc3339_seconds, tables};
 
 /// When what was made expires.
 pub(crate) enum Expiry {
@@ -32,9 +32,12 @@ impl SecretTo {
     }
 }
 
-/// What a create or rotate made: the `verb` (`Created` or `Rotated`), the
-/// `kind`, and the `name` and `id` the answer or the command gave, if any.
+/// What a create or rotate made on the `product`'s appliance: the `verb`
+/// (`Created` or `Rotated`), the `kind`, and the `name` and `id` the answer or
+/// the command gave, if any. Agent Stream labels the name and quotes the id,
+/// as its confirmation lines do; Agent Gateway keeps its own form.
 pub(crate) struct Issued<'a> {
+    pub product: Product,
     pub verb: &'a str,
     pub kind: &'a str,
     pub name: Option<&'a str>,
@@ -42,22 +45,40 @@ pub(crate) struct Issued<'a> {
 }
 
 impl Issued<'_> {
-    /// The first line of the block, such as `Created access token 'ci-read'`,
-    /// or `Created access token` when there is no name.
+    /// The first line of the block, such as `Created access token 'ci-read'`
+    /// on Agent Gateway and `Created access token, name: 'ci-read'` on Agent
+    /// Stream, or `Created access token` when there is no name.
     pub(crate) fn heading(&self) -> String {
-        match self.name {
-            Some(name) => format!("{} {} '{}'", self.verb, self.kind, tables::flatten(name)),
-            None => format!("{} {}", self.verb, self.kind),
+        match (self.name, self.product) {
+            (Some(name), Product::AgentGateway) => format!("{} {} '{}'", self.verb, self.kind, tables::flatten(name)),
+            (Some(name), Product::AgentStream) => {
+                format!("{} {}, name: '{}'", self.verb, self.kind, tables::flatten(name))
+            }
+            (None, _) => format!("{} {}", self.verb, self.kind),
         }
     }
 
-    /// The heading with the id in brackets, such as
-    /// `Created access token 'ci-read' (id: asat_abc123)`, for an error that
-    /// has to name what was made on one line.
+    /// The heading with the id, such as
+    /// `Created access token 'ci-read' (id: asat_abc123)` on Agent Gateway and
+    /// `Created access token, name: 'ci-read', id: 'asat_abc123'` on Agent
+    /// Stream, for an error that has to name what was made on one line.
     pub(crate) fn described(&self) -> String {
-        match self.id {
-            Some(id) => format!("{} (id: {})", self.heading(), tables::flatten(id)),
-            None => self.heading(),
+        match (self.id, self.product) {
+            (Some(id), Product::AgentGateway) => format!("{} (id: {})", self.heading(), tables::flatten(id)),
+            (Some(id), Product::AgentStream) => format!("{}, id: '{}'", self.heading(), tables::flatten(id)),
+            (None, _) => self.heading(),
+        }
+    }
+
+    /// The `  id:` row: the bare id on Agent Gateway, the quoted id on Agent
+    /// Stream.
+    fn id_row(
+        &self,
+        id: &str,
+    ) -> String {
+        match self.product {
+            Product::AgentGateway => format!("  id: {}", tables::flatten(id)),
+            Product::AgentStream => format!("  id: '{}'", tables::flatten(id)),
         }
     }
 
@@ -73,7 +94,7 @@ impl Issued<'_> {
     ) -> Vec<String> {
         let mut lines = vec![self.heading()];
         if let Some(id) = self.id {
-            lines.push(format!("  id: {}", tables::flatten(id)));
+            lines.push(self.id_row(id));
         }
         if let Some(expiry) = expiry {
             lines.push(format!("  expires: {}", expires(expiry, now)));
@@ -121,6 +142,7 @@ mod tests {
     use super::*;
 
     const CREATED: Issued<'static> = Issued {
+        product: Product::AgentGateway,
         verb: "Created",
         kind: "access token",
         name: Some("ci-read"),
@@ -196,5 +218,25 @@ mod tests {
         };
 
         assert_eq!(named.heading(), "Created access token 'ci read'");
+    }
+
+    #[test]
+    fn agent_stream_labels_the_name_and_quotes_the_id() {
+        let stream = Issued {
+            product: Product::AgentStream,
+            ..CREATED
+        };
+        let unnamed = Issued { name: None, ..stream };
+
+        assert_eq!(
+            stream.lines(None, SecretTo::Terminal, NOW),
+            ["Created access token, name: 'ci-read'", "  id: 'asat_abc123'", ON_SCREEN]
+        );
+        assert_eq!(stream.described(), "Created access token, name: 'ci-read', id: 'asat_abc123'");
+        assert_eq!(
+            unnamed.lines(None, SecretTo::Terminal, NOW),
+            ["Created access token", "  id: 'asat_abc123'", ON_SCREEN]
+        );
+        assert_eq!(unnamed.described(), "Created access token, id: 'asat_abc123'");
     }
 }

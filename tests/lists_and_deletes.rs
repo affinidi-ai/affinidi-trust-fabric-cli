@@ -500,6 +500,25 @@ fn revoking_an_access_token_prints_the_quoted_id_like_other_removals() {
 }
 
 #[test]
+fn agent_gateway_confirmations_keep_the_bare_quoted_id_and_the_unquoted_id_row() {
+    let delete =
+        fabric(vec![reply("DELETE", "/v1/gateways/g-1", "204 No Content", "")], &["connections", "delete", "g-1"]);
+    let created = fabric(
+        vec![reply("POST", "/v1/access-tokens", "200 OK", r#"{"id":"t-1","name":"ci","token":"agpat_secret"}"#)],
+        &["tokens", "create", "--name", "ci", "--scope", "surfaces.view", "--expires-at", "2099-01-31T00:00:00Z"],
+    );
+
+    assert_eq!(delete.stdout, "Deleted connection 'g-1'\n");
+    assert!(
+        created
+            .stderr
+            .starts_with("Created access token 'ci'\n  id: t-1\n"),
+        "{}",
+        created.stderr
+    );
+}
+
+#[test]
 fn payments_list_prints_a_header_and_aligned_rows() {
     let body = r#"{"verifications":[{"id":"tx-1","surface_id":"sales","status":"verified","amount":"5","asset":"USDC","created_at":1790000000}]}"#;
     let out = fabric(

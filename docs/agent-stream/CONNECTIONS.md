@@ -57,7 +57,7 @@ fabric agent-stream connections delete <id>
 
 | Command | On Agent Stream |
 | --- | --- |
-| `create` | The document carries `name`, `description`, and `did`, the peer's DID. The record is created with the type `remote`. Table output prints `Created connection '<id>'` |
+| `create` | The document carries `name`, `description`, and `did`, the peer's DID. The record is created with the type `remote`. Table output prints `Created connection, id: '<id>'` |
 | `update` | Changes only `name`, `description`, and `status`, and ignores other fields, so the DID can't change. Any other status is refused, with the list of valid ones |
 | `delete` | Asks first. Agent Stream refuses to delete the `self` record |
 
@@ -171,7 +171,7 @@ fabric agent-stream connection-points create --file invitation.json
 | `did_method` | Optional. `web` (the default), `peer`, or `webvh` |
 | `integrations` | Optional. A list of `{integration_id, variables}`. `integration_id` and `integration_variables` are an older form of one integration |
 
-Table output prints `Created connection point '<id>'`. With `--output json` the answer is printed as Agent Stream sent it, so scripts read the ID from there.
+Table output prints `Created connection point, id: '<id>'`. With `--output json` the answer is printed as Agent Stream sent it, so scripts read the ID from there.
 
 > [!IMPORTANT]
 > **Keep your own copy of the secret**, the one in the document you created the connection point with. Only the create answer carries it, and that one may show it encrypted when Agent Stream encrypts stored fields.

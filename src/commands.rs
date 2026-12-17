@@ -15,6 +15,7 @@ use crate::{
         response_status, sanitize_for_terminal, sanitize_multiline, sanitize_whole, status_error,
     },
     config::{Config, Connection, normalize_host, normalize_user_host, saved_host_http_warning},
+    confirmation::{confirmation_line, product_confirmation_line},
     credentials::{CredentialStore, OsCredentialStore, add_no_keyring_hint},
     features,
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
@@ -3028,7 +3029,8 @@ async fn run_and_print(
         return preview_saved_surface(client, surface_id, tools, conditions, output).await;
     }
     let created = create_kind(&command);
-    let confirmation = delete_confirmation(&command).or_else(|| update_confirmation(&command));
+    let confirmation =
+        delete_confirmation(client.product(), &command).or_else(|| update_confirmation(client.product(), &command));
     let layout = list_layout(&command);
     let scope = list_scope(&command);
     let deleted_user = match &command {
@@ -3106,7 +3108,7 @@ async fn run_and_print(
             if let Some(note) = user_kept_note(client.product(), output, &value) {
                 eprintln!("{note}");
             }
-            Some(user_delete_line(&user_id, &value))
+            Some(user_delete_line(client.product(), &user_id, &value))
         }
         None => confirmation,
     };
@@ -3114,7 +3116,7 @@ async fn run_and_print(
         Some(confirmation) => print_outcome(&value, output, &confirmation),
         None => match layout {
             Some(layout) => print_list(&value, output, layout, scope),
-            None => print_created_or_value(&value, output, created),
+            None => print_created_or_value(client.product(), &value, output, created),
         },
     }
 }
@@ -9967,7 +9969,11 @@ async fn run_certificates(
         Product::AgentStream => note_hidden_fields(&drop_keys(&mut value, &["private_key_pem"])),
     }
     if let Some(id) = updated {
-        return Ok(report_update(value, confirmation_line("Updated", "certificate", &id), output));
+        return Ok(report_update(
+            value,
+            product_confirmation_line(client.product(), "Updated", "certificate", &id),
+            output,
+        ));
     }
     Ok(Some(value))
 }
@@ -9982,7 +9988,7 @@ async fn delete_certificate(
     let value = client
         .request(Method::DELETE, &entity_path(CERTIFICATES_PATH, id), None)
         .await?;
-    Ok(confirm_empty(value, &confirmation_line("Deleted", "certificate", id), output))
+    Ok(confirm_empty(value, &product_confirmation_line(client.product(), "Deleted", "certificate", id), output))
 }
 
 /// Deletes the secret whose `id` has already been resolved. `None` means the
@@ -9995,7 +10001,7 @@ async fn delete_secret(
     let value = client
         .request(Method::DELETE, &entity_path(SECRETS_PATH, id), None)
         .await?;
-    Ok(confirm_empty(value, &confirmation_line("Deleted", "secret", id), output))
+    Ok(confirm_empty(value, &product_confirmation_line(client.product(), "Deleted", "secret", id), output))
 }
 
 /// Creation posts to `/v1/secrets/new` rather than the collection, and the
@@ -10063,7 +10069,7 @@ async fn run_secrets(
         eprintln!("{SECRET_REVEAL_WARNING}");
     }
     if let Some(id) = updated {
-        return Ok(report_update(value, confirmation_line("Updated", "secret", &id), output));
+        return Ok(report_update(value, product_confirmation_line(client.product(), "Updated", "secret", &id), output));
     }
     Ok(Some(value))
 }
@@ -10119,7 +10125,7 @@ async fn run_delegation_vault(
             let value = client
                 .request(Method::DELETE, &entity_path(DELEGATION_VAULT_PATH, &id), None)
                 .await?;
-            Ok(confirm_empty(value, &confirmation_line("Revoked", "grant", &id), output))
+            Ok(confirm_empty(value, &product_confirmation_line(client.product(), "Revoked", "grant", &id), output))
         }
         // A mass revoke answers with `{"revoked": N}`. Table output says how
         // many went in one line and `--output json` keeps the answer.
@@ -13728,7 +13734,7 @@ async fn run_api_keys(
             let value = client
                 .request(Method::POST, &path, Some(body))
                 .await?;
-            print_api_key_secret(&value, output, "Created")
+            print_api_key_secret(client.product(), &value, output, "Created")
         }
         ApiKeyCommand::Revoke { key_id, surface, actor, yes } => {
             refuse_without_terminal("revoke", &key_id, yes)?;
@@ -13751,7 +13757,7 @@ async fn run_api_keys(
             let value = client
                 .request(Method::POST, &path, Some(json!({"actor": actor})))
                 .await?;
-            print_outcome(&value, output, &confirmation_line("Revoked", "API key", &key_id))
+            print_outcome(&value, output, &product_confirmation_line(client.product(), "Revoked", "API key", &key_id))
         }
         ApiKeyCommand::Rotate { key_id, surface, actor, yes } => {
             refuse_without_terminal("rotate", &key_id, yes)?;
@@ -13774,7 +13780,7 @@ async fn run_api_keys(
             let value = client
                 .request(Method::POST, &path, Some(json!({"actor": actor})))
                 .await?;
-            print_api_key_secret(&value, output, "Rotated")
+            print_api_key_secret(client.product(), &value, output, "Rotated")
         }
         ApiKeyCommand::Delete { key_id, surface, yes } => {
             refuse_without_terminal("delete", &key_id, yes)?;
@@ -13796,7 +13802,7 @@ async fn run_api_keys(
             let value = client
                 .request(Method::DELETE, &api_key_path(&agent_id, &key_id), None)
                 .await?;
-            print_outcome(&value, output, &confirmation_line("Deleted", "API key", &key_id))
+            print_outcome(&value, output, &product_confirmation_line(client.product(), "Deleted", "API key", &key_id))
         }
     }
 }
@@ -13966,6 +13972,7 @@ fn api_key_path(
 /// output prints it alone on standard output and the confirmation on standard
 /// error.
 fn print_api_key_secret(
+    product: Product,
     value: &Value,
     output: Output,
     verb: &str,
@@ -13973,7 +13980,7 @@ fn print_api_key_secret(
     let key_id = value
         .get("key_id")
         .and_then(Value::as_str);
-    print_issued(value, output, verb, "API key", key_id, Some("secret"), None)
+    print_issued(value, output, what_was_made(product, verb, "API key", key_id), Some("secret"), None)
 }
 
 fn print_api_keys(
@@ -14732,7 +14739,7 @@ mod identity_access_tests {
 
     #[test]
     fn a_gateway_user_delete_keeps_its_one_line() {
-        assert_eq!(user_delete_line("u-1", &Value::Null), "Deleted user 'u-1'");
+        assert_eq!(user_delete_line(Product::AgentGateway, "u-1", &Value::Null), "Deleted user 'u-1'");
     }
 
     #[test]
@@ -14806,8 +14813,11 @@ mod identity_access_tests {
 
     #[test]
     fn a_user_delete_names_what_happened_to_the_record() {
-        assert_eq!(user_delete_line("u-1", &json!({"outcome": "removed"})), "Deleted user 'u-1'");
-        assert_eq!(user_delete_line("u-1", &json!({"outcome": "kept"})), "Disabled user 'u-1'");
+        assert_eq!(
+            user_delete_line(Product::AgentGateway, "u-1", &json!({"outcome": "removed"})),
+            "Deleted user 'u-1'"
+        );
+        assert_eq!(user_delete_line(Product::AgentGateway, "u-1", &json!({"outcome": "kept"})), "Disabled user 'u-1'");
     }
 
     #[test]
@@ -15191,10 +15201,10 @@ mod identity_access_tests {
         let cli =
             Cli::try_parse_from(["fabric", "agent-gateway", "users", "delete", "u-1"]).expect("delete should parse");
         assert!(
-            delete_confirmation(&cli.agent_gateway().command).is_none(),
+            delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command).is_none(),
             "the line depends on the answer, so `user_delete_line` builds it"
         );
-        let confirmation = user_delete_line("u-1", &Value::Null);
+        let confirmation = user_delete_line(Product::AgentGateway, "u-1", &Value::Null);
 
         assert_eq!(outcome_line(Output::Table, &confirmation), Some("Deleted user 'u-1'"));
         assert_eq!(
@@ -15208,7 +15218,7 @@ mod identity_access_tests {
     fn deleting_a_jwt_strategy_confirms_rather_than_printing_null() {
         let cli = Cli::try_parse_from(["fabric", "agent-gateway", "jwt-verification-strategies", "delete", "s-1"])
             .expect("delete should parse");
-        let confirmation = delete_confirmation(&cli.agent_gateway().command)
+        let confirmation = delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command)
             .expect("a 204 with no body must not print the literal `null` in table mode");
 
         assert_eq!(outcome_line(Output::Table, &confirmation), Some("Deleted JWT verification strategy 's-1'"));
@@ -15240,7 +15250,11 @@ mod identity_access_tests {
             full.extend(arguments);
             let cli = Cli::try_parse_from(&full).expect("delete should parse");
 
-            assert_eq!(delete_confirmation(&cli.agent_gateway().command).as_deref(), Some(line), "{full:?}");
+            assert_eq!(
+                delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command).as_deref(),
+                Some(line),
+                "{full:?}"
+            );
         }
     }
 
@@ -15249,7 +15263,7 @@ mod identity_access_tests {
         let cli = Cli::try_parse_from(["fabric", "agent-gateway", "issuers", "delete", "i\u{1b}[31m-1"])
             .expect("delete should parse");
 
-        let line = delete_confirmation(&cli.agent_gateway().command).expect("a confirmation");
+        let line = delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command).expect("a confirmation");
 
         assert_eq!(line, "Deleted issuer 'i[31m-1'");
     }
@@ -15410,7 +15424,11 @@ mod identity_access_tests {
             full.extend(&arguments);
             let cli = Cli::try_parse_from(&full).expect("update should parse");
 
-            assert_eq!(update_confirmation(&cli.agent_gateway().command).as_deref(), Some(line), "{full:?}");
+            assert_eq!(
+                update_confirmation(Product::AgentGateway, &cli.agent_gateway().command).as_deref(),
+                Some(line),
+                "{full:?}"
+            );
         }
     }
 
@@ -15439,7 +15457,10 @@ mod identity_access_tests {
         let arguments = ["fabric", "agent-gateway", "api-keys", "delete", "atgk_1"];
         let cli = Cli::try_parse_from(arguments).expect("the command should parse");
 
-        assert!(delete_confirmation(&cli.agent_gateway().command).is_none(), "{arguments:?} prints its own line");
+        assert!(
+            delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command).is_none(),
+            "{arguments:?} prints its own line"
+        );
     }
 
     #[test]
@@ -15447,7 +15468,10 @@ mod identity_access_tests {
         let cli = Cli::try_parse_from(["fabric", "agent-gateway", "identities", "deactivate", "i-1"])
             .expect("deactivate should parse");
 
-        assert_eq!(delete_confirmation(&cli.agent_gateway().command).as_deref(), Some("Deactivated identity 'i-1'"));
+        assert_eq!(
+            delete_confirmation(Product::AgentGateway, &cli.agent_gateway().command).as_deref(),
+            Some("Deactivated identity 'i-1'")
+        );
     }
 
     #[test]
@@ -15496,7 +15520,7 @@ pub(crate) async fn run_access_tokens(
                 .request(Method::DELETE, &entity_path("/v1/access-tokens", &args.id), None)
                 .await?;
             print_json_or_else(&value, output, || {
-                println!("{}", confirmation_line("Revoked", "access token", &args.id))
+                println!("{}", product_confirmation_line(client.product(), "Revoked", "access token", &args.id))
             })?;
         }
         AccessTokenCommand::Rotate(args) => {
@@ -15516,7 +15540,13 @@ pub(crate) async fn run_access_tokens(
             let value = client
                 .request(Method::POST, &path, None)
                 .await?;
-            print_issued(&value, output, "Rotated", "access token", Some(&args.id), Some("token"), None)?;
+            print_issued(
+                &value,
+                output,
+                what_was_made(client.product(), "Rotated", "access token", Some(&args.id)),
+                Some("token"),
+                None,
+            )?;
         }
         AccessTokenCommand::Get { id } => {
             let value = client
@@ -15545,7 +15575,13 @@ pub(crate) async fn run_access_tokens(
                 .request(Method::POST, "/v1/access-tokens", Some(body))
                 .await
                 .map_err(|error| add_unknown_scope_hint_of(client.product(), error))?;
-            print_issued(&value, output, "Created", "access token", None, Some("token"), expiry)?;
+            print_issued(
+                &value,
+                output,
+                what_was_made(client.product(), "Created", "access token", None),
+                Some("token"),
+                expiry,
+            )?;
         }
         AccessTokenCommand::Scopes => {
             let permissions = client
@@ -19764,44 +19800,62 @@ fn shown_once_notice(kind: &str) -> String {
     format!("note: this is the only time the {kind} secret is shown, so store it securely now.")
 }
 
-/// Prints the answer to a create or a rotate, using `requested_id` when the
-/// command knows the id and else the one in the answer. When the answer
-/// carries a secret in `secret_field` (a token or key the user has to keep),
-/// table output puts that secret alone on standard output and the
-/// [`Issued`] block on standard error: the answer's `name`, else its
-/// `client_id`, which names an API key, the labelled id,
-/// the expiry (`expiry`, else the answer's `expires_at`), and where the
-/// secret went. A secret with control characters is refused, after the
-/// gateway made it, with an error that names it and its id. With no secret,
-/// table output is the confirmation line, `Created <kind> '<id>'`.
+/// What a create or rotate on `product`'s appliance made, with the `id` the
+/// command already knows, if any, for [`print_issued`].
+fn what_was_made<'a>(
+    product: Product,
+    verb: &'a str,
+    kind: &'a str,
+    id: Option<&'a str>,
+) -> Issued<'a> {
+    Issued {
+        product,
+        verb,
+        kind,
+        name: None,
+        id,
+    }
+}
+
+/// Prints the answer to a create or a rotate. `made` says what was made, on
+/// which appliance, and its id and name when the command knows them; else the
+/// answer's id, and its `name`, else its `client_id`, which names an API key.
+/// When the answer carries a secret in `secret_field` (a token or key the user
+/// has to keep), table output puts that secret alone on standard output and
+/// the [`Issued`] block on standard error: the name, the labelled id, the
+/// expiry (`expiry`, else the answer's `expires_at`), and where the secret
+/// went. A secret with control characters is refused, after the gateway made
+/// it, with an error that names it and its id. With no secret, table output is
+/// the confirmation line from [`product_confirmation_line`].
 /// `--output json` prints the answer as it is, with one note on standard
 /// error when it carries a secret, and an answer with neither an id nor a
 /// secret is printed as the shared printer would.
-fn print_issued(
-    value: &Value,
+fn print_issued<'a>(
+    value: &'a Value,
     output: Output,
-    verb: &str,
-    kind: &str,
-    requested_id: Option<&str>,
+    made: Issued<'a>,
     secret_field: Option<&str>,
     expiry: Option<Expiry>,
 ) -> Result<()> {
     let secret = secret_field
         .and_then(|field| value.get(field))
         .and_then(Value::as_str);
-    let id = requested_id.or_else(|| id_from_response(value));
+    let id = made
+        .id
+        .or_else(|| id_from_response(value));
     let issued = Issued {
-        verb,
-        kind,
-        name: ["name", "client_id"]
-            .iter()
-            .find_map(|field| {
-                value
-                    .get(*field)
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-            }),
+        name: made.name.or_else(|| {
+            ["name", "client_id"]
+                .iter()
+                .find_map(|field| {
+                    value
+                        .get(*field)
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                })
+        }),
         id,
+        ..made
     };
     if matches!(output, Output::Table)
         && secret.is_some_and(|secret| {
@@ -19812,7 +19866,7 @@ fn print_issued(
         })
     {
         let what = issued.described();
-        let remedy = if verb == "Created" {
+        let remedy = if issued.verb == "Created" {
             "Revoke it, or rotate it with --output json to get a new secret."
         } else {
             "Run the rotate command again with --output json to get a new secret."
@@ -19823,7 +19877,7 @@ fn print_issued(
         // The reminder goes to standard error, so it never touches the JSON a
         // script reads from standard output.
         if secret.is_some() {
-            eprintln!("{}", shown_once_notice(kind));
+            eprintln!("{}", shown_once_notice(issued.kind));
         }
         return print_value(value, output);
     }
@@ -19845,20 +19899,22 @@ fn print_issued(
         }
         println!("{secret}");
     } else if let Some(id) = id {
-        println!("{}", confirmation_line(verb, kind, id));
+        println!("{}", product_confirmation_line(issued.product, issued.verb, issued.kind, id));
     }
     Ok(())
 }
 
-/// Prints the answer to a shared create: [`print_issued`] for a resource kind
-/// that a create command was given, otherwise the shared printer.
+/// Prints the answer to a shared create on `product`'s appliance:
+/// [`print_issued`] for a resource kind that a create command was given,
+/// otherwise the shared printer.
 fn print_created_or_value(
+    product: Product,
     value: &Value,
     output: Output,
     created: Option<&str>,
 ) -> Result<()> {
     match created {
-        Some(kind) => print_issued(value, output, "Created", kind, None, None, None),
+        Some(kind) => print_issued(value, output, what_was_made(product, "Created", kind, None), None, None),
         None => print_value(value, output),
     }
 }
@@ -19951,18 +20007,22 @@ fn list_layout(command: &Command) -> Option<&'static Layout> {
     })
 }
 
-/// The line a delete prints in table mode, such as `Deleted issuer 'i-1'`.
-/// Most deletes answer with an empty body, which the shared printer would show
+/// The line a delete prints in table mode on `product`'s appliance, such as
+/// `Deleted issuer 'i-1'` on Agent Gateway and `Deleted issuer, id: 'i-1'` on
+/// Agent Stream (see [`product_confirmation_line`]). Most deletes answer with an empty body, which the shared printer would show
 /// as the word `null`, and a surface answers with a document nobody asked to
 /// read. `--output json` still prints whatever the appliance returned. Deletes
 /// that print their own line (certificates, secrets, grant revoke, token
 /// revoke, API keys, payments) are absent, and so is `users delete`, whose
 /// line depends on the answer and comes from [`user_delete_line`].
-fn delete_confirmation(command: &Command) -> Option<String> {
+fn delete_confirmation(
+    product: Product,
+    command: &Command,
+) -> Option<String> {
     let (kind, id) = match command {
         Command::Identities {
             command: IdentityCommand::Deactivate { id },
-        } => return Some(confirmation_line("Deactivated", "identity", id)),
+        } => return Some(product_confirmation_line(product, "Deactivated", "identity", id)),
         Command::Surfaces {
             command: SurfaceCommand::Delete { surface_id },
         } => ("surface", surface_id),
@@ -20007,14 +20067,16 @@ fn delete_confirmation(command: &Command) -> Option<String> {
         } => ("JWT verification strategy", id),
         _ => return None,
     };
-    Some(confirmation_line("Deleted", kind, id))
+    Some(product_confirmation_line(product, "Deleted", kind, id))
 }
 
 /// The line `users delete` prints in table mode. Agent Gateway answers with no
-/// body, and Agent Stream with `{"outcome": "removed"}`, both printed as
-/// `Deleted user '<id>'`; Agent Stream answers `{"outcome": "kept"}` when it
-/// kept the user's record, disabled, printed as `Disabled user '<id>'`.
+/// body, printed as `Deleted user '<id>'`. Agent Stream answers
+/// `{"outcome": "removed"}`, printed as `Deleted user, id: '<id>'`, or
+/// `{"outcome": "kept"}` when it kept the user's record, disabled, printed as
+/// `Disabled user, id: '<id>'`.
 fn user_delete_line(
+    product: Product,
     user_id: &str,
     answer: &Value,
 ) -> String {
@@ -20023,7 +20085,7 @@ fn user_delete_line(
     } else {
         "Deleted"
     };
-    confirmation_line(verb, "user", user_id)
+    product_confirmation_line(product, verb, "user", user_id)
 }
 
 /// Whether a `users delete` answer says the user's record was kept, disabled,
@@ -20048,17 +20110,6 @@ fn user_kept_note(
         "note: the user signs in through an identity provider, so Agent Stream keeps their record, disabled, and \
          refuses their sign-ins through that provider",
     )
-}
-
-/// The one line every delete, revoke, create or update prints in table mode,
-/// such as `Deleted issuer 'i-1'`. The id may be what the user typed, so it is
-/// cleaned with [`tables::flatten`] and never cut.
-pub(crate) fn confirmation_line(
-    verb: &str,
-    kind: &str,
-    id: &str,
-) -> String {
-    format!("{verb} {kind} '{}'", tables::flatten(id))
 }
 
 /// The kind a shared create command makes, named as the delete lines name it.
@@ -20119,12 +20170,16 @@ fn create_kind(command: &Command) -> Option<&'static str> {
     })
 }
 
-/// The line an update prints in table mode, such as `Updated issuer 'i-1'`,
-/// with the id the user passed, which for a surface is already the resolved id.
+/// The line an update prints in table mode on `product`'s appliance, such as
+/// `Updated issuer 'i-1'` on Agent Gateway and `Updated issuer, id: 'i-1'` on
+/// Agent Stream, with the id the user passed, which for a surface is already the resolved id.
 /// Certificate and secret updates print their own line from the resolved id.
 /// `--output json` still prints what the gateway returned. A surface dry run
 /// never gets here, since it prints its own result.
-fn update_confirmation(command: &Command) -> Option<String> {
+fn update_confirmation(
+    product: Product,
+    command: &Command,
+) -> Option<String> {
     let (kind, id) = match command {
         Command::Users {
             command: UserCommand::Update { user_id, .. },
@@ -20188,7 +20243,7 @@ fn update_confirmation(command: &Command) -> Option<String> {
         } => ("surface", surface_id),
         _ => return None,
     };
-    Some(confirmation_line("Updated", kind, id))
+    Some(product_confirmation_line(product, "Updated", kind, id))
 }
 
 #[cfg(test)]

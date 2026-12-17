@@ -22,9 +22,10 @@ use crate::{
         sanitize_for_terminal, sanitize_whole,
     },
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_path, print_list, print_outcome,
-        read_json, read_target, refuse_without_terminal, target_on_host, unix_now,
+        AtTheTerminal, Output, Prompter, ask_first, entity_path, print_list, print_outcome, read_json, read_target,
+        refuse_without_terminal, target_on_host, unix_now,
     },
+    confirmation::stream_confirmation_line,
     rfc3339::rfc3339_utc,
     surface_patch,
     surface_validate::{self, Change},
@@ -704,7 +705,7 @@ async fn run_with(
             let answer = client
                 .request(Method::DELETE, &path, None)
                 .await?;
-            print_outcome(&answer, output, &confirmation_line("Deleted", "surface", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Deleted", "surface", &id))
         }
         SurfaceCommand::Features { id: None } => {
             println!("{}", features::catalog(output)?);
@@ -837,7 +838,7 @@ async fn create(
         .request(Method::POST, SURFACES_PATH, Some(body))
         .await?;
     match output {
-        Output::Table => println!("{}", confirmation_line("Created", "surface", &id)),
+        Output::Table => println!("{}", stream_confirmation_line("Created", "surface", &id)),
         Output::Json => println!("{}", pretty_json_for_terminal(&created)?),
     }
     Ok(())
@@ -1028,7 +1029,7 @@ async fn update(
     )
     .await
     .map(|printed| match printed {
-        Some(_) if changes_shown => Some(confirmation_line("Updated", "surface", &id)),
+        Some(_) if changes_shown => Some(stream_confirmation_line("Updated", "surface", &id)),
         printed => printed,
     })
 }
@@ -1111,7 +1112,7 @@ async fn save(
         Output::Table => {
             let mut lines = vec!["Changes:".to_owned()];
             lines.extend(change_lines(&changes));
-            lines.push(confirmation_line("Updated", "surface", id));
+            lines.push(stream_confirmation_line("Updated", "surface", id));
             Ok(Some(lines.join("\n")))
         }
         Output::Json => {
@@ -2128,7 +2129,7 @@ mod tests {
             .await
             .expect("surfaces update");
 
-        assert_eq!(printed.as_deref(), Some("Changes:\n  name: \"Sales\" -> \"Renamed\"\nUpdated surface 's-1'"));
+        assert_eq!(printed.as_deref(), Some("Changes:\n  name: \"Sales\" -> \"Renamed\"\nUpdated surface, id: 's-1'"));
         assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
         let sent = sent_json(&requests, 2);
         let mut expected: Value = serde_json::from_str(STORED).unwrap();

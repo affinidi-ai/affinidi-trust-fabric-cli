@@ -577,7 +577,7 @@ fn with_output_json_an_agent_stream_error_prints_as_one_json_object() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
+fn secrets_update_and_delete_label_the_id() {
     let (host, _) = agent_stream_stand_in(vec![
         ("PUT /api/v1/secrets/s-1", "200 OK", STORED_SECRET),
         ("DELETE /api/v1/secrets/s-1", "204 No Content", ""),
@@ -587,8 +587,8 @@ fn secrets_update_and_delete_print_the_same_lines_as_on_agent_gateway() {
     let update = fabric_on_stream(&host, &["secrets", "update", "stripe-live", "--file", "-"], r#"{"tags":["a"]}"#);
     let delete = fabric_on_stream(&host, &["secrets", "delete", "stripe-live", "--yes"], "");
 
-    assert_eq!(stdout(&update), "Updated secret 's-1'\n", "{}", stderr(&update));
-    assert_eq!(stdout(&delete), "Deleted secret 's-1'\n", "{}", stderr(&delete));
+    assert_eq!(stdout(&update), "Updated secret, id: 's-1'\n", "{}", stderr(&update));
+    assert_eq!(stdout(&delete), "Deleted secret, id: 's-1'\n", "{}", stderr(&delete));
 }
 
 #[cfg(feature = "agent-stream")]
@@ -603,9 +603,9 @@ fn users_delete_says_whether_agent_stream_removed_or_kept_the_user() {
     let kept = fabric_on_stream(&host, &["users", "delete", "u-kept", "--yes"], "");
     let kept_json = fabric_on_stream(&host, &["--output", "json", "users", "delete", "u-kept", "--yes"], "");
 
-    assert_eq!(stdout(&removed), "Deleted user 'u-removed'\n", "{}", stderr(&removed));
+    assert_eq!(stdout(&removed), "Deleted user, id: 'u-removed'\n", "{}", stderr(&removed));
     assert!(!stderr(&removed).contains("identity provider"), "{}", stderr(&removed));
-    assert_eq!(stdout(&kept), "Disabled user 'u-kept'\n", "{}", stderr(&kept));
+    assert_eq!(stdout(&kept), "Disabled user, id: 'u-kept'\n", "{}", stderr(&kept));
     assert!(
         stderr(&kept).contains(
             "note: the user signs in through an identity provider, so Agent Stream keeps their record, disabled, \
@@ -671,7 +671,7 @@ fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() 
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_shown_once\n");
-    assert!(stderr(&output).contains("Created API key 'billing'\n  id: ak_1\n"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Created API key, name: 'billing'\n  id: 'ak_1'\n"), "{}", stderr(&output));
     assert_eq!(
         sent_body(&requests, "POST /api/v1/api-keys/pipe-1"),
         serde_json::json!({"client_id": "billing", "labels": {"team": "ops"}})
@@ -680,7 +680,7 @@ fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() 
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn policies_create_and_delete_print_the_agent_gateway_lines() {
+fn policies_create_and_delete_label_the_id() {
     let (host, _) = agent_stream_stand_in(vec![
         ("POST /api/v1/policy-definitions", "201 Created", r#"{"id":"block-pii"}"#),
         ("DELETE /api/v1/policy-definitions/block-pii", "204 No Content", ""),
@@ -710,8 +710,8 @@ fn policies_create_and_delete_print_the_agent_gateway_lines() {
     );
     let delete = fabric_on_stream(&host, &["policies", "delete", "block-pii", "--yes"], "");
 
-    assert_eq!(stdout(&create), "Created policy 'block-pii'\n", "{}", stderr(&create));
-    assert_eq!(stdout(&delete), "Deleted policy 'block-pii'\n", "{}", stderr(&delete));
+    assert_eq!(stdout(&create), "Created policy, id: 'block-pii'\n", "{}", stderr(&create));
+    assert_eq!(stdout(&delete), "Deleted policy, id: 'block-pii'\n", "{}", stderr(&delete));
 }
 
 /// What `secrets get --reveal` prints on standard error when Agent Stream
@@ -751,7 +751,7 @@ fn api_keys_rotate_prints_the_new_secret_alone_and_names_the_new_key() {
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ask_new_secret\n");
-    assert!(stderr(&output).contains("Rotated API key 'billing'\n  id: ak_2\n"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("Rotated API key, name: 'billing'\n  id: 'ak_2'\n"), "{}", stderr(&output));
     assert!(!stderr(&output).contains("ask_new_secret"), "{}", stderr(&output));
 }
 
@@ -770,8 +770,8 @@ fn api_keys_revoke_sends_the_actor_and_revoke_and_delete_print_one_line_each() {
     );
     let delete = fabric_on_stream(&host, &["api-keys", "delete", "ak_1", "--agent-id", "pipe-1", "--yes"], "");
 
-    assert_eq!(stdout(&revoke), "Revoked API key 'ak_1'\n", "{}", stderr(&revoke));
-    assert_eq!(stdout(&delete), "Deleted API key 'ak_1'\n", "{}", stderr(&delete));
+    assert_eq!(stdout(&revoke), "Revoked API key, id: 'ak_1'\n", "{}", stderr(&revoke));
+    assert_eq!(stdout(&delete), "Deleted API key, id: 'ak_1'\n", "{}", stderr(&delete));
     assert_eq!(
         sent_body(&requests, "POST /api/v1/api-keys/pipe-1/ak_1/revoke"),
         serde_json::json!({"actor": "ops-team"})
@@ -1047,7 +1047,7 @@ fn users_update_and_delete_of_the_reserved_integrations_route_with_a_typed_host_
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn identities_create_update_and_deactivate_print_the_agent_gateway_lines() {
+fn identities_create_update_and_deactivate_label_the_id() {
     let identity = r#"{"id":"i-1","did":"did:webvh:x:agents/a","version":1,"active":true}"#;
     let deactivated = r#"{"message":"Identity deactivated","id":"i-1","version_id":"2-QmHash","deactivated_at":"2026-11-01T00:00:00Z"}"#;
     let (host, _) = agent_stream_stand_in(vec![
@@ -1066,9 +1066,9 @@ fn identities_create_update_and_deactivate_print_the_agent_gateway_lines() {
     let deactivate_json =
         fabric_on_stream(&host, &["--output", "json", "identities", "deactivate", "i-1", "--yes"], "");
 
-    assert_eq!(stdout(&create), "Created identity 'i-1'\n", "{}", stderr(&create));
-    assert_eq!(stdout(&update), "Updated identity 'i-1'\n", "{}", stderr(&update));
-    assert_eq!(stdout(&deactivate), "Deactivated identity 'i-1'\n", "{}", stderr(&deactivate));
+    assert_eq!(stdout(&create), "Created identity, id: 'i-1'\n", "{}", stderr(&create));
+    assert_eq!(stdout(&update), "Updated identity, id: 'i-1'\n", "{}", stderr(&update));
+    assert_eq!(stdout(&deactivate), "Deactivated identity, id: 'i-1'\n", "{}", stderr(&deactivate));
     let printed: serde_json::Value = serde_json::from_str(&stdout(&deactivate_json)).expect("JSON");
     let sent: serde_json::Value = serde_json::from_str(deactivated).expect("JSON");
     assert_eq!(printed, sent);
@@ -1454,7 +1454,7 @@ fn connections_connection_points_and_mediators_lists_print_the_agent_gateway_tab
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn connections_connection_points_and_mediators_print_the_agent_gateway_lines() {
+fn connections_connection_points_and_mediators_label_the_id() {
     let (host, _) = agent_stream_stand_in(vec![
         ("POST /api/v1/gateways", "200 OK", r#"{"id":"g-1","name":"Partner"}"#),
         ("PUT /api/v1/gateways/g-1", "200 OK", r#"{"id":"g-1","name":"Partner"}"#),
@@ -1468,14 +1468,14 @@ fn connections_connection_points_and_mediators_print_the_agent_gateway_lines() {
     let run = |args: &[&str]| fabric_on_stream(&host, args, r#"{"name":"x"}"#);
 
     for (args, line) in [
-        (&["connections", "create", "--file", "-"][..], "Created connection 'g-1'\n"),
-        (&["connections", "update", "g-1", "--file", "-"], "Updated connection 'g-1'\n"),
-        (&["connections", "delete", "g-1", "--yes"], "Deleted connection 'g-1'\n"),
-        (&["connection-points", "update", "cp-1", "--file", "-"], "Updated connection point 'cp-1'\n"),
-        (&["connection-points", "delete", "cp-1", "--yes"], "Deleted connection point 'cp-1'\n"),
-        (&["mediators", "create", "--file", "-"], "Created mediator 'm-1'\n"),
-        (&["mediators", "update", "m-1", "--file", "-"], "Updated mediator 'm-1'\n"),
-        (&["mediators", "delete", "m-1", "--yes"], "Deleted mediator 'm-1'\n"),
+        (&["connections", "create", "--file", "-"][..], "Created connection, id: 'g-1'\n"),
+        (&["connections", "update", "g-1", "--file", "-"], "Updated connection, id: 'g-1'\n"),
+        (&["connections", "delete", "g-1", "--yes"], "Deleted connection, id: 'g-1'\n"),
+        (&["connection-points", "update", "cp-1", "--file", "-"], "Updated connection point, id: 'cp-1'\n"),
+        (&["connection-points", "delete", "cp-1", "--yes"], "Deleted connection point, id: 'cp-1'\n"),
+        (&["mediators", "create", "--file", "-"], "Created mediator, id: 'm-1'\n"),
+        (&["mediators", "update", "m-1", "--file", "-"], "Updated mediator, id: 'm-1'\n"),
+        (&["mediators", "delete", "m-1", "--yes"], "Deleted mediator, id: 'm-1'\n"),
     ] {
         let output = run(args);
 
@@ -1502,7 +1502,7 @@ fn connection_points_create_prints_only_the_id_in_a_table_and_the_answer_in_json
     let json = fabric_on_stream(&host, &["--output", "json", "connection-points", "create", "--file", "-"], &document);
 
     assert!(table.status.success(), "{}", stderr(&table));
-    assert_eq!(stdout(&table), "Created connection point 'cp-1'\n");
+    assert_eq!(stdout(&table), "Created connection point, id: 'cp-1'\n");
     assert!(!stderr(&table).contains(INVITATION_SECRET), "{}", stderr(&table));
     let printed: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("JSON");
     assert_eq!(printed["connection_point"]["secret"], INVITATION_SECRET);
@@ -1604,7 +1604,7 @@ fn certificates_credential_providers_jwt_strategies_and_grants_print_the_agent_g
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn certificates_credential_providers_jwt_strategies_and_grants_print_the_agent_gateway_lines() {
+fn certificates_credential_providers_jwt_strategies_and_grants_label_the_id() {
     let certificate = r#"{"id":"cert-1","name":"Edge","certificate_pem":"-----BEGIN CERTIFICATE-----"}"#;
     let (host, _) = agent_stream_stand_in(vec![
         ("POST /api/v1/certificates", "201 Created", certificate),
@@ -1623,16 +1623,19 @@ fn certificates_credential_providers_jwt_strategies_and_grants_print_the_agent_g
     let run = |args: &[&str]| fabric_on_stream(&host, args, r#"{"name":"x"}"#);
 
     for (args, line) in [
-        (&["certificates", "create", "--file", "-"][..], "Created certificate 'cert-1'\n"),
-        (&["certificates", "update", "Edge", "--file", "-"], "Updated certificate 'cert-1'\n"),
-        (&["certificates", "delete", "Edge", "--yes"], "Deleted certificate 'cert-1'\n"),
-        (&["credential-providers", "create", "--file", "-"], "Created credential provider 'cp-1'\n"),
-        (&["credential-providers", "update", "cp-1", "--file", "-"], "Updated credential provider 'cp-1'\n"),
-        (&["credential-providers", "delete", "cp-1", "--yes"], "Deleted credential provider 'cp-1'\n"),
-        (&["jwt-verification-strategies", "create", "--file", "-"], "Created JWT verification strategy 'j-1'\n"),
-        (&["jwt-verification-strategies", "update", "j-1", "--file", "-"], "Updated JWT verification strategy 'j-1'\n"),
-        (&["jwt-verification-strategies", "delete", "j-1", "--yes"], "Deleted JWT verification strategy 'j-1'\n"),
-        (&["delegation-vault", "revoke", "g-1", "--yes"], "Revoked grant 'g-1'\n"),
+        (&["certificates", "create", "--file", "-"][..], "Created certificate, id: 'cert-1'\n"),
+        (&["certificates", "update", "Edge", "--file", "-"], "Updated certificate, id: 'cert-1'\n"),
+        (&["certificates", "delete", "Edge", "--yes"], "Deleted certificate, id: 'cert-1'\n"),
+        (&["credential-providers", "create", "--file", "-"], "Created credential provider, id: 'cp-1'\n"),
+        (&["credential-providers", "update", "cp-1", "--file", "-"], "Updated credential provider, id: 'cp-1'\n"),
+        (&["credential-providers", "delete", "cp-1", "--yes"], "Deleted credential provider, id: 'cp-1'\n"),
+        (&["jwt-verification-strategies", "create", "--file", "-"], "Created JWT verification strategy, id: 'j-1'\n"),
+        (
+            &["jwt-verification-strategies", "update", "j-1", "--file", "-"],
+            "Updated JWT verification strategy, id: 'j-1'\n",
+        ),
+        (&["jwt-verification-strategies", "delete", "j-1", "--yes"], "Deleted JWT verification strategy, id: 'j-1'\n"),
+        (&["delegation-vault", "revoke", "g-1", "--yes"], "Revoked grant, id: 'g-1'\n"),
         (&["delegation-vault", "revoke-user", "3f9a0c", "--yes"], "Revoked 2 grants for user '3f9a0c'\n"),
     ] {
         let output = run(args);
@@ -1761,7 +1764,7 @@ const INTEGRATION_WITH_CREDENTIALS: &str = r#"{"id":"in-1","name":"mailer","desc
 
 #[cfg(feature = "agent-stream")]
 #[test]
-fn integrations_print_the_agent_gateway_table_and_lines() {
+fn integrations_print_the_agent_gateway_table_and_labelled_id_lines() {
     let (host, requests) = agent_stream_stand_in(vec![
         ("POST /api/v1/integrations", "201 Created", r#"{"id":"in-1","name":"mailer"}"#),
         ("PUT /api/v1/integrations/in-1", "200 OK", r#"{"id":"in-1","name":"mailer"}"#),
@@ -1783,9 +1786,9 @@ fn integrations_print_the_agent_gateway_table_and_lines() {
         stderr(&list)
     );
     for (args, line) in [
-        (&["integrations", "create", "--file", "-"][..], "Created integration 'in-1'\n"),
-        (&["integrations", "update", "in-1", "--file", "-"], "Updated integration 'in-1'\n"),
-        (&["integrations", "delete", "in-1", "--yes"], "Deleted integration 'in-1'\n"),
+        (&["integrations", "create", "--file", "-"][..], "Created integration, id: 'in-1'\n"),
+        (&["integrations", "update", "in-1", "--file", "-"], "Updated integration, id: 'in-1'\n"),
+        (&["integrations", "delete", "in-1", "--yes"], "Deleted integration, id: 'in-1'\n"),
     ] {
         let output = fabric_on_stream(&host, args, INTEGRATION_DOCUMENT);
 
@@ -2697,7 +2700,7 @@ fn surfaces_add_feature_reads_the_surface_twice_saves_it_and_lists_the_change() 
     );
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "Changes:\n  rate_limit.enabled: false -> true\nUpdated surface 's-1'\n");
+    assert_eq!(stdout(&output), "Changes:\n  rate_limit.enabled: false -> true\nUpdated surface, id: 's-1'\n");
     assert_eq!(
         requests,
         [
@@ -2826,7 +2829,7 @@ fn providers_connect_lists_the_changed_provider_fields_and_saves_the_surface() {
     assert!(text.contains("pipe_type.provider.provider_type: \"anthropic\" -> \"openai\""), "{text}");
     assert!(text.contains("pipe_type.provider.model: \"claude-x\" -> \"gpt-4o-mini\""), "{text}");
     assert!(text.contains("pipe_type.provider.api_key_secret: \"anthropic-key\" -> \"openai-key\""), "{text}");
-    assert!(text.contains("Updated surface 's-1'"), "{text}");
+    assert!(text.contains("Updated surface, id: 's-1'"), "{text}");
     let sent = sent_body(&requests, "PUT /api/v1/pipes/s-1");
     assert_eq!(
         sent["pipe_type"]["provider"],
@@ -3145,4 +3148,76 @@ fn surfaces_list_type_llm_shows_each_id_and_notes_an_unreadable_last_used() {
     assert!(lines[2].starts_with("s-2") && lines[2].contains("/b"), "{table}");
     assert!(!table.contains("Cursor"), "only llm surfaces: {table}");
     assert!(errors.contains("note: LAST USED shows -"), "{errors}");
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn every_agent_stream_group_labels_the_id_in_its_confirmation() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("POST /api/v1/secrets/new", "201 Created", r#"{"id":"s-1","secret_id":"d2-gemini","name":"Gemini"}"#),
+        ("DELETE /api/v1/access-tokens/asat_1", "204 No Content", ""),
+        ("POST /api/v1/teams", "201 Created", r#"{"id":"t-1","name":"Research"}"#),
+        ("GET /api/v1/teams/t-1", "200 OK", r#"{"id":"t-1","name":"Research"}"#),
+        ("DELETE /api/v1/teams/t-1", "204 No Content", ""),
+        ("GET /api/v1/members", "200 OK", "[]"),
+        ("POST /api/v1/members", "201 Created", r#"{"id":"mb-1","name":"Ada"}"#),
+        ("GET /api/v1/members/mb-1", "200 OK", r#"{"id":"mb-1","name":"Ada"}"#),
+        ("DELETE /api/v1/members/mb-1", "204 No Content", ""),
+        ("POST /api/v1/prompts", "201 Created", r#"{"id":"greeter","name":"Greeter"}"#),
+        ("GET /api/v1/prompts/greeter", "200 OK", r#"{"id":"greeter","name":"Greeter"}"#),
+        ("DELETE /api/v1/prompts/greeter", "204 No Content", ""),
+        ("POST /api/v1/pipes", "201 Created", r#"{"id":"p-1","name":"Sales"}"#),
+        ("GET /api/v1/pipes", "200 OK", r#"[{"id":"p-1","name":"Sales"}]"#),
+        ("GET /api/v1/pipes/p-1", "200 OK", r#"{"id":"p-1","name":"Sales"}"#),
+        ("DELETE /api/v1/pipes/p-1", "204 No Content", ""),
+        ("POST /api/v1/teams/t-1/members", "200 OK", r#"{"id":"t-1","members":["mb-1"]}"#),
+        ("GET /api/v1/llm-providers", "200 OK", r#"{"providers":[]}"#),
+        (
+            "GET /api/v1/llm-providers/custom",
+            "200 OK",
+            r#"{"raw":"{\"providers\":[{\"enum_value\":\"acme\",\"name\":\"Acme\"}]}","providers":[]}"#,
+        ),
+        ("PUT /api/v1/llm-providers/custom", "200 OK", r#"{"raw":"{\"providers\":[]}","providers":[]}"#),
+    ]);
+    let run = |args: &[&str], stdin: &str| fabric_on_stream(&host, args, stdin);
+
+    for (args, stdin, line) in [
+        (
+            &["secrets", "create", "--file", "-"][..],
+            r#"{"secret_id":"d2-gemini","name":"Gemini","value":"v"}"#,
+            "Created secret, id: 's-1'\n",
+        ),
+        (&["tokens", "revoke", "asat_1", "--yes"], "", "Revoked access token, id: 'asat_1'\n"),
+        (&["teams", "create", "--file", "-"], r#"{"name":"Research"}"#, "Created team, id: 't-1'\n"),
+        (&["teams", "delete", "t-1", "--yes"], "", "Deleted team, id: 't-1'\n"),
+        (
+            &["members", "create", "--file", "-"],
+            r#"{"name":"Ada","identifiers":[{"kind":"email","email":"ada@example.com"}]}"#,
+            "Created member, id: 'mb-1'\n",
+        ),
+        (&["members", "delete", "mb-1", "--yes"], "", "Deleted member, id: 'mb-1'\n"),
+        (
+            &["prompts", "create", "--file", "-"],
+            r#"{"id":"greeter","name":"Greeter","default_version":1,"versions":[{"version":1,"messages":[{"role":"user","content":"Hi"}]}]}"#,
+            "Created prompt template, id: 'greeter'\n",
+        ),
+        (&["prompts", "delete", "greeter", "--yes"], "", "Deleted prompt template, id: 'greeter'\n"),
+        (
+            &["surfaces", "create", "--file", "-"],
+            r#"{"id":"p-1","name":"Sales","pipe_type":{"type":"webhook","endpoint":"https://hooks.example/in"}}"#,
+            "Created surface, id: 'p-1'\n",
+        ),
+        (&["surfaces", "delete", "p-1", "--yes"], "", "Deleted surface, id: 'p-1'\n"),
+        (
+            &["teams", "add-member", "t-1", "mb-1"],
+            "",
+            "Changes:\n  members: (absent) -> [\"mb-1\"]\nAdded member, id: 'mb-1', to team, id: 't-1'\n",
+        ),
+        (&["providers", "delete", "acme", "--yes"], "", "Deleted custom provider, id: 'acme'\n"),
+    ] {
+        let output = run(args, stdin);
+
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), line, "{args:?}: {}", stderr(&output));
+    }
 }

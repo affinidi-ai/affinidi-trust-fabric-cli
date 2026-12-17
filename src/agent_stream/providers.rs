@@ -29,9 +29,9 @@ use super::{
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole},
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, entity_path, print_list, read_json,
-        refuse_without_terminal,
+        AtTheTerminal, Output, Prompter, ask_first, entity_path, print_list, read_json, refuse_without_terminal,
     },
+    confirmation::stream_confirmation_line,
     surface_patch,
     surface_validate::{self, Change},
     tables::{self, Scope},
@@ -882,7 +882,7 @@ async fn create(
     let new = provider.clone();
     let answer = edit_custom(client, &id, &catalog.custom, |providers| providers.push(new)).await?;
     match output {
-        Output::Table => println!("{}", confirmation_line("Created", "custom provider", &id)),
+        Output::Table => println!("{}", stream_confirmation_line("Created", "custom provider", &id)),
         Output::Json => println!("{}", pretty_json_for_terminal(&saved_custom_provider(&answer, &id)?)?),
     }
     Ok(())
@@ -1257,7 +1257,7 @@ async fn save(
         Output::Table => {
             let mut lines = vec!["Changes:".to_owned()];
             lines.extend(change_lines(&changes));
-            lines.push(confirmation_line("Updated", &format!("{} provider", found.source.label()), &id));
+            lines.push(stream_confirmation_line("Updated", &format!("{} provider", found.source.label()), &id));
             println!("{}", lines.join("\n"));
         }
         Output::Json => {
@@ -1464,7 +1464,7 @@ async fn delete(
     };
     match output {
         Output::Table => {
-            println!("{}", confirmation_line("Deleted", &format!("{} provider", found.source.label()), id))
+            println!("{}", stream_confirmation_line("Deleted", &format!("{} provider", found.source.label()), id))
         }
         Output::Json => println!("{}", pretty_json_for_terminal(&answer)?),
     }

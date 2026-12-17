@@ -220,7 +220,7 @@ The document carries `name`, `description`, `type`, `configuration`, `content`, 
 > [!WARNING]
 > **Agent Stream does not check names, so a second create makes a copy.** When a create's answer was lost, check `integrations list` before running it again.
 
-Table output prints `Created integration '<id>'`. An `audit` integration needs the `audit.view` permission and can't carry a `tenant_id`.
+Table output prints `Created integration, id: '<id>'`. An `audit` integration needs the `audit.view` permission and can't carry a `tenant_id`.
 
 ### Change an integration
 

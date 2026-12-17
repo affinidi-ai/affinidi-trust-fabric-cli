@@ -58,7 +58,7 @@ fabric agent-stream surfaces create --name "Sales hook" \
 ```
 
 ```text
-Created surface 's-1a2b3c4d5e6f'
+Created surface, id: 's-1a2b3c4d5e6f'
 ```
 
 `api_key_secret` names the `secret_id` of a secret that already exists, here one made with `fabric agent-stream secrets create --secret-id openai-key`. Agent Stream refuses a surface whose secret it can't find, with `Secret reference is not accessible`. See [Secrets and credentials](SECRETS_AND_CREDENTIALS.md).
@@ -109,7 +109,7 @@ fabric agent-stream surfaces update s-1a2b3c4d5e6f --set rate_limit.requests_per
 Changes:
   rate_limit.requests_per_minute: 60 -> 120
 Save these changes to surface 'Sales hook' (s-1a2b3c4d5e6f)? [y/N] y
-Updated surface 's-1a2b3c4d5e6f'
+Updated surface, id: 's-1a2b3c4d5e6f'
 ```
 
 | Flag | Meaning |

@@ -192,7 +192,7 @@ mod tests {
             .expect("a confirmed update");
 
         assert_eq!(prompter.questions, [RENAME_QUESTION]);
-        assert_eq!(printed.as_deref(), Some("Updated surface 's-1'"));
+        assert_eq!(printed.as_deref(), Some("Updated surface, id: 's-1'"));
         assert_eq!(past_lookup(&requests), [GET_LINE, GET_LINE, PUT_LINE]);
     }
 

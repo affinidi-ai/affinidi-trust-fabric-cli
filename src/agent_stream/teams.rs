@@ -19,9 +19,10 @@ use crate::{
         GatewayClient, pretty_json_for_terminal, response_status, sanitize_for_terminal, sanitize_whole, status_error,
     },
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, entity_path, print_list,
-        print_outcome, read_json, refuse_without_terminal,
+        AtTheTerminal, Output, Prompter, ask_first, describe_target, entity_path, print_list, print_outcome, read_json,
+        refuse_without_terminal,
     },
+    confirmation::stream_confirmation_line,
     surface_validate::Change,
     tables::{self, Scope, format_rows},
 };
@@ -505,7 +506,7 @@ async fn run_with(
                     })
                 })?;
             let id = text_field(&answer, "id").to_owned();
-            print_outcome(&answer, output, &confirmation_line("Created", "team", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Created", "team", &id))
         }
         TeamCommand::Update(args) => {
             let before = TEAMS
@@ -541,7 +542,7 @@ async fn run_with(
             let answer = client
                 .request(Method::DELETE, &path, None)
                 .await?;
-            print_outcome(&answer, output, &confirmation_line("Deleted", "team", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Deleted", "team", &id))
         }
         TeamCommand::AddMember(args) => change_member(&client, args, Membership::Add, output).await,
         TeamCommand::RemoveMember(args) => change_member(&client, args, Membership::Remove, output).await,
@@ -959,8 +960,8 @@ async fn change_member(
         ),
     };
     let confirmation = format!(
-        "{} {preposition} team '{}'",
-        confirmation_line(verb, "member", &member_id),
+        "{}, {preposition} team, id: '{}'",
+        stream_confirmation_line(verb, "member", &member_id),
         sanitize_for_terminal(&args.team)
     );
     match output {
@@ -1926,7 +1927,10 @@ mod tests {
         let saved = set_limits_text(&client, &set_limits_args(None, vec![TeamLimit::Budget], false), Output::Table)
             .await
             .unwrap();
-        assert_eq!(saved, Some(format!("Changes:\n  monthly_budget_usd: 100.0 -> (absent)\nUpdated team '{TEAM_ID}'")));
+        assert_eq!(
+            saved,
+            Some(format!("Changes:\n  monthly_budget_usd: 100.0 -> (absent)\nUpdated team, id: '{TEAM_ID}'"))
+        );
     }
 
     #[tokio::test]

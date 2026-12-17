@@ -1183,7 +1183,7 @@ mod tests {
             printed.as_deref(),
             Some(
                 "Changes:\n  rate_limit.requests_per_minute: 60 -> 120\n  rate_limit.tokens_per_minute: 5000 -> \
-                 (absent)\nUpdated surface 's-1'"
+                 (absent)\nUpdated surface, id: 's-1'"
             )
         );
     }

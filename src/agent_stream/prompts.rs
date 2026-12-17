@@ -22,9 +22,10 @@ use super::records::{self, Kind, Retry, Status, check_fields, known_names, liste
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_multiline, sanitize_whole},
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, print_list, print_outcome,
-        read_json, refuse_without_terminal,
+        AtTheTerminal, Output, Prompter, ask_first, describe_target, print_list, print_outcome, read_json,
+        refuse_without_terminal,
     },
+    confirmation::stream_confirmation_line,
     surface_validate,
     tables::{self, Scope},
 };
@@ -473,7 +474,7 @@ async fn run_with(
                 .request(Method::POST, PROMPTS.path, Some(template))
                 .await
                 .map_err(|error| records::unanswered_write(error, || records::lost_save_advice(PROMPTS, &id)))?;
-            print_outcome(&answer, output, &confirmation_line("Created", "prompt template", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Created", "prompt template", &id))
         }
         PromptCommand::Update(args) => {
             let before = PROMPTS
@@ -494,7 +495,7 @@ async fn run_with(
             let answer = client
                 .request(Method::DELETE, &path, None)
                 .await?;
-            print_outcome(&answer, output, &confirmation_line("Deleted", "prompt template", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Deleted", "prompt template", &id))
         }
         PromptCommand::AddVersion(args) => {
             let version = new_version(&args)?;

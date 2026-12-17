@@ -4,6 +4,7 @@ mod browser_login;
 mod client;
 mod commands;
 mod config;
+mod confirmation;
 mod credentials;
 mod error_output;
 mod expiry;

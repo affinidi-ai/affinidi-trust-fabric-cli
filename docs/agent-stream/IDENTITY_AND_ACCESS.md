@@ -61,10 +61,10 @@ The command asks first. The user's access tokens are revoked, and their active s
 
 | The user signs in with | What Agent Stream does | Table output | `--output json` `outcome` |
 | --- | --- | --- | --- |
-| A passkey or a session login | Removes the user | `Deleted user '<id>'` | `removed` |
-| An OpenID or SAML provider | Keeps the record, disabled, and refuses their sign-ins through that provider | `Disabled user '<id>'` | `kept` |
+| A passkey or a session login | Removes the user | `Deleted user, id: '<id>'` | `removed` |
+| An OpenID or SAML provider | Keeps the record, disabled, and refuses their sign-ins through that provider | `Disabled user, id: '<id>'` | `kept` |
 
-The outcome needs Agent Stream after v1.0.2. On v1.0.2 and earlier, Agent Stream sends no outcome, so table output always reads `Deleted user '<id>'`, even for a user whose record it kept, and `--output json` prints `null`.
+The outcome needs Agent Stream after v1.0.2. On v1.0.2 and earlier, Agent Stream sends no outcome, so table output always reads `Deleted user, id: '<id>'`, even for a user whose record it kept, and `--output json` prints `null`.
 
 Agent Stream refuses to delete an administrator or your own account, with `Cannot delete own account` for the second.
 
@@ -141,7 +141,7 @@ KEY=$(fabric agent-stream api-keys create <surface-id> --client-id billing --lab
 fabric agent-stream api-keys create <surface-id> --file api-key.json
 ```
 
-The secret is printed once, alone on standard output, so `$(...)` captures only the secret. A result block goes to standard error: `Created API key '<client-id>'`, then `  id: <key-id>`, `  expires:` when the answer gives one, and `  secret:` (see [Capture a new ID or secret](../SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)). `--output json` prints the whole answer, secret included, and one `note:` about the secret on standard error. Agent Stream keeps only a hash of the secret.
+The secret is printed once, alone on standard output, so `$(...)` captures only the secret. A result block goes to standard error: `Created API key, name: '<client-id>'`, then `  id: '<key-id>'`, `  expires:` when the answer gives one, and `  secret:` (see [Capture a new ID or secret](../SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)). `--output json` prints the whole answer, secret included, and one `note:` about the secret on standard error. Agent Stream keeps only a hash of the secret.
 
 A key made with flags never expires. To give it a lifetime, use a `--file` document with `expires_in_seconds`:
 

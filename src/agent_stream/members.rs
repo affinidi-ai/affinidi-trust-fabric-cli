@@ -14,9 +14,10 @@ use super::records::{
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_whole},
     commands::{
-        AtTheTerminal, Output, Prompter, ask_first, confirmation_line, describe_target, print_list, print_outcome,
-        read_json, refuse_without_terminal,
+        AtTheTerminal, Output, Prompter, ask_first, describe_target, print_list, print_outcome, read_json,
+        refuse_without_terminal,
     },
+    confirmation::stream_confirmation_line,
     tables::{self, Scope},
 };
 
@@ -518,7 +519,7 @@ async fn run_with(
                     })
                 })?;
             let id = text_field(&answer, "id").to_owned();
-            print_outcome(&answer, output, &confirmation_line("Created", "member", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Created", "member", &id))
         }
         MemberCommand::Update(args) => {
             let before = MEMBERS
@@ -555,7 +556,7 @@ async fn run_with(
             let answer = client
                 .request(Method::DELETE, &path, None)
                 .await?;
-            print_outcome(&answer, output, &confirmation_line("Deleted", "member", &id))
+            print_outcome(&answer, output, &stream_confirmation_line("Deleted", "member", &id))
         }
     }
 }
@@ -1563,7 +1564,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Changes:\n  name: \"Ada\" -> \"Ada L\"\n  status: \"enabled\" -> \"disabled\"\nUpdated member '{MEMBER_ID}'"
+                "Changes:\n  name: \"Ada\" -> \"Ada L\"\n  status: \"enabled\" -> \"disabled\"\nUpdated member, id: '{MEMBER_ID}'"
             )
         );
     }
@@ -1886,7 +1887,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved,
-            Some(format!("Changes:\n  requests_per_minute: 60 -> (absent)\nUpdated member '{MEMBER_ID}'"))
+            Some(format!("Changes:\n  requests_per_minute: 60 -> (absent)\nUpdated member, id: '{MEMBER_ID}'"))
         );
     }
 
