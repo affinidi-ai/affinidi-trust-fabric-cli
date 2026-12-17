@@ -13,6 +13,7 @@ use super::{
     records::{
         self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
     },
+    usage_columns,
 };
 use crate::{
     client::{
@@ -477,12 +478,25 @@ async fn run_with(
                 .request(Method::GET, TEAMS.path, None)
                 .await?;
             let shown = match output {
-                Output::Table => Value::Array(
-                    listed(TEAMS, &teams)?
-                        .iter()
-                        .map(list_row)
-                        .collect(),
-                ),
+                Output::Table => {
+                    let teams = listed(TEAMS, &teams)?;
+                    let (usage, note) = usage_columns::usage_by_id(
+                        &client,
+                        usage_columns::usage_records(TEAMS, teams),
+                        "teams",
+                        "teams.view",
+                    )
+                    .await;
+                    if let Some(note) = note {
+                        eprintln!("{note}");
+                    }
+                    Value::Array(
+                        teams
+                            .iter()
+                            .map(|team| list_row(team, usage.get(text_field(team, "id"))))
+                            .collect(),
+                    )
+                }
                 Output::Json => teams,
             };
             print_list(&shown, output, &tables::AGENT_STREAM_TEAMS, Scope::All)
@@ -600,7 +614,7 @@ async fn get_report(
         }
     };
     let table =
-        tables::render_scoped(&tables::AGENT_STREAM_MEMBERS, &member_rows(&ids, members.as_deref()), Scope::All);
+        tables::render_scoped(&tables::AGENT_STREAM_TEAM_MEMBERS, &member_rows(&ids, members.as_deref()), Scope::All);
     Ok(GetReport {
         stdout: format!("{document}\n\nMembers:\n{}", table.join("\n")),
         warning,
@@ -1063,8 +1077,12 @@ fn check_team(
 }
 
 /// The row of `teams list` in table output for `team`: its own fields, with
-/// the number of its members in place of their ids.
-fn list_row(team: &Value) -> Value {
+/// the number of its members in place of their ids, and this month's spend
+/// and tokens from `usage` against the team's limits.
+fn list_row(
+    team: &Value,
+    usage: Option<&Value>,
+) -> Value {
     let mut row = Map::new();
     for field in ["id", "name", "status", "updated_at"] {
         if let Some(value) = team.get(field) {
@@ -1072,6 +1090,7 @@ fn list_row(team: &Value) -> Value {
         }
     }
     row.insert("member_count".to_owned(), json!(member_ids(team).len()));
+    usage_columns::add_usage_cells(&mut row, usage);
     Value::Object(row)
 }
 
@@ -1154,9 +1173,9 @@ mod tests {
     fn list_row_counts_members_instead_of_listing_ids() {
         let stored: Value = serde_json::from_str(STORED).unwrap();
         assert_eq!(
-            list_row(&stored),
+            list_row(&stored, None),
             json!({"id":TEAM_ID,"name":"Research","status":"enabled","updated_at":"2026-11-02T00:00:00Z",
-                   "member_count":1})
+                   "member_count":1,"budget":"-","tokens":"-"})
         );
     }
 

@@ -6,14 +6,14 @@ Register the callers of an Agent Stream as members, group them into teams, and s
 
 | Command | What it does |
 | --- | --- |
-| [`members list`](#read-members) | List members with their identifiers |
+| [`members list`](#read-members) | List members with their identifiers, spend, and tokens |
 | [`members get <id>`](#read-members) | Show one member, limits included |
 | [`members create`](#create-a-member) | Create a member from identifiers or a JSON document |
 | [`members update <id>`](#change-a-member) | Change the name, description, status, or identifiers, or replace the whole member |
 | [`members limits <id>`](#member-rate-limits) | Show a member's requests per minute and tokens per minute |
 | [`members set-limits <id>`](#member-rate-limits) | Set or clear a member's rate limits |
 | [`members delete <id>`](#delete-a-member) | Delete a member that is in no team |
-| [`teams list`](#read-teams) | List teams with their number of members |
+| [`teams list`](#read-teams) | List teams with their number of members, spend, and tokens |
 | [`teams get <id>`](#read-teams) | Show one team and a table of its members |
 | [`teams create`](#create-a-team) | Create a team, with members named by id or identifier |
 | [`teams update <id>`](#change-a-team) | Change the name, description, or status, or replace the whole team |
@@ -50,7 +50,8 @@ fabric agent-stream members get 6f1c2d3e-0000-4000-8000-000000000001
 ```
 
 - Agent Stream leaves deleted members out of `list`. `get` still returns one, with `status` set to `deleted`, because Agent Stream keeps its record so usage already counted against it still resolves; its usage metrics are deleted with it.
-- `--output json` prints the whole members, limits included.
+- In table output, `list` prints `ID  NAME  STATUS  IDENTIFIERS  BUDGET  TOKENS  UPDATED`. BUDGET is the member's spend in its current budget period against its monthly budget, such as `$1.20 / $50.00`, and TOKENS is its tokens against its monthly token cap, such as `1200 / 10000`. A limit that is unset or 0 shows `no limit`. The CLI reads each member's `/usage` route for these. When one can't be read, both cells show `-` and a note on standard error says why, for example the missing `members.view` permission.
+- `--output json` prints the whole members, limits included, and reads no usage.
 
 ### Create a member
 
@@ -105,7 +106,7 @@ fabric agent-stream teams list
 fabric agent-stream teams get 0b7e4a52-0000-4000-8000-000000000001
 ```
 
-- `list` shows each team's number of members. Agent Stream leaves deleted teams out.
+- `list` prints `ID  NAME  STATUS  MEMBERS  TEAM BUDGET  TEAM TOKENS  UPDATED`. MEMBERS is the team's number of members. TEAM BUDGET is this calendar month's spend against the team's monthly budget, such as `$1.20 / $50.00`, and TEAM TOKENS is this month's tokens against its monthly token cap, such as `1200 / 10000`. A limit that is unset or 0 shows `no limit`. The CLI reads each team's `/usage` route for these, as `teams limits` does. When one can't be read, both cells show `-` and a note on standard error says why. `--output json` prints the teams as Agent Stream returns them and reads no usage. Agent Stream leaves deleted teams out.
 - Agent Stream keeps only member ids on a team. In table output, `teams get` prints the team, then a table of its members read from `members list`, with "(not listed)" for a member that is deleted or not visible to you. When the members can't be read, a warning says why and the table shows only each member's id. `--output json` prints the team only.
 
 ### Create a team

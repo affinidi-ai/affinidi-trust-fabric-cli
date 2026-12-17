@@ -8,8 +8,11 @@ use clap::{ArgGroup, Args, Subcommand};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::records::{
-    self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
+use super::{
+    records::{
+        self, Kind, Limit, LimitChanges, LimitsReport, Status, check_fields, known_names, listed, present, text_field,
+    },
+    usage_columns,
 };
 use crate::{
     client::{GatewayClient, pretty_json_for_terminal, sanitize_for_terminal, sanitize_whole},
@@ -487,12 +490,31 @@ async fn run_with(
                 .request(Method::GET, MEMBERS.path, None)
                 .await?;
             let shown = match output {
-                Output::Table => Value::Array(
-                    listed(MEMBERS, &members)?
-                        .iter()
-                        .map(list_row)
-                        .collect(),
-                ),
+                Output::Table => {
+                    let members = listed(MEMBERS, &members)?;
+                    let (usage, note) = usage_columns::usage_by_id(
+                        &client,
+                        usage_columns::usage_records(MEMBERS, members),
+                        "members",
+                        "members.view",
+                    )
+                    .await;
+                    if let Some(note) = note {
+                        eprintln!("{note}");
+                    }
+                    Value::Array(
+                        members
+                            .iter()
+                            .map(|member| {
+                                let mut row = list_row(member);
+                                if let Value::Object(fields) = &mut row {
+                                    usage_columns::add_usage_cells(fields, usage.get(text_field(member, "id")));
+                                }
+                                row
+                            })
+                            .collect(),
+                    )
+                }
                 Output::Json => members,
             };
             print_list(&shown, output, &tables::AGENT_STREAM_MEMBERS, Scope::All)

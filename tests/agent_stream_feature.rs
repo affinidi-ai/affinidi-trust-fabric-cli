@@ -657,6 +657,62 @@ fn the_shared_lists_print_the_agent_gateway_tables() {
     assert_eq!(stdout(&users), "No users yet.\n", "{}", stderr(&users));
 }
 
+#[cfg(feature = "agent-stream")]
+#[test]
+fn teams_and_members_lists_show_the_use_against_the_monthly_limits() {
+    let (host, requests) = agent_stream_stand_in(vec![
+        (
+            "GET /api/v1/teams",
+            "200 OK",
+            r#"[{"id":"t-1","name":"Research","status":"enabled","members":["mb-1"],"updated_at":"2026-11-02T00:00:00Z"},{"id":"t-2","name":"Ops","status":"enabled","members":[],"updated_at":"2026-11-03T00:00:00Z"}]"#,
+        ),
+        (
+            "GET /api/v1/teams/t-1/usage",
+            "200 OK",
+            r#"{"team_id":"t-1","total_cost":1.2,"total_tokens":1200,"monthly_budget_usd":50.0,"monthly_token_cap":10000,"members":[]}"#,
+        ),
+        (
+            "GET /api/v1/teams/t-2/usage",
+            "200 OK",
+            r#"{"team_id":"t-2","total_cost":0.0,"total_tokens":0,"members":[]}"#,
+        ),
+        (
+            "GET /api/v1/members",
+            "200 OK",
+            r#"[{"id":"mb-1","name":"Ada","status":"enabled","identifiers":[{"kind":"email","email":"ada@example.com"}],"updated_at":"2026-11-04T00:00:00Z"}]"#,
+        ),
+        ("GET /api/v1/members/mb-1/usage", "403 Forbidden", "Insufficient permissions"),
+    ]);
+
+    let teams = fabric_on_stream(&host, &["teams", "list"], "");
+    let members = fabric_on_stream(&host, &["members", "list"], "");
+
+    assert_eq!(
+        stdout(&teams),
+        "ID   NAME      STATUS   MEMBERS  TEAM BUDGET       TEAM TOKENS   UPDATED\n\
+         t-1  Research  enabled  1        $1.20 / $50.00    1200 / 10000  2026-11-02T00:00:00Z\n\
+         t-2  Ops       enabled  0        $0.00 / no limit  0 / no limit  2026-11-03T00:00:00Z\n",
+        "{}",
+        stderr(&teams)
+    );
+    assert_eq!(
+        stdout(&members),
+        "ID    NAME  STATUS   IDENTIFIERS            BUDGET  TOKENS  UPDATED\n\
+         mb-1  Ada   enabled  email:ada@example.com  -       -       2026-11-04T00:00:00Z\n",
+        "{}",
+        stderr(&members)
+    );
+    assert!(
+        stderr(&members).contains(
+            "note: the budget and token columns show - for 1 of the 1 members, because their usage could not be \
+             read: reading it needs the `members.view` permission"
+        ),
+        "{}",
+        stderr(&members)
+    );
+    assert!(request_lines(&requests).contains(&"GET /api/v1/teams/t-2/usage HTTP/1.1".to_owned()));
+}
+
 /// A secret as Agent Stream lists it: its metadata, never its value.
 #[cfg(feature = "agent-stream")]
 const LISTED_SECRET: &str = r#"[{"id":"sec-1","name":"openai","secret_id":"openai_key","description":"Prod key","secret_type":"api_key","tags":["prod","llm"],"created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}]"#;
@@ -2418,7 +2474,10 @@ fn members_list_prints_each_member_with_its_identifiers() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(text.contains("IDENTIFIERS"), "{text}");
     assert!(text.contains("m-ada") && text.contains("email:ada@example.com, api_key:ada-key"), "{text}");
-    assert_eq!(request_lines(&requests), [PROBE_REQUEST, "GET /api/v1/members HTTP/1.1"]);
+    assert_eq!(
+        request_lines(&requests),
+        [PROBE_REQUEST, "GET /api/v1/members HTTP/1.1", "GET /api/v1/members/m-ada/usage HTTP/1.1"]
+    );
 }
 
 #[cfg(feature = "agent-stream")]
@@ -2447,7 +2506,10 @@ fn teams_list_prints_each_team_with_its_number_of_members() {
         "{row}"
     );
     assert!(!text.contains("m-bob"), "{text}");
-    assert_eq!(request_lines(&requests), [PROBE_REQUEST, "GET /api/v1/teams HTTP/1.1"]);
+    assert_eq!(
+        request_lines(&requests),
+        [PROBE_REQUEST, "GET /api/v1/teams HTTP/1.1", "GET /api/v1/teams/t-research/usage HTTP/1.1"]
+    );
 }
 
 #[cfg(feature = "agent-stream")]

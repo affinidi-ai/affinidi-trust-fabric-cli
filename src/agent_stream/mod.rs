@@ -42,6 +42,7 @@ mod terms;
 #[cfg(test)]
 mod test_support;
 mod tokens;
+mod usage_columns;
 mod user_settings;
 mod users;
 mod when;

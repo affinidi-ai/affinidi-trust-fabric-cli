@@ -164,9 +164,25 @@ pub static SURFACES: Layout = Layout {
 };
 
 /// The members of an Agent Stream, as `fabric agent-stream members list`
-/// and the members table of `teams get` show them.
+/// shows them: BUDGET and TOKENS are each member's use in its current budget
+/// period against its limits, as the dashboard's Members page shows them.
 #[cfg(feature = "agent-stream")]
 pub static AGENT_STREAM_MEMBERS: Layout = Layout {
+    empty: "No members yet.",
+    columns: &[
+        id(&["id"]),
+        whole("NAME", &["name"]),
+        col("STATUS", &["status"]),
+        wide("IDENTIFIERS", &["identifier_list"]),
+        col("BUDGET", &["budget"]),
+        col("TOKENS", &["tokens"]),
+        col("UPDATED", &["updated_at"]),
+    ],
+};
+
+/// The members table of `fabric agent-stream teams get`.
+#[cfg(feature = "agent-stream")]
+pub static AGENT_STREAM_TEAM_MEMBERS: Layout = Layout {
     empty: "No members yet.",
     columns: &[
         id(&["id"]),
@@ -178,7 +194,8 @@ pub static AGENT_STREAM_MEMBERS: Layout = Layout {
 };
 
 /// The teams of an Agent Stream, as `fabric agent-stream teams list` shows
-/// them.
+/// them: TEAM BUDGET and TEAM TOKENS are this month's use against the team's
+/// limits, as the dashboard's Teams page shows them.
 #[cfg(feature = "agent-stream")]
 pub static AGENT_STREAM_TEAMS: Layout = Layout {
     empty: "No teams yet.",
@@ -187,6 +204,8 @@ pub static AGENT_STREAM_TEAMS: Layout = Layout {
         whole("NAME", &["name"]),
         col("STATUS", &["status"]),
         col("MEMBERS", &["member_count"]),
+        col("TEAM BUDGET", &["budget"]),
+        col("TEAM TOKENS", &["tokens"]),
         col("UPDATED", &["updated_at"]),
     ],
 };
