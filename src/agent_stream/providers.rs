@@ -1631,24 +1631,27 @@ fn describe(value: Option<&Value>) -> String {
     value.map_or_else(|| "(absent)".to_owned(), |value| tables::flatten_capped(&value.to_string()))
 }
 
-/// The row of `providers list` in table output.
+/// The row of `providers list` in table output: the dashboard's schema,
+/// status, endpoint count, and model count, with the source and the ENABLED
+/// the CLI already showed.
 fn list_row(provider: &Value) -> Value {
-    let models = provider
-        .get("models")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    // Agent Stream treats a provider with no `enabled` as on.
-    let enabled = if provider.get("enabled") == Some(&Value::Bool(false)) {
-        "no"
-    } else {
-        "yes"
+    let count = |field: &str| {
+        provider
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
     };
+    // Agent Stream treats a provider with no `enabled` as on.
+    let on = provider.get("enabled") != Some(&Value::Bool(false));
     json!({
         "enum_value": enum_value(provider),
         "name": text_field(provider, "name"),
         "source": text_field(provider, "source"),
-        "enabled": enabled,
-        "model_count": models,
+        "api_schema": text_field(provider, "api_schema"),
+        "enabled": if on { "yes" } else { "no" },
+        "status": if on { "enabled" } else { "disabled" },
+        "endpoint_count": count("endpoints"),
+        "model_count": count("models"),
     })
 }
 
@@ -1764,13 +1767,34 @@ mod tests {
         assert_eq!(
             rows,
             [
-                json!({"enum_value":"openai","name":"OpenAI","source":"built-in","enabled":"yes","model_count":2}),
-                json!({"enum_value":"acme","name":"Acme","source":"custom","enabled":"yes","model_count":1}),
-                json!({"enum_value":"other","name":"Other","source":"custom","enabled":"yes","model_count":0}),
+                json!({"enum_value":"openai","name":"OpenAI","source":"built-in","api_schema":"","enabled":"yes",
+                    "status":"enabled","endpoint_count":0,"model_count":2}),
+                json!({"enum_value":"acme","name":"Acme","source":"custom","api_schema":"","enabled":"yes",
+                    "status":"enabled","endpoint_count":0,"model_count":1}),
+                json!({"enum_value":"other","name":"Other","source":"custom","api_schema":"","enabled":"yes",
+                    "status":"enabled","endpoint_count":0,"model_count":0}),
             ]
         );
         assert!(catalog.has_id("OpenAI"));
         assert!(!catalog.has_id("new"));
+    }
+
+    #[test]
+    fn the_list_table_shows_the_schema_status_and_endpoint_count_as_the_dashboard_does() {
+        let rows = vec![
+            list_row(&json!({"enum_value": "openai", "name": "OpenAI", "source": "built-in", "api_schema": "openai",
+                "endpoints": [{"path": "/v1/chat/completions"}, {"path": "/v1/embeddings"}], "models": [{}]})),
+            list_row(&json!({"enum_value": "acme", "name": "Acme", "source": "custom", "enabled": false})),
+        ];
+
+        assert_eq!(
+            tables::render_list(&tables::AGENT_STREAM_PROVIDERS, &rows),
+            [
+                "ID      NAME    SOURCE    SCHEMA  ENABLED  STATUS    ENDPOINTS  MODELS",
+                "openai  OpenAI  built-in  openai  yes      enabled   2          1",
+                "acme    Acme    custom    -       no       disabled  0          0",
+            ]
+        );
     }
 
     #[tokio::test]

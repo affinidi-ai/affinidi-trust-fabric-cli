@@ -57,6 +57,7 @@ fabric agent-stream providers get openai
 fabric agent-stream providers models openai
 ```
 
+- `list` prints `ID  NAME  SOURCE  SCHEMA  ENABLED  STATUS  ENDPOINTS  MODELS`. SCHEMA is the provider's `api_schema`, STATUS is `enabled` or `disabled`, and ENDPOINTS and MODELS count the provider's endpoints and models. A provider with no `enabled` counts as enabled, because Agent Stream treats it that way.
 - `list --output json` prints each provider as Agent Stream keeps it, with a `source` field added.
 - In `models`, ENABLED is `no` only for a model whose `enabled` is false: Agent Stream treats a model with no `enabled` as enabled, so `enable-model` on such a model sends nothing. INPUT and OUTPUT are USD per 1,000 tokens, and `-` means the catalog sets no price.
 

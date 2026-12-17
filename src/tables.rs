@@ -270,7 +270,10 @@ pub static AGENT_STREAM_PROVIDERS: Layout = Layout {
         id(&["enum_value"]),
         whole("NAME", &["name"]),
         col("SOURCE", &["source"]),
+        col("SCHEMA", &["api_schema"]),
         col("ENABLED", &["enabled"]),
+        col("STATUS", &["status"]),
+        col("ENDPOINTS", &["endpoint_count"]),
         col("MODELS", &["model_count"]),
     ],
 };
