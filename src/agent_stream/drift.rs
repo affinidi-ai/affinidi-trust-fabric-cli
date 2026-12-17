@@ -11,7 +11,7 @@ use std::{future::Future, time::Duration};
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
 use super::{
@@ -20,7 +20,7 @@ use super::{
     when::{parse_duration, parse_moment},
 };
 use crate::{
-    client::{GatewayClient, response_status},
+    client::{GatewayClient, response_status, status_error},
     commands::{MASKED_VALUE, Output, confirm_action, print_list, print_value, refuse_without_terminal, unix_now},
     tables::{self, Scope, flatten},
 };
@@ -82,6 +82,12 @@ pub enum DriftCommand {
     /// baseline. The window ends at --until (now by default) and starts at
     /// --since (24 hours before its end by default). Table output starts with
     /// the overall status and when the baseline was pinned.
+    ///
+    /// The command reads the surface first. It exits 1 when Agent Stream has
+    /// no such surface, and when the surface's `drift` block is missing or not
+    /// enabled, with the command that turns drift monitoring on. When the
+    /// surface can't be read, for example without `pipes.view`, it asks for
+    /// the verdict anyway.
     #[command(after_long_help = STATUS_EXAMPLES)]
     Status(StatusArgs),
     /// Read or re-pin a surface's drift baseline.
@@ -97,15 +103,17 @@ pub enum DriftCommand {
     /// Start a drift replay run on a surface.
     ///
     /// Replays the surface's captured sessions against a model and scores the
-    /// answers. The calls are real and billed. Before starting, the command
-    /// shows the run's session cap (`drift.eval.max_sessions`, 50 when unset,
+    /// answers. The calls are real and billed. The command reads the surface
+    /// first and exits 1 without starting a run when Agent Stream has no such
+    /// surface, or when its `drift` block is missing or not enabled, with the
+    /// command that turns drift monitoring on. Before starting, it shows the
+    /// run's session cap (`drift.eval.max_sessions`, 50 when unset,
     /// and never fewer than 1 or more than 200 whatever the surface sets) and
     /// cost cap (`drift.eval.max_run_cost_usd`), which Agent Stream takes
     /// from the surface whose sessions are replayed even for an experiment, or
     /// `unknown` when that surface can't be read. Then it asks you to confirm;
     /// only `y` or `yes` starts the run. Without a terminal it refuses unless
-    /// --yes is given. --yes starts the run without reading or showing the
-    /// caps.
+    /// --yes is given. --yes starts the run without showing the caps.
     ///
     /// It also refuses while a run that replays or targets the surface (or,
     /// for an experiment, the target) is pending or running, unless --force is
@@ -432,6 +440,7 @@ async fn status(
     if since >= until {
         bail!("--since must be before --until");
     }
+    monitored_surface(client, &args.surface).await?;
     let path = with_query(
         VERDICT_PATH,
         &[
@@ -677,23 +686,13 @@ fn describe_session_cap(max_sessions: Option<u64>) -> String {
 
 /// The session cap and cost cap of a run, as shown before it starts. Agent
 /// Stream takes both from the `drift.eval` of the surface whose sessions are
-/// replayed, even for an experiment against another surface. Best effort: the
-/// read needs permission to read surfaces, and a surface that can't be read
-/// gives `unknown` for both rather than stopping the command, since the caps
-/// are shown for information and the user still confirms.
-async fn spend_caps(
-    client: &GatewayClient,
-    surface: &str,
-) -> (String, String) {
-    let unknown = || ("unknown".to_owned(), "unknown".to_owned());
-    let Ok(surface) = path_id("surface id", surface, MAX_ID) else {
-        return unknown();
-    };
-    let Ok(document) = client
-        .request(Method::GET, &format!("{SURFACES_PATH}/{surface}"), None)
-        .await
-    else {
-        return unknown();
+/// replayed, even for an experiment against another surface, which is
+/// `document` as [`monitored_surface`] read it. When that read failed, both
+/// are `unknown` rather than stopping the command, since the caps are shown
+/// for information and the user still confirms.
+fn spend_caps(document: Option<&Value>) -> (String, String) {
+    let Some(document) = document else {
+        return ("unknown".to_owned(), "unknown".to_owned());
     };
     let eval = document
         .get("drift")
@@ -761,12 +760,13 @@ where
     }
     let timeout = timeout.map(Duration::from_secs);
 
+    let surface = monitored_surface(client, &args.surface).await?;
     if !args.force {
         refuse_if_busy(client, &args).await?;
     }
 
     if !args.yes {
-        let (sessions, cost) = spend_caps(client, &args.surface).await;
+        let (sessions, cost) = spend_caps(surface.as_ref());
         let against = match (&args.target, &args.variant) {
             (Some(target), Some(variant)) => {
                 format!(" against variant '{}' of surface '{}'", flatten(variant), flatten(target))
@@ -861,6 +861,50 @@ where
 
 /// Refuses when a run that replays or targets the surface, or the target,
 /// is pending or running.
+/// Reads the surface `drift status` or `drift run` names before either asks
+/// Agent Stream about its drift. A surface Agent Stream does not have (a 404)
+/// is refused as not found, and one whose `drift` block is missing or not
+/// `enabled` is refused with how to turn drift monitoring on, since Agent
+/// Stream records no drift data for it. Any other failed read, such as a 403
+/// for a login without `pipes.view`, gives `None` and the command goes on,
+/// because `drift.view` and `drift.manage` do not need that permission.
+async fn monitored_surface(
+    client: &GatewayClient,
+    surface: &str,
+) -> Result<Option<Value>> {
+    let id = path_id("surface id", surface, MAX_ID)?;
+    let document = match client
+        .request(Method::GET, &format!("{SURFACES_PATH}/{id}"), None)
+        .await
+    {
+        Ok(document) => document,
+        Err(error) if response_status(&error) == Some(StatusCode::NOT_FOUND) => {
+            return Err(status_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "surface not found: no surface has the ID '{}'; run `fabric agent-stream surfaces list` to see \
+                     them",
+                    flatten(id)
+                ),
+            ));
+        }
+        Err(_) => return Ok(None),
+    };
+    let enabled = document
+        .pointer("/drift/enabled")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !enabled {
+        bail!(
+            "drift monitoring is off for surface '{}', so Agent Stream records no drift for it; turn it on in the \
+             surface's `drift` block with `fabric agent-stream surfaces update {} --set drift.enabled=true`",
+            flatten(id),
+            flatten(id)
+        );
+    }
+    Ok(Some(document))
+}
+
 async fn refuse_if_busy(
     client: &GatewayClient,
     args: &RunArgs,
@@ -977,6 +1021,13 @@ mod tests {
 
     const TOKEN: &str = "aspat_drift";
 
+    /// Surface `s1` with drift monitoring on, which [`run_with`] answers the
+    /// surface read with when a test gives no route for it.
+    const MONITORED_S1: Route = ("GET /api/v1/pipes/s1", "HTTP/1.1 200 OK", r#"{"id":"s1","drift":{"enabled":true}}"#);
+
+    /// The request line of that surface read.
+    const SURFACE_READ: &str = "GET /api/v1/pipes/s1 HTTP/1.1";
+
     /// The `drift` subcommand alone, parsed as clap parses it under
     /// `fabric agent-stream`.
     #[derive(Debug, Parser)]
@@ -998,9 +1049,15 @@ mod tests {
     }
 
     async fn run_with(
-        routes: Vec<Route>,
+        mut routes: Vec<Route>,
         args: &[&str],
     ) -> (Result<()>, Vec<String>) {
+        if !routes
+            .iter()
+            .any(|(start, _, _)| *start == MONITORED_S1.0)
+        {
+            routes.push(MONITORED_S1);
+        }
         let (host, requests) = scripted_agent_stream(routes).await;
         let result = run(&client_for(host).await, parse(args), Output::Json).await;
         (result, start_lines(&requests))
@@ -1018,7 +1075,10 @@ mod tests {
         )
         .await;
         result.expect("status");
-        assert_eq!(requests, ["GET /api/v1/drift/verdict?surface_id=s1&from=1700000000&to=1700086400 HTTP/1.1"]);
+        assert_eq!(
+            requests,
+            [SURFACE_READ, "GET /api/v1/drift/verdict?surface_id=s1&from=1700000000&to=1700086400 HTTP/1.1"]
+        );
     }
 
     #[tokio::test]
@@ -1044,6 +1104,7 @@ mod tests {
         assert_eq!(
             requests,
             [
+                SURFACE_READ,
                 "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
                 "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"
@@ -1071,7 +1132,7 @@ mod tests {
             .expect_err("busy")
             .to_string();
         assert!(error.contains("drift run 'busy-1' on surface 's1' is in progress"), "{error}");
-        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
+        assert_eq!(requests, [SURFACE_READ, "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
     }
 
     #[tokio::test]
@@ -1101,6 +1162,7 @@ mod tests {
         assert_eq!(
             requests,
             [
+                SURFACE_READ,
                 "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1"
@@ -1127,6 +1189,7 @@ mod tests {
         assert_eq!(
             requests,
             [
+                SURFACE_READ,
                 "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
                 "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"
@@ -1146,7 +1209,7 @@ mod tests {
         )
         .await;
         result.expect("forced");
-        assert_eq!(requests, ["POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"]);
+        assert_eq!(requests, [SURFACE_READ, "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"]);
     }
 
     #[tokio::test]
@@ -1169,6 +1232,7 @@ mod tests {
         assert_eq!(
             requests,
             [
+                SURFACE_READ,
                 "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?surface_id=s2&status=pending%2Crunning HTTP/1.1",
                 "GET /api/v1/drift/runs?limit=200&status=pending%2Crunning HTTP/1.1",
@@ -1180,6 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn test_run_wait_polls_until_the_run_ends_and_fails_when_cancelled() {
         let (host, requests) = scripted_agent_stream_in_order(vec![
+            MONITORED_S1,
             ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-4","status":"running"}"#),
             (
                 "GET /api/v1/drift/runs/run-4",
@@ -1203,7 +1268,7 @@ mod tests {
             .await
             .expect_err("cancelled");
         assert_eq!(error.to_string(), "drift run 'run-4' ended cancelled");
-        assert_eq!(start_lines(&requests).len(), 4);
+        assert_eq!(start_lines(&requests).len(), 5);
     }
 
     #[tokio::test]
@@ -1216,6 +1281,7 @@ mod tests {
             (r#"{"id":"run-6","status":"stopped"}"#, "drift run 'run-6' ended stopped"),
         ] {
             let (host, _) = scripted_agent_stream_in_order(vec![
+                MONITORED_S1,
                 (
                     "POST /api/v1/drift/eval/run?surface_id=s1",
                     "HTTP/1.1 200 OK",
@@ -1244,7 +1310,10 @@ mod tests {
         )
         .await;
         result.expect("status");
-        assert_eq!(requests, ["GET /api/v1/drift/verdict?surface_id=s1&from=1699913600&to=1700000000 HTTP/1.1"]);
+        assert_eq!(
+            requests,
+            [SURFACE_READ, "GET /api/v1/drift/verdict?surface_id=s1&from=1699913600&to=1700000000 HTTP/1.1"]
+        );
     }
 
     #[tokio::test]
@@ -1279,12 +1348,13 @@ mod tests {
                 .to_string()
                 .contains("something other than a list")
         );
-        assert_eq!(requests, ["GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
+        assert_eq!(requests, [SURFACE_READ, "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning HTTP/1.1"]);
     }
 
     #[tokio::test]
     async fn test_run_wait_succeeds_when_the_run_completes() {
         let (host, _) = scripted_agent_stream_in_order(vec![
+            MONITORED_S1,
             ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-5","status":"pending"}"#),
             ("GET /api/v1/drift/runs/run-5", "HTTP/1.1 200 OK", r#"{"id":"run-5","status":"completed"}"#),
         ])
@@ -1374,6 +1444,7 @@ mod tests {
     #[tokio::test]
     async fn test_run_wait_reads_again_after_a_server_error() {
         let (host, requests) = scripted_agent_stream_in_order(vec![
+            MONITORED_S1,
             ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-6","status":"running"}"#),
             ("GET /api/v1/drift/runs/run-6", "HTTP/1.1 503 Service Unavailable", "busy"),
             ("GET /api/v1/drift/runs/run-6", "HTTP/1.1 200 OK", r#"{"id":"run-6","status":"completed"}"#),
@@ -1383,16 +1454,15 @@ mod tests {
         run(&client_for(host).await, command, Output::Json)
             .await
             .expect("completed after a retry");
-        assert_eq!(start_lines(&requests).len(), 3);
+        assert_eq!(start_lines(&requests).len(), 4);
     }
 
     #[tokio::test]
     async fn test_run_wait_gives_up_saying_the_run_may_still_be_going() {
-        let mut routes: Vec<Route> = vec![(
-            "POST /api/v1/drift/eval/run?surface_id=s1",
-            "HTTP/1.1 200 OK",
-            r#"{"id":"run-7","status":"running"}"#,
-        )];
+        let mut routes: Vec<Route> = vec![
+            MONITORED_S1,
+            ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-7","status":"running"}"#),
+        ];
         routes.extend(std::iter::repeat_n(
             ("GET /api/v1/drift/runs/run-7", "HTTP/1.1 502 Bad Gateway", "down"),
             WAIT_ATTEMPTS as usize,
@@ -1406,12 +1476,13 @@ mod tests {
         assert!(error.contains("stopped waiting: drift run 'run-7' may still be going"), "{error}");
         assert!(error.contains("`fabric agent-stream drift runs get run-7`"), "{error}");
         assert!(error.contains("`fabric agent-stream drift cancel run-7`"), "{error}");
-        assert_eq!(start_lines(&requests).len(), 1 + WAIT_ATTEMPTS as usize);
+        assert_eq!(start_lines(&requests).len(), 2 + WAIT_ATTEMPTS as usize);
     }
 
     #[tokio::test]
     async fn test_run_wait_does_not_retry_a_refusal() {
         let (host, requests) = scripted_agent_stream_in_order(vec![
+            MONITORED_S1,
             ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-8","status":"running"}"#),
             ("GET /api/v1/drift/runs/run-8", "HTTP/1.1 403 Forbidden", "Insufficient permissions"),
         ])
@@ -1422,35 +1493,28 @@ mod tests {
             .expect_err("refused")
             .to_string();
         assert!(error.contains("may still be going"), "{error}");
-        assert_eq!(start_lines(&requests).len(), 2);
+        assert_eq!(start_lines(&requests).len(), 3);
     }
 
-    async fn caps_for(
-        status_line: &'static str,
-        body: &'static str,
-    ) -> (String, String) {
-        let (host, _) = scripted_agent_stream(vec![("GET /api/v1/pipes/s1", status_line, body)]).await;
-        spend_caps(&client_for(host).await, "s1").await
+    fn caps_for(document: &str) -> (String, String) {
+        spend_caps(Some(&serde_json::from_str(document).expect("surface")))
     }
 
-    #[tokio::test]
-    async fn test_spend_caps_read_the_surface_drift_eval() {
+    #[test]
+    fn test_spend_caps_read_the_surface_drift_eval() {
         assert_eq!(
-            caps_for("HTTP/1.1 200 OK", r#"{"drift":{"eval":{"max_sessions":10,"max_run_cost_usd":2.5}}}"#).await,
+            caps_for(r#"{"drift":{"enabled":true,"eval":{"max_sessions":10,"max_run_cost_usd":2.5}}}"#),
             ("10".to_owned(), "USD 2.50".to_owned())
         );
         assert_eq!(
-            caps_for("HTTP/1.1 200 OK", r#"{"drift":{"eval":{"max_run_cost_usd":0}}}"#).await,
+            caps_for(r#"{"drift":{"enabled":true,"eval":{"max_run_cost_usd":0}}}"#),
             ("50 (Agent Stream's default)".to_owned(), "none (turned off for this surface)".to_owned())
         );
         assert_eq!(
-            caps_for("HTTP/1.1 200 OK", "{}").await,
+            caps_for(r#"{"drift":{"enabled":true}}"#),
             ("50 (Agent Stream's default)".to_owned(), "the Agent Stream default, if one is set".to_owned())
         );
-        assert_eq!(
-            caps_for("HTTP/1.1 403 Forbidden", "Insufficient permissions").await,
-            ("unknown".to_owned(), "unknown".to_owned())
-        );
+        assert_eq!(spend_caps(None), ("unknown".to_owned(), "unknown".to_owned()));
     }
 
     #[test]
@@ -1534,9 +1598,9 @@ mod tests {
     #[tokio::test]
     async fn test_run_checks_again_after_confirming_and_sends_nothing_when_busy() {
         let (host, requests) = scripted_agent_stream_in_order(vec![
+            MONITORED_S1,
             ("GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
             ("GET /api/v1/drift/runs?limit=200&status=pending%2Crunning", "HTTP/1.1 200 OK", "[]"),
-            ("GET /api/v1/pipes/s1", "HTTP/1.1 200 OK", "{}"),
             (
                 "GET /api/v1/drift/runs?surface_id=s1&status=pending%2Crunning",
                 "HTTP/1.1 200 OK",
@@ -1590,11 +1654,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_spend_caps_refuse_an_unsafe_surface_id_without_a_request() {
-        let (host, requests) = scripted_agent_stream(vec![]).await;
-        let caps = spend_caps(&client_for(host).await, "../admin").await;
-        assert_eq!(caps, ("unknown".to_owned(), "unknown".to_owned()));
-        assert!(start_lines(&requests).is_empty());
+    async fn test_status_and_run_refuse_a_missing_surface_as_not_found_and_send_nothing_else() {
+        for args in [&["status", "--surface", "s1"][..], &["run", "--surface", "s1", "--yes"][..]] {
+            let (result, requests) =
+                run_with(vec![("GET /api/v1/pipes/s1", "HTTP/1.1 404 Not Found", "Pipe not found")], args).await;
+            let error = result.expect_err("missing");
+            assert_eq!(response_status(&error), Some(StatusCode::NOT_FOUND), "{args:?}");
+            assert_eq!(
+                error.to_string(),
+                "surface not found: no surface has the ID 's1'; run `fabric agent-stream surfaces list` to see them"
+            );
+            assert_eq!(requests, [SURFACE_READ], "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_status_and_run_say_drift_is_off_when_the_surface_has_no_enabled_drift_block() {
+        for surface in [r#"{"id":"s1"}"#, r#"{"id":"s1","drift":{"enabled":false}}"#] {
+            for args in [&["status", "--surface", "s1"][..], &["run", "--surface", "s1", "--yes", "--force"][..]] {
+                let (result, requests) =
+                    run_with(vec![("GET /api/v1/pipes/s1", "HTTP/1.1 200 OK", surface)], args).await;
+                let error = result
+                    .expect_err("drift off")
+                    .to_string();
+                assert_eq!(
+                    error,
+                    "drift monitoring is off for surface 's1', so Agent Stream records no drift for it; turn it on \
+                     in the surface's `drift` block with `fabric agent-stream surfaces update s1 --set \
+                     drift.enabled=true`",
+                    "{surface} {args:?}"
+                );
+                assert_eq!(requests, [SURFACE_READ], "{surface} {args:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_status_and_run_go_on_when_the_surface_cannot_be_read() {
+        let forbidden: Route = ("GET /api/v1/pipes/s1", "HTTP/1.1 403 Forbidden", "Insufficient permissions");
+        let (result, requests) = run_with(
+            vec![
+                forbidden,
+                ("GET /api/v1/drift/verdict?surface_id=s1&from=1699913600&to=1700000000", "HTTP/1.1 200 OK", "{}"),
+            ],
+            &["status", "--surface", "s1", "--until", "1700000000"],
+        )
+        .await;
+        result.expect("status");
+        assert_eq!(
+            requests,
+            [SURFACE_READ, "GET /api/v1/drift/verdict?surface_id=s1&from=1699913600&to=1700000000 HTTP/1.1"]
+        );
+        let (result, requests) = run_with(
+            vec![forbidden, ("POST /api/v1/drift/eval/run?surface_id=s1", "HTTP/1.1 200 OK", r#"{"id":"run-1"}"#)],
+            &["run", "--surface", "s1", "--yes", "--force"],
+        )
+        .await;
+        result.expect("run");
+        assert_eq!(requests, [SURFACE_READ, "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn test_status_and_run_refuse_an_unsafe_surface_id_without_a_request() {
+        for args in [&["status", "--surface", "../admin"][..], &["run", "--surface", "../admin", "--yes"][..]] {
+            let (result, requests) = run_with(vec![], args).await;
+            assert!(result.is_err(), "{args:?}");
+            assert!(requests.is_empty(), "{args:?}: {requests:?}");
+        }
     }
 
     #[tokio::test]

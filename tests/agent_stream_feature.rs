@@ -1363,11 +1363,32 @@ fn drift_run_and_baseline_set_refuse_without_a_terminal_and_send_nothing() {
 
 #[cfg(feature = "agent-stream")]
 #[test]
+fn drift_status_and_run_exit_1_for_a_missing_surface_or_one_with_drift_off() {
+    for (surface, expected) in [
+        (("404 Not Found", "Pipe not found"), "surface not found: no surface has the ID 's1'"),
+        (("200 OK", r#"{"id":"s1"}"#), "drift monitoring is off for surface 's1'"),
+    ] {
+        for args in [&["drift", "status", "--surface", "s1"][..], &["drift", "run", "--surface", "s1", "--yes"][..]] {
+            let (host, requests) = agent_stream_stand_in(vec![("GET /api/v1/pipes/s1", surface.0, surface.1)]);
+
+            let output = agent_stream_command(&host, args);
+
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {}", stderr(&output));
+            assert!(stderr(&output).contains(expected), "{args:?}: {}", stderr(&output));
+            assert_eq!(request_lines(&requests), ["GET /api/v1/pipes/s1 HTTP/1.1"], "{args:?}");
+        }
+    }
+}
+
+#[cfg(feature = "agent-stream")]
+#[test]
 fn drift_run_wait_exits_1_when_the_run_is_cancelled() {
-    let (host, requests) = host_answering(
-        AGENT_STREAM_PERMISSIONS,
-        r#"{"id":"run-1","status":"cancelled","samples":[{"input":"secret prompt","output":"answer"}]}"#,
-    );
+    let cancelled = r#"{"id":"run-1","status":"cancelled","samples":[{"input":"secret prompt","output":"answer"}]}"#;
+    let (host, requests) = agent_stream_stand_in(vec![
+        ("GET /api/v1/pipes/s1", "200 OK", r#"{"id":"s1","drift":{"enabled":true}}"#),
+        ("POST /api/v1/drift/eval/run?surface_id=s1", "200 OK", cancelled),
+        ("GET /api/v1/drift/runs/run-1", "200 OK", cancelled),
+    ]);
 
     let output = agent_stream_command(&host, &["drift", "run", "--surface", "s1", "--yes", "--force", "--wait"]);
 
@@ -1378,7 +1399,11 @@ fn drift_run_wait_exits_1_when_the_run_is_cancelled() {
     assert!(stdout(&output).contains("shown only by `get --reveal`"), "{}", stdout(&output));
     assert_eq!(
         request_lines(&requests),
-        ["POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1", "GET /api/v1/drift/runs/run-1 HTTP/1.1"]
+        [
+            "GET /api/v1/pipes/s1 HTTP/1.1",
+            "POST /api/v1/drift/eval/run?surface_id=s1 HTTP/1.1",
+            "GET /api/v1/drift/runs/run-1 HTTP/1.1"
+        ]
     );
 }
 

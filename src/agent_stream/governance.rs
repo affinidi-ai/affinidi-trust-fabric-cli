@@ -1036,7 +1036,12 @@ mod tests {
         let lines = tables::render_scoped(&tables::GOVERNANCE_RECORDS, &[summary_row(&stored)], Scope::All);
         let json = list_json(vec![stored], None);
 
-        assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>()[2..6], ["allow", "gpt-4o-mini", "10", "$0.000008"]);
+        assert_eq!(
+            lines[1]
+                .split_whitespace()
+                .collect::<Vec<_>>()[2..6],
+            ["allow", "gpt-4o-mini", "10", "$0.000008"]
+        );
         assert_eq!(json["records"][0]["record"]["metrics"]["cost"], 7.5e-6);
     }
 

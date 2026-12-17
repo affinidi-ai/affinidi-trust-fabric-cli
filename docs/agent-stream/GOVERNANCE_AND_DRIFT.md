@@ -30,7 +30,9 @@ All of these commands start with `fabric agent-stream`.
 
 `drift run` also needs `drift.view` for its check for a run in progress, unless `--force` is given, and with `--wait` to read the run. `drift baseline set` needs it to read the current baseline, unless `--yes` is given. An access token must list each permission in its scopes too. When Agent Stream refuses a request with 403, the error names the permission the command needed.
 
-A token limited to a tenant or to some resources gets `404` for a surface outside its scope, and the error says there is `no surface '<id>' that this login can read`. Agent Stream does not otherwise check that a surface exists, so for an administrator a mistyped surface ID is not an error: `records list` finds no records, `verify` reports a valid chain of 0 records, and `drift status` shows every dimension as `unknown`. Check the ID with `governance surfaces` when a result looks empty.
+A token limited to a tenant or to some resources gets `404` for a surface outside its scope, and the error says there is `no surface '<id>' that this login can read`. Agent Stream does not otherwise check that a surface exists, so for an administrator a mistyped surface ID is not an error: `records list` finds no records and `verify` reports a valid chain of 0 records. Check the ID with `governance surfaces` when a result looks empty.
+
+`drift status` and `drift run` read the surface first. They exit 1 with `surface not found: no surface has the ID '<id>'` when Agent Stream has no such surface. When the surface's `drift` block is missing or `drift.enabled` is not true, they exit 1 saying drift monitoring is off for it, with the command that turns it on: `fabric agent-stream surfaces update <id> --set drift.enabled=true`. `drift run` starts nothing in both cases. When the surface can't be read, for example because the login lacks `pipes.view`, both go on as before.
 
 ## Prompt content stays hidden
 
