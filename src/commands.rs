@@ -21,7 +21,7 @@ use crate::{
     integration_masking::{HEADERS, hide_integration_credentials, is_integration_credential_header},
     issued::{Expiry, Issued, SecretTo},
     product::{self, Given, Product},
-    rfc3339::rfc3339_utc,
+    rfc3339::{rfc3339_seconds, rfc3339_utc},
     surface_patch, surface_validate,
     tables::{self, Layout, Scope, table_cell},
     tool_gate_preview::{self, Conditions, Gating, Preview, ToolPreview, Verdict},
@@ -15326,7 +15326,11 @@ mod identity_access_tests {
     #[test]
     fn a_token_name_and_id_are_never_cut_but_the_other_cells_are_cleaned() {
         let long = "n".repeat(700);
-        let row = access_token_row(&json!({"id": long, "name": long, "created_at": "2026-09-01\r"}));
+        let row = access_token_row(
+            Product::AgentGateway,
+            &json!({"id": long, "name": long, "created_at": "2026-09-01\r"}),
+            0,
+        );
 
         assert_eq!(row[0].len(), 700);
         assert_eq!(row[1].len(), 700);
@@ -15335,7 +15339,11 @@ mod identity_access_tests {
 
     #[test]
     fn a_token_name_with_a_line_break_or_escape_code_stays_in_its_cell() {
-        let row = access_token_row(&json!({"id": "t-1", "name": "ci\nbot\u{1b}[31m", "scopes": ["a\tb"]}));
+        let row = access_token_row(
+            Product::AgentGateway,
+            &json!({"id": "t-1", "name": "ci\nbot\u{1b}[31m", "scopes": ["a\tb"]}),
+            0,
+        );
 
         assert_eq!(row[0], "ci bot[31m");
         assert_eq!(row[3], "a b");
@@ -15501,7 +15509,7 @@ pub(crate) async fn run_access_tokens(
             let value = client
                 .request(Method::GET, "/v1/access-tokens", None)
                 .await?;
-            print_json_or_else(&value, output, || print_access_token_table(&value))?;
+            print_json_or_else(&value, output, || print_access_token_table(client.product(), &value, unix_now()))?;
         }
         AccessTokenCommand::Revoke(args) => {
             if !args.yes
@@ -15932,9 +15940,15 @@ fn add_unknown_scope_hint_of(
     error
 }
 
-/// Renders `tokens list` as a fixed-width table. The gateway wraps the list
-/// in `{"access_tokens": [...]}`, so unwrap that before rendering rows.
-fn print_access_token_table(value: &Value) {
+/// Renders `tokens list` as a fixed-width table, with each status as
+/// [`access_token_status`] gives it for `product` at `now`. The gateway wraps
+/// the list in `{"access_tokens": [...]}`, so unwrap that before rendering
+/// rows.
+fn print_access_token_table(
+    product: Product,
+    value: &Value,
+    now: u64,
+) {
     let tokens = value
         .get("access_tokens")
         .and_then(Value::as_array);
@@ -15944,15 +15958,19 @@ fn print_access_token_table(value: &Value) {
     };
     let entries: Vec<Value> = tokens
         .iter()
-        .map(access_token_entry)
+        .map(|token| access_token_entry(product, token, now))
         .collect();
     print_rows(&tables::TOKENS, &entries, Scope::All);
 }
 
 /// A token as the cells of [`tables::TOKENS`]: the status and the scope
 /// summary are worked out here, since the gateway sends neither as one value.
-fn access_token_entry(token: &Value) -> Value {
-    let [name, id, status, scopes, created_at, expires_at, last_used_at] = access_token_row(token);
+fn access_token_entry(
+    product: Product,
+    token: &Value,
+    now: u64,
+) -> Value {
+    let [name, id, status, scopes, created_at, expires_at, last_used_at] = access_token_row(product, token, now);
     json!({
         "name": name,
         "id": id,
@@ -15964,8 +15982,13 @@ fn access_token_entry(token: &Value) -> Value {
     })
 }
 
-/// Formats a single token object as one table row of cell values.
-fn access_token_row(token: &Value) -> [String; 7] {
+/// Formats a single token object as one table row of cell values, its status
+/// for `product` at `now`.
+fn access_token_row(
+    product: Product,
+    token: &Value,
+    now: u64,
+) -> [String; 7] {
     let field = |key: &str| {
         token
             .get(key)
@@ -15976,7 +15999,7 @@ fn access_token_row(token: &Value) -> [String; 7] {
     };
     let name = tables::whole_cell(&field("name"));
     let id = tables::whole_cell(&field("id"));
-    let status = access_token_status(token).to_owned();
+    let status = access_token_status(product, token, now).to_owned();
     let scopes = token
         .get("scopes")
         .and_then(Value::as_array)
@@ -16055,20 +16078,34 @@ fn format_table<const N: usize>(
     tables::format_rows(header, &rows)
 }
 
-/// A token is REVOKED when `revoked_at` is set or `active` is explicitly false,
-/// otherwise ACTIVE.
-fn access_token_status(token: &Value) -> &'static str {
+/// A token's status at `now`. A token is REVOKED when `revoked_at` is set.
+/// Otherwise, on Agent Gateway, it is REVOKED when `active` is explicitly
+/// false. On Agent Stream it is EXPIRED when `expires_at` has passed or
+/// `active` is explicitly false, as the dashboard's Access Tokens page shows
+/// it, because Agent Stream sets `active` to false for a token that only
+/// expired. Any other token is ACTIVE.
+fn access_token_status(
+    product: Product,
+    token: &Value,
+    now: u64,
+) -> &'static str {
     let revoked = token
         .get("revoked_at")
-        .is_some_and(|value| !value.is_null())
-        || token
-            .get("active")
-            .and_then(Value::as_bool)
-            == Some(false);
-    if revoked {
-        "REVOKED"
-    } else {
-        "ACTIVE"
+        .is_some_and(|value| !value.is_null());
+    let inactive = token
+        .get("active")
+        .and_then(Value::as_bool)
+        == Some(false);
+    let expired = token
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(rfc3339_seconds)
+        .is_some_and(|at| at <= now);
+    match product {
+        _ if revoked => "REVOKED",
+        Product::AgentGateway if inactive => "REVOKED",
+        Product::AgentStream if expired || inactive => "EXPIRED",
+        _ => "ACTIVE",
     }
 }
 
@@ -22566,9 +22603,13 @@ mod tests {
             json!({"name": "a", "id": "1", "scopes": null}),
             json!({"name": "a", "id": "1"}),
         ] {
-            assert_eq!(access_token_row(&token)[3], "full role", "{token}");
+            assert_eq!(access_token_row(Product::AgentGateway, &token, 0)[3], "full role", "{token}");
         }
-        assert_eq!(access_token_row(&json!({"name": "a", "id": "1", "scopes": ["surfaces.view"]}))[3], "surfaces.view");
+        assert_eq!(
+            access_token_row(Product::AgentGateway, &json!({"name": "a", "id": "1", "scopes": ["surfaces.view"]}), 0)
+                [3],
+            "surfaces.view"
+        );
     }
 
     #[test]
@@ -23504,7 +23545,7 @@ mod tests {
             "revoked_at": null,
             "last_used_at": "2027-01-02T08:00:00Z",
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         assert_eq!(
             row,
             [
@@ -23526,7 +23567,7 @@ mod tests {
             json!({"id": "tok_5", "name": "new", "last_used_at": null}),
             json!({"id": "tok_5", "name": "new", "last_used_at": ""}),
         ] {
-            assert_eq!(access_token_row(&token)[6], "-", "{token}");
+            assert_eq!(access_token_row(Product::AgentGateway, &token, 0)[6], "-", "{token}");
         }
     }
 
@@ -23538,13 +23579,41 @@ mod tests {
             "active": true,
             "revoked_at": "2027-02-01T00:00:00Z",
         });
-        assert_eq!(access_token_status(&token), "REVOKED");
+        assert_eq!(access_token_status(Product::AgentGateway, &token, 0), "REVOKED");
+    }
+
+    #[test]
+    fn agent_stream_shows_an_expired_token_as_expired_and_keeps_revoked_for_a_revoke() {
+        // 2026-12-08T00:00:00Z.
+        let now = 1_796_688_000;
+        let expired = json!({"id": "t", "active": false, "revoked_at": null, "expires_at": "2026-12-01T00:00:00Z"});
+        let past_but_active = json!({"id": "t", "active": true, "expires_at": "2026-12-01T00:00:00Z"});
+        let inactive = json!({"id": "t", "active": false});
+        let revoked = json!({"id": "t", "active": false, "revoked_at": "2026-12-02T00:00:00Z", "expires_at": "2026-12-01T00:00:00Z"});
+        let live = json!({"id": "t", "active": true, "expires_at": "2027-01-01T00:00:00Z"});
+
+        assert_eq!(access_token_status(Product::AgentStream, &expired, now), "EXPIRED");
+        assert_eq!(access_token_status(Product::AgentStream, &past_but_active, now), "EXPIRED");
+        assert_eq!(access_token_status(Product::AgentStream, &inactive, now), "EXPIRED");
+        assert_eq!(access_token_status(Product::AgentStream, &revoked, now), "REVOKED");
+        assert_eq!(access_token_status(Product::AgentStream, &live, now), "ACTIVE");
+        assert_eq!(access_token_row(Product::AgentStream, &expired, now)[2], "EXPIRED");
+    }
+
+    #[test]
+    fn agent_gateway_keeps_revoked_for_an_inactive_token_and_active_for_a_past_expiry() {
+        let now = 1_796_688_000;
+        let expired = json!({"id": "t", "active": false, "expires_at": "2026-12-01T00:00:00Z"});
+        let past_but_active = json!({"id": "t", "active": true, "expires_at": "2026-12-01T00:00:00Z"});
+
+        assert_eq!(access_token_status(Product::AgentGateway, &expired, now), "REVOKED");
+        assert_eq!(access_token_status(Product::AgentGateway, &past_but_active, now), "ACTIVE");
     }
 
     #[test]
     fn inactive_flag_marks_token_revoked() {
         let token = json!({"id": "tok_3", "name": "off", "active": false});
-        assert_eq!(access_token_status(&token), "REVOKED");
+        assert_eq!(access_token_status(Product::AgentGateway, &token, 0), "REVOKED");
     }
 
     #[test]
@@ -23557,7 +23626,7 @@ mod tests {
             "created_at": "2027-01-01T00:00:00Z",
             "expires_at": null,
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         assert_eq!(row[4], "2027-01-01T00:00:00Z");
         assert_eq!(row[5], "never");
     }
@@ -23570,7 +23639,7 @@ mod tests {
             "scopes": ["surfaces.view", "surfaces.edit"],
             "active": true,
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         assert_eq!(row[3], "surfaces.view,surfaces.edit");
     }
 
@@ -23590,7 +23659,7 @@ mod tests {
             ],
             "active": true,
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         assert_eq!(row[3], "gateways.view,gateways.edit +5 more");
         assert!(row[3].len() <= MAX_SCOPES_COLUMN_WIDTH);
     }
@@ -23604,7 +23673,7 @@ mod tests {
             "scopes": scopes,
             "active": true,
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         let expected = format!("{},{}", "a".repeat(20), "b".repeat(19));
         assert_eq!(expected.len(), MAX_SCOPES_COLUMN_WIDTH);
         assert_eq!(row[3], expected);
@@ -23618,7 +23687,7 @@ mod tests {
             "scopes": ["a".repeat(20), "b".repeat(20)],
             "active": true,
         });
-        let row = access_token_row(&token);
+        let row = access_token_row(Product::AgentGateway, &token, 0);
         assert_eq!(row[3], format!("{} +1 more", "a".repeat(20)));
     }
 
