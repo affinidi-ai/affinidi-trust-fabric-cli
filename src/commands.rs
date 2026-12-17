@@ -3031,8 +3031,11 @@ async fn run_and_print(
     let created = create_kind(&command);
     let confirmation =
         delete_confirmation(client.product(), &command).or_else(|| update_confirmation(client.product(), &command));
-    let layout = list_layout(&command);
+    let layout = list_layout(client.product(), &command);
     let scope = list_scope(&command);
+    let names_users = matches!(output, Output::Table)
+        && matches!(client.product(), Product::AgentStream)
+        && matches!(&command, Command::Users { command: UserCommand::List });
     let deleted_user = match &command {
         Command::Users {
             command: UserCommand::Delete { user_id },
@@ -3102,6 +3105,11 @@ async fn run_and_print(
         | Command::Config { .. }
         | Command::Whoami
         | Command::Shell => unreachable!(),
+    };
+    let value = if names_users {
+        tables::with_full_names(&value)
+    } else {
+        value
     };
     let confirmation = match deleted_user {
         Some(user_id) => {
@@ -13715,7 +13723,7 @@ async fn run_api_keys(
             let value = client
                 .request(Method::GET, &path, None)
                 .await?;
-            print_api_keys(&value, output, agent_id.is_some())
+            print_api_keys(client.product(), &value, output, agent_id.is_some())
         }
         ApiKeyCommand::Get { key_id, surface } => {
             let agent_id = resolve_api_key_surface(client, &key_id, surface).await?;
@@ -13983,7 +13991,10 @@ fn print_api_key_secret(
     print_issued(value, output, what_was_made(product, verb, "API key", key_id), Some("secret"), None)
 }
 
+/// Prints an API key list. Agent Stream's table adds the CREATED column its
+/// dashboard shows.
 fn print_api_keys(
+    product: Product,
     value: &Value,
     output: Output,
     filtered: bool,
@@ -13993,7 +14004,11 @@ fn print_api_keys(
     } else {
         Scope::All
     };
-    print_list(value, output, &tables::API_KEYS, scope)
+    let layout = match product {
+        Product::AgentGateway => &tables::API_KEYS,
+        Product::AgentStream => &tables::AGENT_STREAM_API_KEYS,
+    };
+    print_list(value, output, layout, scope)
 }
 
 /// A `tenant-ownership` request with the resource kind as its path name, such
@@ -15303,7 +15318,7 @@ mod identity_access_tests {
             let mut full = vec!["fabric", "agent-gateway"];
             full.extend(&arguments);
             let cli = Cli::try_parse_from(&full).expect("command should parse");
-            let layout = list_layout(&cli.agent_gateway().command).expect("a list has a layout");
+            let layout = list_layout(Product::AgentGateway, &cli.agent_gateway().command).expect("a list has a layout");
 
             assert_eq!(tables::render_list(layout, &[json!({})])[0], header, "{full:?}");
         }
@@ -15455,7 +15470,7 @@ mod identity_access_tests {
             full.extend(&arguments);
             let cli = Cli::try_parse_from(&full).expect("command should parse");
 
-            assert_eq!(list_layout(&cli.agent_gateway().command).is_some(), listed, "{full:?}");
+            assert_eq!(list_layout(Product::AgentGateway, &cli.agent_gateway().command).is_some(), listed, "{full:?}");
         }
     }
 
@@ -20007,9 +20022,26 @@ fn list_scope(command: &Command) -> Scope {
     }
 }
 
-/// The columns a command that prints a list of records uses, or `None` for
-/// any other command.
-fn list_layout(command: &Command) -> Option<&'static Layout> {
+/// The columns a command that prints a list of records uses on `product`'s
+/// appliance, or `None` for any other command. Agent Stream's secrets and
+/// users lists add the columns its dashboard shows on those pages.
+fn list_layout(
+    product: Product,
+    command: &Command,
+) -> Option<&'static Layout> {
+    match (product, command) {
+        (
+            Product::AgentStream,
+            Command::Secrets {
+                command: SecretCommand::List { .. },
+                ..
+            },
+        ) => return Some(&tables::AGENT_STREAM_SECRETS),
+        (Product::AgentStream, Command::Users { command: UserCommand::List }) => {
+            return Some(&tables::AGENT_STREAM_USERS);
+        }
+        _ => {}
+    }
     Some(match command {
         Command::Surfaces { command: SurfaceCommand::List } => &tables::SURFACES,
         Command::Connections { command: CrudCommand::List } => &tables::CONNECTIONS,

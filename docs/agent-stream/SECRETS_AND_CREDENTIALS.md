@@ -47,7 +47,7 @@ fabric agent-stream secrets get stripe-live
 fabric agent-stream secrets get "Stripe live" --reveal
 ```
 
-`list` prints `NAME  ID  SECRET ID  TYPE  DESCRIPTION` and never carries values. `get` takes the `id`, `secret_id`, or name, and prints the value as `<hidden; pass --reveal to show>` unless you pass `--reveal`. With `--reveal`, a `warning:` line on standard error comes before the value, so the plain-text value is not shared or logged by accident. A `secret_id` or name that matches more than one secret is refused, so pass the `id` instead.
+`list` prints `NAME  ID  SECRET ID  TYPE  DESCRIPTION  TAGS  CREATED  UPDATED` and never carries values. `get` takes the `id`, `secret_id`, or name, and prints the value as `<hidden; pass --reveal to show>` unless you pass `--reveal`. With `--reveal`, a `warning:` line on standard error comes before the value, so the plain-text value is not shared or logged by accident. A `secret_id` or name that matches more than one secret is refused, so pass the `id` instead.
 
 Agent Stream sends the value only while `secrets.reveal_values` is on in its `agent-stream.json` configuration file, which it is by default. While it is off, `--reveal` prints the record without a value and says why on standard error.
 

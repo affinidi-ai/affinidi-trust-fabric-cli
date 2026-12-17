@@ -657,6 +657,61 @@ fn the_shared_lists_print_the_agent_gateway_tables() {
     assert_eq!(stdout(&users), "No users yet.\n", "{}", stderr(&users));
 }
 
+/// A secret as Agent Stream lists it: its metadata, never its value.
+#[cfg(feature = "agent-stream")]
+const LISTED_SECRET: &str = r#"[{"id":"sec-1","name":"openai","secret_id":"openai_key","description":"Prod key","secret_type":"api_key","tags":["prod","llm"],"created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z"}]"#;
+
+/// Two users as Agent Stream lists them, one with no name and no login yet.
+#[cfg(feature = "agent-stream")]
+const LISTED_USERS: &str = r#"[{"username":"ana","user_id":"u-1","role":"administrator","status":"approved","email":"ana@example.com","first_name":"Ana","last_name":"Cruz","last_logged_in":"2026-11-03T08:00:00Z"},{"username":"bo","user_id":"u-2","role":"user","status":"new"}]"#;
+
+/// An API key as Agent Stream lists it.
+#[cfg(feature = "agent-stream")]
+const LISTED_API_KEY: &str = r#"[{"key_id":"ak_1","agent_id":"pipe-1","client_id":"billing","status":"active","created_at":"2026-11-04T00:00:00Z"}]"#;
+
+#[cfg(feature = "agent-stream")]
+#[test]
+fn secrets_users_and_api_keys_lists_add_the_dashboard_columns_and_keep_json_whole() {
+    let (host, _) = agent_stream_stand_in(vec![
+        ("GET /api/v1/secrets", "200 OK", LISTED_SECRET),
+        ("GET /api/v1/users", "200 OK", LISTED_USERS),
+        ("GET /api/v1/api-keys", "200 OK", LISTED_API_KEY),
+    ]);
+
+    let secrets = fabric_on_stream(&host, &["secrets", "list"], "");
+    let users = fabric_on_stream(&host, &["users", "list"], "");
+    let api_keys = fabric_on_stream(&host, &["api-keys", "list"], "");
+    let users_json = fabric_on_stream(&host, &["users", "list", "--output", "json"], "");
+
+    assert_eq!(
+        stdout(&secrets),
+        "NAME    ID     SECRET ID   TYPE     DESCRIPTION  TAGS      CREATED               UPDATED\n\
+         openai  sec-1  openai_key  api_key  Prod key     prod,llm  2026-11-01T00:00:00Z  2026-11-02T00:00:00Z\n",
+        "{}",
+        stderr(&secrets)
+    );
+    assert_eq!(
+        stdout(&users),
+        "USERNAME  ID   ROLE           STATUS    EMAIL            NAME      LAST LOGIN\n\
+         ana       u-1  administrator  approved  ana@example.com  Ana Cruz  2026-11-03T08:00:00Z\n\
+         bo        u-2  user           new       -                -         -\n",
+        "{}",
+        stderr(&users)
+    );
+    assert_eq!(
+        stdout(&api_keys),
+        "KEY ID  SURFACE  CLIENT ID  STATUS  CREATED\n\
+         ak_1    pipe-1   billing    active  2026-11-04T00:00:00Z\n",
+        "{}",
+        stderr(&api_keys)
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&users_json)).expect("users JSON"),
+        serde_json::from_str::<serde_json::Value>(LISTED_USERS).expect("listed users"),
+        "the JSON gains no name field"
+    );
+}
+
 #[cfg(feature = "agent-stream")]
 #[test]
 fn api_keys_create_sends_the_client_id_and_labels_and_prints_the_secret_alone() {

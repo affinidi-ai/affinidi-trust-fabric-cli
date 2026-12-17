@@ -34,7 +34,7 @@ fabric agent-stream users list
 fabric agent-stream users get <user-id>
 ```
 
-`list` prints `USERNAME  ID  ROLE  STATUS  EMAIL`. Pass the ID that `list` prints, not the username. `users get integrations` returns the integration assignments, not a user, because `integrations` is a separate route.
+`list` prints `USERNAME  ID  ROLE  STATUS  EMAIL  NAME  LAST LOGIN`. `NAME` is the first and last name joined, and `LAST LOGIN` is when the user last signed in, both `-` when unset. `--output json` prints the users as Agent Stream returns them. Pass the ID that `list` prints, not the username. `users get integrations` returns the integration assignments, not a user, because `integrations` is a separate route.
 
 ### Update a user
 
@@ -132,7 +132,7 @@ fabric agent-stream api-keys list --agent-id <surface-id>
 fabric agent-stream api-keys get <key-id>
 ```
 
-`list` prints `KEY ID  SURFACE  CLIENT ID  STATUS`, for every Surface or, with `--agent-id`, for one. `get` prints the key's metadata: its Surface, `client_id`, labels, `issuer`, and `status`. The secret is never returned. With no keys, the table reads `No API keys yet.`, or `No matching API keys.` with `--agent-id`.
+`list` prints `KEY ID  SURFACE  CLIENT ID  STATUS  CREATED`, for every Surface or, with `--agent-id`, for one. `get` prints the key's metadata: its Surface, `client_id`, labels, `issuer`, and `status`. The secret is never returned. With no keys, the table reads `No API keys yet.`, or `No matching API keys.` with `--agent-id`.
 
 ### Create an API key
 

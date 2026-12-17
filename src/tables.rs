@@ -419,6 +419,22 @@ pub static USERS: Layout = Layout {
     ],
 };
 
+/// The users of an Agent Stream, as `fabric agent-stream users list` shows
+/// them: the Agent Gateway columns, then the dashboard's NAME (the `name`
+/// that [`with_full_names`] adds) and LAST LOGIN.
+pub static AGENT_STREAM_USERS: Layout = Layout {
+    empty: "No users yet.",
+    columns: &[
+        col("USERNAME", &["username"]),
+        id(&["user_id", "id"]),
+        col("ROLE", &["role"]),
+        col("STATUS", &["status"]),
+        col("EMAIL", &["email"]),
+        col("NAME", &["name"]),
+        col("LAST LOGIN", &["last_logged_in"]),
+    ],
+};
+
 pub static JWT_STRATEGIES: Layout = Layout {
     empty: "No JWT verification strategies yet.",
     columns: &[
@@ -437,6 +453,23 @@ pub static SECRETS: Layout = Layout {
         whole("SECRET ID", &["secret_id"]),
         col("TYPE", &["secret_type"]),
         col("DESCRIPTION", &["description"]),
+    ],
+};
+
+/// The secrets of an Agent Stream, as `fabric agent-stream secrets list`
+/// shows them: the Agent Gateway columns, then the dashboard's TAGS, CREATED,
+/// and UPDATED. The list never holds a secret's value.
+pub static AGENT_STREAM_SECRETS: Layout = Layout {
+    empty: "No secrets yet.",
+    columns: &[
+        whole("NAME", &["name"]),
+        id(&["id"]),
+        whole("SECRET ID", &["secret_id"]),
+        col("TYPE", &["secret_type"]),
+        col("DESCRIPTION", &["description"]),
+        col("TAGS", &["tags"]),
+        col("CREATED", &["created_at"]),
+        col("UPDATED", &["updated_at"]),
     ],
 };
 
@@ -480,6 +513,19 @@ pub static API_KEYS: Layout = Layout {
         whole("SURFACE", &["agent_id"]),
         whole("CLIENT ID", &["client_id"]),
         col("STATUS", &["status"]),
+    ],
+};
+
+/// The API keys of an Agent Stream, as `fabric agent-stream api-keys list`
+/// shows them: the Agent Gateway columns, then the dashboard's CREATED.
+pub static AGENT_STREAM_API_KEYS: Layout = Layout {
+    empty: "No API keys yet.",
+    columns: &[
+        whole("KEY ID", &["key_id"]),
+        whole("SURFACE", &["agent_id"]),
+        whole("CLIENT ID", &["client_id"]),
+        col("STATUS", &["status"]),
+        col("CREATED", &["created_at"]),
     ],
 };
 
@@ -704,6 +750,38 @@ pub fn table_cell(text: &str) -> String {
 /// its value whole.
 pub fn whole_cell(text: &str) -> String {
     dash_if_blank(flatten(text))
+}
+
+/// `users` with a `name` added to each user that has a `first_name` or a
+/// `last_name`: the two joined with a space, as the dashboard's users page
+/// shows them. Anything that is not a list, and any entry that is not an
+/// object, is left as it is.
+pub fn with_full_names(users: &Value) -> Value {
+    let Value::Array(users) = users else {
+        return users.clone();
+    };
+    Value::Array(
+        users
+            .iter()
+            .map(|user| {
+                let mut user = user.clone();
+                let name = ["first_name", "last_name"]
+                    .iter()
+                    .filter_map(|field| {
+                        user.get(field)?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|part| !part.is_empty())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let (Value::Object(fields), false) = (&mut user, name.is_empty()) {
+                    fields.insert("name".to_owned(), Value::String(name));
+                }
+                user
+            })
+            .collect(),
+    )
 }
 
 /// An amount in US dollars to the cent, such as `$12.50`, or `-` when it is
@@ -1236,5 +1314,26 @@ mod tests {
         let rows = [json!({"id": "i", "name": "n", "transit": {"points": [{"x": 1}, {"x": 2}]}})];
 
         assert!(render_list(&SURFACES, &rows)[1].ends_with("2 items"));
+    }
+
+    #[test]
+    fn with_full_names_joins_the_first_and_last_name_and_skips_users_with_neither() {
+        let users = json!([
+            {"user_id": "u-1", "first_name": "Ana", "last_name": "Cruz"},
+            {"user_id": "u-2", "last_name": " Lee "},
+            {"user_id": "u-3", "first_name": "", "last_name": null},
+            "not a user"
+        ]);
+
+        assert_eq!(
+            with_full_names(&users),
+            json!([
+                {"user_id": "u-1", "first_name": "Ana", "last_name": "Cruz", "name": "Ana Cruz"},
+                {"user_id": "u-2", "last_name": " Lee ", "name": "Lee"},
+                {"user_id": "u-3", "first_name": "", "last_name": null},
+                "not a user"
+            ])
+        );
+        assert_eq!(with_full_names(&json!({"users": []})), json!({"users": []}));
     }
 }
