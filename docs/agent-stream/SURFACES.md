@@ -8,7 +8,7 @@ To add or change a cost or safety feature of a surface, such as a rate limit or 
 
 | Command | What it does |
 | --- | --- |
-| [`surfaces list`](#list-and-read-surfaces) | List surfaces: id, name, type, status, route, and when each was last saved. `--type llm` or `--type ide` shows the columns of that kind's dashboard page |
+| [`surfaces list`](#list-and-read-surfaces) | List surfaces: id, name, type, provider, model, status, route, and when each was last saved. `--type llm` or `--type ide` shows the columns of that kind's dashboard page |
 | [`surfaces get <id-or-name>`](#list-and-read-surfaces) | Show one surface as the whole JSON document Agent Stream keeps |
 | [`surfaces create`](#create-a-surface) | Create a surface from flags or a complete JSON document |
 | [`surfaces update <id-or-name>`](#change-a-surface) | Change fields with `--set`, `--unset`, `--add`, and `--remove`, or replace the surface with a JSON document |
@@ -25,7 +25,7 @@ fabric agent-stream surfaces get s-1a2b3c4d5e6f
 fabric agent-stream surfaces get "Sales hook"
 ```
 
-`surfaces list` prints the columns `ID`, `NAME`, `TYPE`, `STATUS`, `ROUTE`, and `UPDATED`. `UPDATED` is when the surface was last saved. Use `--output json` for the full surfaces.
+`surfaces list` prints the columns `ID`, `NAME`, `TYPE`, `PROVIDER`, `MODEL`, `STATUS`, `ROUTE`, and `UPDATED`. `PROVIDER` and `MODEL` show `-` for a surface that is not an `llm` surface. `UPDATED` is when the surface was last saved. `--type llm` adds `LAST USED`. Use `--output json` for the full surfaces.
 
 `--type` lists one kind of surface, with its ID first and then the columns of that kind's dashboard page:
 

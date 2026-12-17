@@ -192,7 +192,9 @@ pub static AGENT_STREAM_TEAMS: Layout = Layout {
 };
 
 /// The surfaces of an Agent Stream, as `fabric agent-stream surfaces list`
-/// shows them.
+/// shows them. PROVIDER and MODEL come from an `llm` surface's provider, the
+/// model from its `model`, else `name`, else `deployment_name`, as the
+/// dashboard's LLM page reads it; other surfaces show `-`.
 #[cfg(feature = "agent-stream")]
 pub static AGENT_STREAM_SURFACES: Layout = Layout {
     empty: "No surfaces yet.",
@@ -200,6 +202,8 @@ pub static AGENT_STREAM_SURFACES: Layout = Layout {
         id(&["id"]),
         whole("NAME", &["name"]),
         col("TYPE", &["pipe_type.type"]),
+        col("PROVIDER", &["pipe_type.provider.provider_type"]),
+        col("MODEL", &["pipe_type.provider.model", "pipe_type.provider.name", "pipe_type.provider.deployment_name"]),
         col("STATUS", &["status"]),
         col("ROUTE", &["route"]),
         col("UPDATED", &["updated_at"]),

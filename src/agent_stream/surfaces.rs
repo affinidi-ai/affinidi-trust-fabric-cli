@@ -1808,8 +1808,29 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "ID   NAME   TYPE     STATUS   ROUTE   UPDATED",
-                "s-1  Sales  webhook  enabled  /sales  2026-11-20T10:00:00Z",
+                "ID   NAME   TYPE     PROVIDER  MODEL  STATUS   ROUTE   UPDATED",
+                "s-1  Sales  webhook  -         -      enabled  /sales  2026-11-20T10:00:00Z",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_list_table_shows_the_provider_and_model_of_an_llm_surface() {
+        let rows = vec![
+            json!({"id": "s-2", "name": "Chat", "status": "enabled", "route": "/chat",
+                "pipe_type": {"type": "llm", "provider": {"provider_type": "openai", "model": "gpt-4o"}}}),
+            json!({"id": "s-3", "name": "Azure", "status": "enabled", "route": "/az",
+                "pipe_type": {"type": "llm", "provider": {"provider_type": "azure_openai", "model": "", "deployment_name": "prod-4o"}}}),
+        ];
+
+        let lines = tables::render_list(&tables::AGENT_STREAM_SURFACES, &rows);
+
+        assert_eq!(
+            lines,
+            [
+                "ID   NAME   TYPE  PROVIDER      MODEL    STATUS   ROUTE  UPDATED",
+                "s-2  Chat   llm   openai        gpt-4o   enabled  /chat  -",
+                "s-3  Azure  llm   azure_openai  prod-4o  enabled  /az    -",
             ]
         );
     }
