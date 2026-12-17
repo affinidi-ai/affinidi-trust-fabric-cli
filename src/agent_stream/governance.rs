@@ -115,8 +115,9 @@ pub enum GovernanceCommand {
 pub enum RecordCommand {
     /// List one page of a surface's governance records, newest first.
     ///
-    /// Shows the time, record id, outcome (`ok`, `blocked`, or `failed`),
-    /// model, tokens, cost, and position in the chain (SEQ). Prompts, answers
+    /// Shows the time, record id, outcome (`block`, `error`, `flag`, or
+    /// `allow`, as the dashboard shows it), model, tokens, cost in US dollars,
+    /// and position in the chain (SEQ). Prompts, answers
     /// and stage bodies are never shown in a list, even with --output json,
     /// where they are replaced with a placeholder.
     ///
@@ -476,7 +477,9 @@ fn next_cursor(headers: &reqwest::header::HeaderMap) -> Option<String> {
 }
 
 /// The row a record gets in the table of `records list`: its time, id,
-/// outcome, model, tokens, cost and chain position, and nothing else.
+/// outcome, model, tokens, cost as [`cost_text`] writes it, and chain
+/// position, and nothing else. `--output json` never uses this row, so it
+/// keeps the cost as Agent Stream sent it.
 fn summary_row(stored: &Value) -> Value {
     let record = &stored["record"];
     let metrics = record
@@ -489,7 +492,10 @@ fn summary_row(stored: &Value) -> Value {
         "outcome": outcome_of(record),
         "model": metrics.get("model"),
         "total_tokens": metrics.get("total_tokens"),
-        "cost": metrics.get("cost"),
+        "cost": metrics
+            .get("cost")
+            .and_then(Value::as_f64)
+            .map(cost_text),
         "seq": stored.get("seq"),
     })
 }
@@ -507,9 +513,22 @@ fn require_stored_record(stored: &Value) -> Result<()> {
     Ok(())
 }
 
-/// How a record's interaction ended, read off its stages the way Agent Stream
-/// reads it: `blocked` when any stage blocked it, else `failed` when any stage
-/// failed, else `ok`.
+/// A cost in US dollars as the dashboard's Governance Records page writes it:
+/// `$0.00` for zero or less, six decimals below one cent, else four.
+fn cost_text(cost: f64) -> String {
+    if cost <= 0.0 {
+        "$0.00".to_owned()
+    } else if cost < 0.01 {
+        format!("${cost:.6}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+/// How a record's interaction ended, in the words of the dashboard's
+/// Governance Records page: `block` when any stage blocked it, else `error`
+/// when any stage failed, else `flag` when any stage flagged it, else
+/// `allow`.
 fn outcome_of(record: &Value) -> &'static str {
     let outcomes: Vec<&str> = record
         .get("stages")
@@ -526,11 +545,13 @@ fn outcome_of(record: &Value) -> &'static str {
         })
         .unwrap_or_default();
     if outcomes.contains(&"block") {
-        "blocked"
+        "block"
     } else if outcomes.contains(&"error") {
-        "failed"
+        "error"
+    } else if outcomes.contains(&"flag") {
+        "flag"
     } else {
-        "ok"
+        "allow"
     }
 }
 
@@ -867,7 +888,7 @@ mod tests {
         let row = summary_row(&records[0]);
         assert_eq!(
             row,
-            json!({"timestamp": "2026-11-20T09:00:00Z", "record_id": "r1", "outcome": "blocked", "model": "gpt-4o", "total_tokens": 12, "cost": 0.01, "seq": 41})
+            json!({"timestamp": "2026-11-20T09:00:00Z", "record_id": "r1", "outcome": "block", "model": "gpt-4o", "total_tokens": 12, "cost": "$0.0100", "seq": 41})
         );
     }
 
@@ -997,10 +1018,44 @@ mod tests {
 
     #[test]
     fn test_outcome_of_follows_agent_stream() {
-        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "error"}, {"outcome": "block"}]})), "blocked");
-        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "allow"}, {"outcome": "error"}]})), "failed");
-        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "flag"}]})), "ok");
-        assert_eq!(outcome_of(&json!({})), "ok");
+        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "error"}, {"outcome": "block"}]})), "block");
+        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "allow"}, {"outcome": "error"}]})), "error");
+        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "allow"}, {"outcome": "flag"}]})), "flag");
+        assert_eq!(outcome_of(&json!({"stages": [{"outcome": "allow"}]})), "allow");
+        assert_eq!(outcome_of(&json!({})), "allow");
+    }
+
+    #[test]
+    fn the_table_shows_the_dashboard_outcome_tokens_and_cost_and_json_keeps_the_number() {
+        let stored = json!({
+            "record": {"record_id": "r1", "timestamp": "2026-12-17T01:00:00Z", "stages": [{"outcome": "allow"}],
+                "metrics": {"model": "gpt-4o-mini", "total_tokens": 10, "cost": 7.5e-6}},
+            "seq": 3
+        });
+
+        let lines = tables::render_scoped(&tables::GOVERNANCE_RECORDS, &[summary_row(&stored)], Scope::All);
+        let json = list_json(vec![stored], None);
+
+        assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>()[2..6], ["allow", "gpt-4o-mini", "10", "$0.000008"]);
+        assert_eq!(json["records"][0]["record"]["metrics"]["cost"], 7.5e-6);
+    }
+
+    #[test]
+    fn cost_text_matches_the_dashboard() {
+        assert_eq!(cost_text(0.0), "$0.00");
+        assert_eq!(cost_text(-1.0), "$0.00");
+        assert_eq!(cost_text(7.5e-6), "$0.000008");
+        assert_eq!(cost_text(0.0099), "$0.009900");
+        assert_eq!(cost_text(0.01), "$0.0100");
+        assert_eq!(cost_text(1.23456), "$1.2346");
+    }
+
+    #[test]
+    fn a_missing_cost_shows_a_dash_and_json_keeps_the_number() {
+        let stored = json!({"record": {"record_id": "r1", "stages": [], "metrics": {"total_tokens": 10}}, "seq": 1});
+        assert_eq!(summary_row(&stored)["cost"], Value::Null);
+        assert_eq!(summary_row(&stored)["outcome"], "allow");
+        assert_eq!(summary_row(&stored)["total_tokens"], 10);
     }
 
     #[tokio::test]

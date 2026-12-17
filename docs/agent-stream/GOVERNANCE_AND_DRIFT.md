@@ -65,10 +65,10 @@ fabric agent-stream governance records list --surface support-bot
 | --- | --- |
 | `TIMESTAMP` | `record.timestamp` |
 | `ID` | `record.record_id` |
-| `OUTCOME` | `blocked` when a stage blocked the call, else `failed` when a stage failed, else `ok`, as Agent Stream reads it |
+| `OUTCOME` | `block` when a stage blocked the call, else `error` when a stage failed, else `flag` when a stage flagged it, else `allow`, the words the dashboard's Governance Records page uses |
 | `MODEL` | `record.metrics.model` |
 | `TOKENS` | `record.metrics.total_tokens` |
-| `COST` | `record.metrics.cost` |
+| `COST` | `record.metrics.cost` in US dollars, written as the dashboard writes it: `$0.00` for zero, six decimals below one cent (`$0.000008`), else four (`$0.0125`). `--output json` keeps the number as Agent Stream sent it |
 | `SEQ` | `seq`, the record's place in the surface's chain |
 
 | Flag | Meaning |
@@ -76,7 +76,7 @@ fabric agent-stream governance records list --surface support-bot
 | `--surface` | The surface whose records to list. Required |
 | `--limit` | Records on the page, from 1 to 500. Defaults to 50 |
 | `--cursor` | The cursor of the page to read, as the previous page printed it |
-| `--outcome` | Only `ok`, `blocked` or `failed` records, comma-separated |
+| `--outcome` | Only `ok`, `blocked` or `failed` records, comma-separated. These are the words Agent Stream's filter takes: `blocked` lists the `block` rows, `failed` the `error` rows, and `ok` the `allow` and `flag` rows |
 | `--stage` | Only records blocked or failed at these stages, comma-separated, such as `judge,jury` |
 | `--since` / `--until` | Only records at or after, or before, a time. See [Times](#times) |
 | `--order` | `desc` (newest first, the default) or `asc` (oldest first, starting from the first record) |
