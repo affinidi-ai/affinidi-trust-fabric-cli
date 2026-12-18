@@ -57,7 +57,7 @@ fabric agent-stream providers get openai
 fabric agent-stream providers models openai
 ```
 
-- `list` prints `ID  NAME  SOURCE  SCHEMA  ENABLED  STATUS  ENDPOINTS  MODELS`. SCHEMA is the provider's `api_schema`, STATUS is `enabled` or `disabled`, and ENDPOINTS and MODELS count the provider's endpoints and models. A provider with no `enabled` counts as enabled, because Agent Stream treats it that way.
+- `list` prints `ID  NAME  SOURCE  SCHEMA  STATUS  ENDPOINTS  MODELS`. SCHEMA is the provider's `api_schema`, STATUS is `enabled` or `disabled`, and ENDPOINTS and MODELS count the provider's endpoints and models. A provider with no `enabled` counts as enabled, because Agent Stream treats it that way.
 - `list --output json` prints each provider as Agent Stream keeps it, with a `source` field added.
 - In `models`, ENABLED is `no` only for a model whose `enabled` is false: Agent Stream treats a model with no `enabled` as enabled, so `enable-model` on such a model sends nothing. INPUT and OUTPUT are USD per 1,000 tokens, and `-` means the catalog sets no price.
 
@@ -84,7 +84,7 @@ fabric agent-stream providers create --file provider.json --dry-run
 | `--dry-run` | Read the catalog, check the provider and the custom catalog it would send as a save does, show the new provider, and save nothing |
 
 - A new provider always goes into the custom catalog, so a refresh doesn't remove it.
-- The provider is saved with `enabled` true unless `--disabled` is given or a `--file` document sets `enabled` itself. Agent Stream treats a provider with no `enabled` as on, but the dashboard's provider list shows it as disabled, so the CLI always writes it. `list` shows ENABLED `no` only for a provider whose `enabled` is false.
+- The provider is saved with `enabled` true unless `--disabled` is given or a `--file` document sets `enabled` itself. Agent Stream treats a provider with no `enabled` as on, but the dashboard's provider list shows it as disabled, so the CLI always writes it. `list` shows STATUS `disabled` only for a provider whose `enabled` is false.
 - Its id can't be one another provider, built-in or custom, already has, whatever its case.
 - If an id is a built-in provider's, the refusal points to `providers update <id>` instead; the next catalog refresh undoes a change made that way.
 - If an id is already a custom provider's, an earlier `create` may have saved it, for example one whose answer was lost after a timeout or a 502 or 504 from a proxy; see it with `providers get <id>`. Pressing Ctrl-C while a save is running prints nothing, and the change may have been saved too.

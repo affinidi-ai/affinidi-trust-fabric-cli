@@ -58,9 +58,9 @@ pub enum ProviderCommand {
     ///
     /// SOURCE is `built-in` for a provider Agent Stream ships, which a catalog
     /// refresh replaces, and `custom` for one added here or in the dashboard.
-    /// ENABLED is `no` only for a provider with `enabled` set to false, since
-    /// Agent Stream treats one with no `enabled` as on. MODELS is the number
-    /// of models it lists. --output json prints each
+    /// STATUS is `disabled` only for a provider with `enabled` set to false,
+    /// since Agent Stream treats one with no `enabled` as on. MODELS is the
+    /// number of models it lists. --output json prints each
     /// provider as Agent Stream keeps it, with `source` added.
     ///
     /// A provider holding a field that looks like a credential gets a
@@ -1632,8 +1632,8 @@ fn describe(value: Option<&Value>) -> String {
 }
 
 /// The row of `providers list` in table output: the dashboard's schema,
-/// status, endpoint count, and model count, with the source and the ENABLED
-/// the CLI already showed.
+/// status, endpoint count, and model count, with the source the CLI already
+/// showed.
 fn list_row(provider: &Value) -> Value {
     let count = |field: &str| {
         provider
@@ -1648,7 +1648,6 @@ fn list_row(provider: &Value) -> Value {
         "name": text_field(provider, "name"),
         "source": text_field(provider, "source"),
         "api_schema": text_field(provider, "api_schema"),
-        "enabled": if on { "yes" } else { "no" },
         "status": if on { "enabled" } else { "disabled" },
         "endpoint_count": count("endpoints"),
         "model_count": count("models"),
@@ -1767,11 +1766,11 @@ mod tests {
         assert_eq!(
             rows,
             [
-                json!({"enum_value":"openai","name":"OpenAI","source":"built-in","api_schema":"","enabled":"yes",
+                json!({"enum_value":"openai","name":"OpenAI","source":"built-in","api_schema":"",
                     "status":"enabled","endpoint_count":0,"model_count":2}),
-                json!({"enum_value":"acme","name":"Acme","source":"custom","api_schema":"","enabled":"yes",
+                json!({"enum_value":"acme","name":"Acme","source":"custom","api_schema":"",
                     "status":"enabled","endpoint_count":0,"model_count":1}),
-                json!({"enum_value":"other","name":"Other","source":"custom","api_schema":"","enabled":"yes",
+                json!({"enum_value":"other","name":"Other","source":"custom","api_schema":"",
                     "status":"enabled","endpoint_count":0,"model_count":0}),
             ]
         );
@@ -1790,9 +1789,9 @@ mod tests {
         assert_eq!(
             tables::render_list(&tables::AGENT_STREAM_PROVIDERS, &rows),
             [
-                "ID      NAME    SOURCE    SCHEMA  ENABLED  STATUS    ENDPOINTS  MODELS",
-                "openai  OpenAI  built-in  openai  yes      enabled   2          1",
-                "acme    Acme    custom    -       no       disabled  0          0",
+                "ID      NAME    SOURCE    SCHEMA  STATUS    ENDPOINTS  MODELS",
+                "openai  OpenAI  built-in  openai  enabled   2          1",
+                "acme    Acme    custom    -       disabled  0          0",
             ]
         );
     }
