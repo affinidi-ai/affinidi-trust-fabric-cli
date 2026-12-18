@@ -44,7 +44,19 @@ ID=$(fabric agent-gateway -o json surfaces create ... | jq -r .surface_id)
 
 In table mode, `create` prints a confirmation line (and `surfaces create` adds a short summary), so use `--output json` to capture the new ID.
 
-Some secrets are shown only once, such as a token or API key secret. In table mode, the CLI prints that secret **alone on standard output**. The confirmation line and a `note:` go to standard error, so `$(...)` captures just the secret. With `--output json` it prints the whole response, and the `note:` still goes to standard error.
+Some secrets are shown only once, such as a token or API key secret. In table mode, the CLI prints that secret **alone on standard output**, so `$(...)` captures just the secret. A result block goes to standard error:
+
+```
+Created access token 'ci-read'
+  id: <id>
+  expires: 2027-03-08T02:30:00Z, in 90 days by default; --expires-at sets another
+  secret: on standard output (your file or pipe), shown only this once; keep it safe
+```
+
+- The first line names what was made, and the ID is always on its own `id:` line. When the answer has no name, the first line has none.
+- `expires:` shows when the token or key expires, and how far away that is. The hint after it appears only when the CLI picked the 90-day default. The line is left out when the answer gives no expiry.
+- `secret:` says `printed below, shown only this once; store it securely now` when standard output is a terminal, and the text above when it is a file or a pipe.
+- With `--output json` the CLI prints the whole response, and one `note:` line about the secret goes to standard error.
 
 ## Call an endpoint with no dedicated command
 
@@ -69,6 +81,24 @@ Good to know:
 - A call whose response is a JSON array prints a `NAME  ID  DESCRIPTION` table. Any other response prints as formatted JSON.
 - The `api` table never cuts a value.
 
+### On Agent Stream
+
+`fabric agent-stream api` works the same way, with the current Agent Stream connection's token:
+
+```sh
+fabric agent-stream api get /v1/version
+fabric agent-stream api get /v1/policy-definitions
+echo '{"provider_type": "oauth2_client_credentials", "token_endpoint": "https://oauth2.googleapis.com/token"}' \
+  | fabric agent-stream api post /v1/credential-providers/validate --file -
+```
+
+Good to know:
+
+- Write paths without `/api`, which the CLI adds, so `/v1/pipes` goes to `/api/v1/pipes`.
+- Responses print as Agent Stream sent them, so `api get` shows values that the dedicated commands mask.
+- A body that still carries a masked placeholder is refused before it is sent. That covers `<hidden; pass --reveal to show>` and the placeholder `integrations get` puts in place of a credential, `<hidden; put the real value back before sending>`.
+- Some Agent Stream actions have no dedicated command on purpose, such as testing or triggering an integration, which send real messages. The [configuration guide](agent-stream/CONFIGURATION.md#test-or-trigger-an-integration) lists the `api` calls.
+
 ## Manage other resources
 
 ```sh
@@ -89,7 +119,9 @@ Several resources share the same five commands:
 `--file -` reads the document from standard input. The ID is sent as given: these commands don't look up names, except `certificates`, which also accepts a certificate's name.
 
 > [!CAUTION]
-> `delete` runs as soon as the command runs. There is no confirmation prompt and no `--yes` flag.
+> On Agent Gateway, `delete` runs as soon as the command runs. There is no confirmation prompt and no `--yes` flag.
+
+On Agent Stream, these groups have their own guides, and every `delete` asks first. Pass `--yes` (or `-y`) to skip the question in a script. Without a terminal and without `--yes`, the command refuses and sends nothing. See [Agent Stream connections](agent-stream/CONNECTIONS.md), [secrets and credentials](agent-stream/SECRETS_AND_CREDENTIALS.md), [identity and access](agent-stream/IDENTITY_AND_ACCESS.md), and [configuration](agent-stream/CONFIGURATION.md).
 
 `update` sends the document as an HTTP `PUT`. What happens to fields the document leaves out depends on the resource:
 
@@ -157,7 +189,16 @@ An empty list prints a short line instead of a table:
 ### Standard error
 
 - Notes, warnings, and errors on standard error start with `note:`, `warning:`, or `error:`.
-- The browser sign-in instructions (opening the browser, the URL to visit) and confirmation prompts stay plain, and so does the confirmation line that moves to standard error when a secret is printed.
+- With `--output json`, the error of a failed command is one line holding a JSON object instead of the `error:` line, such as `{"error":"<message>","status":404}`. `status` is there only when the error came from an HTTP answer. Notes and warnings keep their `note:` and `warning:` lines. Argument errors (exit code `2`) stay plain text, because they are found before `--output` is read.
+- The browser sign-in instructions (opening the browser, the URL to visit) and confirmation prompts stay plain, and so does the result block that goes to standard error when a secret is printed.
+
+Token and API key `create` and `rotate` follow these rules for what they print on standard error. Other commands will follow them in a later release.
+
+1. Facts about the result go in the labelled result block, never as `note:`.
+2. Risk warnings keep `warning:` and print before the result, so they are seen before a secret or a change. One warning per line.
+3. The same warning text prints once per run. Lines of the same kind become one line that lists the items.
+4. Lines about the run, such as where the token or host came from, print once per run, first.
+5. At most one hint line, printed last.
 
 ## How errors print
 
@@ -189,6 +230,7 @@ The gateway builds these messages from the underlying apply or connection error,
 | A refusal, in the gateway's own words, that names the permission it needed | The gateway's wording, unchanged, for example `access token scope does not include 'access_tokens.view'` |
 | A refusal that names only the permission | `missing required scope '<permission>'` |
 | `401` | `gateway rejected the bearer token:` followed by the gateway's reason |
+| `401` to `identities transfer` with the error `Current owner authorization rejected` | That the transfer's `current_owner_authorization` was rejected, not the token, with how to check whether an earlier transfer went through and the gateway's reason; see [Transfer an identity](IDENTITY_AND_ACCESS.md#transfer-an-identity) |
 
 The gateway's own wording tells a role that lacks the permission apart from a personal access token whose scopes leave it out.
 
@@ -196,14 +238,14 @@ The gateway's own wording tells a role that lacks the permission apart from a pe
 
 | Variable | Used by | Effect |
 | --- | --- | --- |
-| `FABRIC_CONNECTION` | every command | Selects a saved connection, like `--connection` |
-| `FABRIC_HOST` | every command, `login` | Overrides the gateway host, like `--host` |
-| `FABRIC_TOKEN` | every command, `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line |
-| `FABRIC_PAT` | `login --pat` | Supplies the personal access token. Read only when `--pat` is given |
-| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` | HTTP Basic credentials for the Prometheus route. Set both or neither |
+| `FABRIC_CONNECTION` | every `fabric agent-gateway` command | Selects a saved Agent Gateway connection, like `--connection`. `fabric agent-stream` commands don't read it |
+| `FABRIC_HOST` | every command of both products, including `login` | Overrides the appliance host, like `--host` |
+| `FABRIC_TOKEN` | every command of both products, including `login` | Supplies a bearer token, like `--token`. Prefer it to typing the token on the command line. Both products read it, and a token without a product prefix, such as a browser session token, goes to whichever host the command targets once that host answers as the right product, and for an Agent Gateway command also when the host's answer can't be read; see [A command aimed at the other product is stopped](AUTHENTICATION.md#a-command-aimed-at-the-other-product-is-stopped) |
+| `FABRIC_PAT` | `fabric agent-gateway login --pat` | Supplies the personal access token. Read only when `--pat` is given |
+| `FABRIC_METRICS_USERNAME`, `FABRIC_METRICS_PASSWORD` | `metrics scrape` of both products | HTTP Basic credentials for the Prometheus route. Set both or neither. Both products read the same pair, so a password exported for one appliance goes to whichever host the command targets |
 
 > [!IMPORTANT]
-> With a saved connection selected, `FABRIC_HOST`, `FABRIC_TOKEN`, `--host`, and `--token` override its host or token for one command. With no saved connection selected, set **both** `FABRIC_HOST` and `FABRIC_TOKEN` and every command runs without `login` and without the OS credential store, which suits CI and Linux servers with no desktop session. With only one of them, a command fails with `no gateway connection configured`. See [Run without a saved connection](AUTHENTICATION.md#run-without-a-saved-connection).
+> With a saved connection selected, `FABRIC_HOST`, `FABRIC_TOKEN`, `--host`, and `--token` override its host or token for one command. With no saved connection selected, set **both** `FABRIC_HOST` and `FABRIC_TOKEN` and every command runs without `login` and without the OS credential store, which suits CI and Linux servers with no desktop session. With only one of them, an Agent Gateway command fails with `no Agent Gateway connection configured`, and an Agent Stream command with `no Agent Stream connection configured`. See [Run without a saved connection](AUTHENTICATION.md#run-without-a-saved-connection).
 
 A saved connection's host and token live in the configuration file and the OS credential store, described in [Authentication](AUTHENTICATION.md#tokens-live-in-the-os-credential-store).
 
@@ -212,8 +254,8 @@ A saved connection's host and token live in the configuration file and the OS cr
 | Code | Meaning |
 | --- | --- |
 | `0` | The command succeeded |
-| `1` | The command failed. The reason is printed on standard error, starting with `error:` |
-| `2` | The arguments were invalid, for example an unknown flag or a missing required value |
+| `1` | The command failed. The reason is printed on standard error, starting with `error:`, or as one JSON object with `--output json` |
+| `2` | The arguments were invalid, for example an unknown flag or a missing required value. The reason is always plain text |
 | `3` | A `--dry-run` could only run the checks on this machine, because the gateway's checks could not run. Nothing was saved |
 
 `whoami` exits `0` even when the token is rejected; read its `authenticated` field (see [Check who you are signed in as](AUTHENTICATION.md#check-who-you-are-signed-in-as)).

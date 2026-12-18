@@ -1,6 +1,6 @@
 # Authentication
 
-Sign in to an Agent Gateway, manage saved connections, and use personal access tokens for automation.
+Sign in to an Agent Gateway or an Agent Stream, manage saved connections, and use personal access tokens for automation.
 
 ## Commands at a glance
 
@@ -19,7 +19,7 @@ Sign in to an Agent Gateway, manage saved connections, and use personal access t
 | [`tokens revoke <id>`](#revoke-a-token) | Revoke a token |
 | [`tokens rotate <id>`](#rotate-a-token) | Replace a token's secret, keeping its ID |
 
-All commands start with `fabric agent-gateway`. Where tokens are stored, which host they go to, and how long sessions and requests last are covered in [How connections and tokens behave](#how-connections-and-tokens-behave).
+All commands in this table start with `fabric agent-gateway`; Agent Stream has its own, in [Agent Stream](#agent-stream). Where tokens are stored, which host they go to, and how long sessions and requests last are covered in [How connections and tokens behave](#how-connections-and-tokens-behave).
 
 ## Login
 
@@ -35,10 +35,11 @@ The `https://` scheme may be omitted: bare gateway hostnames default to HTTPS.
 
 The flow is:
 
-1. The CLI starts a temporary listener on `127.0.0.1` and opens `/api/auth/cli/authorize` in your browser.
-2. You sign in with passkey or SSO. If you are already signed in, the browser continues immediately.
-3. The gateway redirects back to `http://127.0.0.1:<port>/callback` with a single-use code.
-4. The CLI exchanges the code plus a PKCE verifier for the session token over a direct back channel. The token never appears in a browser URL or history.
+1. The CLI asks the host which product it is, without a token, and stops when it is an Agent Stream (see [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped)).
+2. The CLI starts a temporary listener on `127.0.0.1` and opens `/api/auth/cli/authorize` in your browser.
+3. You sign in with passkey or SSO. If you are already signed in, the browser continues immediately.
+4. The gateway redirects back to `http://127.0.0.1:<port>/callback` with a single-use code.
+5. The CLI exchanges the code plus a PKCE verifier for the session token over a direct back channel. The token never appears in a browser URL or history.
 
 The captured token is validated with `/api/auth/check`, then stored in the OS credential store (see [Tokens live in the OS credential store](#tokens-live-in-the-os-credential-store)).
 
@@ -76,7 +77,7 @@ With none of those, the CLI prompts for it without echoing.
 
 Before storing anything, the CLI checks the token:
 
-- A value without the `agpat_` prefix is refused before anything is sent.
+- A value without the `agpat_` prefix is refused before the token is sent.
 - The token is checked against `/v1/token-info`. Only a `200` passes, so a token the gateway doesn't accept, such as a revoked one, or any other answer saves nothing.
 - A token that passes is saved to the OS credential store under the connection, the same way a session login is.
 
@@ -199,6 +200,7 @@ fabric agent-gateway tokens get <token-id>
 | `STATUS` | `REVOKED` once the token has been revoked or has expired, `ACTIVE` otherwise |
 | `SCOPES` | Scope names joined with commas, up to 40 characters, ending with `+N more` for the ones that didn't fit. A name is never cut in half. A token created with `--full-role` shows `full role` |
 | `CREATED`, `EXPIRES` | Creation and expiry times |
+| `LAST USED` | When the token was last used, or `-` when it has not been used since it was created or last rotated. The time can be up to a minute behind |
 
 `get` prints the token's whole record as JSON. `get` and `--output json` show the full scope list.
 
@@ -223,7 +225,7 @@ fabric agent-gateway tokens create --file token.json
 | `--description` | What the token is for |
 | `--scope` | A scope to grant; repeat it for each scope. A token needs at least one, or `--full-role` |
 | `--full-role` | Carry your whole role instead of listed scopes. Can't be combined with `--scope` |
-| `--expires-at` | An RFC 3339 timestamp, such as `2027-01-01T00:00:00Z`. Defaults to 90 days from now |
+| `--expires-at` | An RFC 3339 timestamp with a time and an offset, such as `2027-01-01T00:00:00Z` or `2027-01-01T08:00:00+08:00`. A date alone, such as `2027-01-01`, is refused, and the error shows the start and the end of that day to pick from. A time or date before 1970 is refused as already past. Any other value, such as a time with no offset or a day that does not exist, is refused with both full forms. Defaults to 90 days from now |
 | `--required-header`, `--resource-pattern` | Narrow where the token works. See [Limit where a token works](#limit-where-a-token-works) |
 | `--file` | A complete creation document (`-` reads standard input). The other creation flags, except `--full-role`, are ignored. The document still needs scopes (or `--full-role`) |
 
@@ -231,13 +233,14 @@ The gateway keeps only a hash of the secret, so creation is the one time it is s
 
 | Output | Standard output | Standard error |
 | --- | --- | --- |
-| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | `Created access token '<id>'` and a `note:` about the secret |
+| Table (default) | The secret alone, so `PAT=$(fabric agent-gateway tokens create ...)` captures just that | A result block: `Created access token '<name>'`, then `  id:`, `  expires:`, and `  secret:` lines (see [Capture a new ID or secret](SCRIPTING_AND_OUTPUT.md#capture-a-new-id-or-secret)) |
 | `--output json` | The whole response, secret included | The `note:` about the secret |
 
 Good to know:
 
-- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
-- In table mode, a secret containing control characters is not printed, even though the token has been created. The CLI tells you to revoke the token, or rotate it with `--output json` to get a new secret.
+- The CLI never asks for a token with no expiry. Omitting `--expires-at`, or leaving `expires_at` empty or null in a `--file` body, gives 90 days, so give a later date for a long-lived token. The `expires:` line then ends with `in 90 days by default; --expires-at sets another`. The gateway refuses, with a `400`, a date that isn't in the future or is more than 3650 days (10 years) ahead.
+- When the answer has no name, the first line is `Created access token` with no name, and the ID still sits on the `id:` line.
+- In table mode, a secret containing control characters is not printed, even though the token has been created. The error names the token and its ID, such as `Created access token 'ci-read' (id: <id>) but its secret contains control characters and was not printed`, and tells you to revoke the token, or rotate it with `--output json` to get a new secret.
 
 <details>
 <summary>Why the gateway refuses a scope</summary>
@@ -275,7 +278,7 @@ fabric agent-gateway tokens revoke <token-id> --yes
 
 `revoke` asks `Revoke access token '<name>' (<id>) on <host>? [y/N]` on standard error and revokes only on `y` or `yes`. Any other answer leaves the token alone and exits successfully. Pass `--yes` or `-y` to skip the prompt.
 
-When standard input isn't a terminal the prompt could never be answered, so `revoke` without `--yes` fails there and sends nothing.
+When standard input isn't a terminal the prompt could never be answered, so `revoke` without `--yes` fails there and sends nothing. `revoke` reads the token before it asks, to name it. When that read answers 404, it stops without asking or changing anything, because the token doesn't exist or this login can't see it. `--yes` skips the read and sends the revoke anyway.
 
 > [!CAUTION]
 > A revoke can't be undone. If this CLI is logged in with the token you revoke, that saved connection stops working too.
@@ -286,7 +289,7 @@ When standard input isn't a terminal the prompt could never be answered, so `rev
 fabric agent-gateway tokens rotate <token-id> --yes
 ```
 
-`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively.
+`rotate` replaces a personal access token's secret while keeping its ID, name, and scopes. Without `--yes` (or `-y`) it asks for confirmation, and it refuses to run non-interactively. Like `revoke`, it reads the token first and stops without asking when that read answers 404. It prints the new secret as `create` does, under `Rotated access token`, with the token's name when the answer has one, then the `id:` line.
 
 > [!CAUTION]
 > The old secret stops working immediately, and the new one is shown only once. Update every script that uses the token.
@@ -333,13 +336,15 @@ A saved token is only sent to the host it was saved for. `--host` with a differe
 
 > [!NOTE]
 > When both `FABRIC_TOKEN` and `FABRIC_HOST` come from the environment, the CLI prints one note on standard error naming the host. Otherwise a `FABRIC_HOST` set by a project file would receive a `FABRIC_TOKEN` from your shell profile without a word. A typed `--token` or `--host`, or a host from the saved connection, prints no note.
+>
+> `metrics scrape` on either product reads the same `FABRIC_METRICS_USERNAME` and `FABRIC_METRICS_PASSWORD` variables, so a password exported for one appliance is sent to whichever host the command targets.
 
 ### `--host` and `--token` last for one command
 
 The global `--host` and `--token` options, and `FABRIC_HOST` and `FABRIC_TOKEN`, apply to a single command and are never saved.
 
 - With a saved connection selected, by `--connection`, `FABRIC_CONNECTION`, or the current connection, they override that connection's host or token for this command. A command given both never opens the OS credential store.
-- With no saved connection selected, a command needs both of them, as described below. With only one, it fails with `no gateway connection configured`, which says to run `login` or set both.
+- With no saved connection selected, a command needs both of them, as described below. With only one, it fails with `no Agent Gateway connection configured`, which says to run `login` or set both.
 
 ### Run without a saved connection
 
@@ -356,6 +361,7 @@ fabric agent-gateway surfaces list --output json
 - `--connection` (or `FABRIC_CONNECTION`) naming a connection that isn't saved still fails, so a typo can't send the token somewhere unexpected.
 - `login`, `logout`, and `config` work on saved connections, so they still need the credential store.
 - The usual host checks apply: plain `http://` to a host other than this machine needs `--allow-http`, and the CLI prints a note naming the host when both values come from the environment.
+- Because the host was given on this run, the CLI first asks it which product it is, without the token, and refuses a host that answers as the other product. See [A command aimed at the other product is stopped](#a-command-aimed-at-the-other-product-is-stopped).
 
 ### Keep tokens out of shell history
 
@@ -380,8 +386,71 @@ There is no separate refresh token. Once the session has been idle past the time
 - A plain `http://` host other than this machine, typed with `--host` or set in `FABRIC_HOST` (including on `login`), is refused unless you pass `--allow-http`, because the token would be sent unencrypted. With `--allow-http` the CLI warns on standard error. `--allow-http` is a flag only, with no environment variable.
 - A saved connection that uses plain `http` to a remote host prints a warning once per host in a run.
 
+## Agent Stream
+
+`fabric agent-stream` has its own `login`, `logout`, `whoami`, `config`, and `tokens`, and keeps its connections apart from the Agent Gateway ones.
+
+| Command | What it does |
+| --- | --- |
+| `fabric agent-stream login` | Sign in with a token and save the connection |
+| `fabric agent-stream config list` / `use <name>` / `remove <name>` | List, pick, or forget saved Agent Stream connections, without contacting Agent Stream |
+| `fabric agent-stream logout` | Forget a connection, and end its session on Agent Stream when the saved token is a session token |
+| `fabric agent-stream whoami` | Show the current connection and check its token live |
+| `fabric agent-stream tokens` | List, get, create, revoke, and rotate Agent Stream access tokens, and list the scopes a token can have |
+
+### Sign in to an Agent Stream
+
+There is no browser sign-in from the CLI. `login` takes an Agent Stream access token (`aspat_...`, or the older `atgpat_...`), or the session token of a browser signed in to Agent Stream, and checks it with Agent Stream before anything is saved:
+
+```sh
+fabric agent-stream login --host https://stream.example.com
+printf '%s' "$ASPAT" | fabric agent-stream login --host https://stream.example.com --token-stdin
+fabric agent-stream --connection production login --host https://stream.example.com --token-stdin < token.txt
+fabric agent-stream whoami
+```
+
+- With no token given by `--token`, `FABRIC_TOKEN`, `--token-stdin`, or `--paste`, `login` reads piped standard input as the token, and at a terminal asks for it without echo. `--paste` asks at the terminal even when standard input is piped.
+- A token given with `--token` or `FABRIC_TOKEN` can't be combined with `--token-stdin` or `--paste`; `login` refuses before anything is sent.
+- The connection is saved under `--connection`, or `default`, and becomes the current Agent Stream connection.
+- `fabric agent-stream logout` cannot revoke an access token, because Agent Stream cannot tell the CLI which token it is. It prints how to revoke it instead.
+
+### Agent Stream connections are saved apart
+
+Each product has its own saved connections, so both can have one named `default` without touching each other:
+
+| | Agent Gateway | Agent Stream |
+| --- | --- | --- |
+| Connections file, beside each other in the configuration directory above | `config.toml` | `agent-stream.toml` |
+| Credential-store service | `affinidi-trust-fabric-cli` | `affinidi-trust-fabric-cli/agent-stream` |
+| Selected with | `--connection` or `FABRIC_CONNECTION` | `--connection` only |
+
+- `fabric agent-stream config` lists and changes only `agent-stream.toml`, and `fabric agent-gateway config` only `config.toml`. An Agent Gateway connection is never used by an Agent Stream command, or the other way around.
+- `FABRIC_CONNECTION` names an Agent Gateway connection, so Agent Stream commands don't read it.
+- `FABRIC_HOST` and `FABRIC_TOKEN` are read by both products. With only one of them and no saved connection, an Agent Stream command fails with `no Agent Stream connection configured`.
+- These rules from [How connections and tokens behave](#how-connections-and-tokens-behave) apply to Agent Stream commands too: [a saved token only goes to its own host](#a-saved-token-only-goes-to-its-own-host) unless you pass `--allow-host-override`, [`--host` and `--token` last for one command](#--host-and---token-last-for-one-command), a command given both a host and a token [runs without a saved connection](#run-without-a-saved-connection), and a plain `http://` host other than this machine needs `--allow-http`. The files, the credential-store service, and how a connection is selected differ, as the table above shows.
+- Connections saved before this version are all Agent Gateway connections, in `config.toml`, and stay as they are.
+
+### A command aimed at the other product is stopped
+
+Both products answer on similar routes, so a command for one product could otherwise send a token to the other. Before a token is sent, every command checks that it is aimed at the right product, as far as the token and the host show it:
+
+- A token whose prefix names the other product is refused before the token is sent: an Agent Gateway command refuses an `aspat_` or `atgpat_` token, and an Agent Stream command refuses an `agpat_` token.
+- When the host was given on this run, with `--host` or `FABRIC_HOST`, or the token was given on this run and has no product prefix, such as a browser session token, the CLI first asks the host which product it is. It asks without the token, through the public route `/api/v1/permissions/public`, and waits at most 10 seconds. A host that answers as the other product is refused, and nothing more is sent. `login` on either product asks before it reads the token, and Agent Gateway's before it opens the browser.
+- This question can come before a command's own checks of its input, such as a bad id or a document it refuses. So a command refused for its input may already have asked the host, without the token. That is why the guides say a refused command stops before the token or the request is sent.
+- A saved connection used with its own saved token is not asked, because the host and the token belong to that product's store.
+- A token without a product prefix, such as a browser session token, can't be traced to a product, so it goes to whichever host the command targets once that host answers as the right product. For example, an Agent Gateway session token given to `fabric agent-stream --host https://stream.example.com` is sent to that Agent Stream.
+- When the host can't be read, an Agent Gateway command carries on, and an Agent Stream command stops before the token is sent.
+- The interactive shell asks a host once for the whole session.
+
+The refusal names the command group to use instead, for example:
+
+```text
+https://stream.example.com is an Agent Stream, not an Agent Gateway; run the command as `fabric agent-stream ...` instead
+```
+
 ## Related
 
 - [Scripting and output](SCRIPTING_AND_OUTPUT.md): environment variables, JSON output, and exit codes
 - [Identity and access](IDENTITY_AND_ACCESS.md): users, API keys, and tenant ownership
 - [Interactive shell](INTERACTIVE_SHELL.md): shell defaults for a connection
+- [Agent Stream quickstart](agent-stream/QUICKSTART.md): sign in to an Agent Stream and put a model behind a surface

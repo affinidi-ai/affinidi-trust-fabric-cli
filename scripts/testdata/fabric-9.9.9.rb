@@ -16,7 +16,7 @@ cask "fabric" do
 
   url "https://github.com/affinidi-ai/affinidi-trust-fabric-cli/releases/download/v#{version}/fabric-#{version}-#{arch}-apple-darwin.tar.gz"
   name "fabric"
-  desc "Command-line client for Affinidi appliances, starting with Agent Gateway"
+  desc "Command-line client for Affinidi Agent Gateway and Agent Stream"
   homepage "https://github.com/affinidi-ai/affinidi-trust-fabric-cli"
 
   livecheck do

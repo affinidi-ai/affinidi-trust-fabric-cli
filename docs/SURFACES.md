@@ -146,7 +146,7 @@ fabric agent-gateway surfaces update <surface-id> --remove 'transit.points[billi
 
 Put the gate in square brackets to change one pattern without retyping the gate. `gates[g-1]` picks a gate by `id`, else name, and `transit.points[billing]` picks a transit point by `id`, else alias. The pattern is always sent as text, with surrounding spaces trimmed.
 
-These are refused before anything is sent:
+These are refused before the edit is sent:
 
 - a pattern the gateway would refuse
 - a gate that doesn't exist
@@ -187,7 +187,7 @@ Good to know:
 | Outcome | What the CLI prints | Exit code |
 | --- | --- | --- |
 | The gateway refuses the edit | The gateway's error, like a real edit. A `404` means the surface was deleted or is out of your reach | 1 |
-| The local check refuses the edit | The patch and the locally merged changes, then the error (`"checked": "local"` with an `error` in JSON). Nothing is sent | 1 |
+| The local check refuses the edit | The patch and the locally merged changes, then the error (`"checked": "local"` with an `error` in JSON). The patch is not sent | 1 |
 | The gateway's checks couldn't run: it doesn't support a dry run, didn't answer, or failed with a server error | The locally merged surface, labelled as checked on this machine only (`"checked": "local"` with a `warning` in JSON), and a warning that the gateway checks were skipped. The real patch is never sent | 3 |
 
 </details>
@@ -307,7 +307,7 @@ fabric agent-gateway surfaces add-transit-point <id> --alias billing --endpoint 
 
 `add-transit-point` builds the transit point from plain options instead of JSON written by hand, and appends it to the surface's transit points. `--alias` and `--endpoint` are required. A point added this way always takes the protocol of the surface's `access_point` (the command has no protocol option). On a `didcomm` surface the gateway refuses it, because a transit point can't use `didcomm`.
 
-These are refused before anything is sent:
+These are refused before the edit is sent:
 
 - a blank alias or endpoint
 - an alias that isn't lowercase letters, digits, and `-` starting with a letter, or is longer than 63 characters
@@ -453,7 +453,7 @@ fabric agent-gateway surfaces update "Sales Agent" --set access_point.rate_limit
 
 ### Every edit is checked on your machine first
 
-`update`, `add-feature`, `remove-feature`, `add-transit-point`, and `remove-transit-point` read the surface, merge the change into it, and check the result before sending anything. `update --file` checks the file the same way.
+`update`, `add-feature`, `remove-feature`, `add-transit-point`, and `remove-transit-point` read the surface, merge the change into it, and check the result before sending the edit. `update --file` checks the file the same way.
 
 The CLI refuses the edit when any of these would end up missing or empty, with the message the gateway gives for an empty value:
 
@@ -475,7 +475,7 @@ Reading the surface for the local check needs `surfaces.view`.
 | Command | Without `surfaces.view` |
 | --- | --- |
 | `update --set` / `--unset` | Warns and sends the edit unchecked |
-| `update --add` / `--remove`, `--dry-run`, `add-feature`, `remove-feature`, `add-transit-point`, `remove-transit-point` | Fails with the gateway's missing permission error, without sending anything |
+| `update --add` / `--remove`, `--dry-run`, `add-feature`, `remove-feature`, `add-transit-point`, `remove-transit-point` | Fails with the gateway's missing permission error, without sending the edit |
 
 ### A list edit overwrites concurrent changes
 

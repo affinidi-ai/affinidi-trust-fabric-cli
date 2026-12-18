@@ -74,15 +74,16 @@ jobs:
       coverage: 80
       useRedis: false
 
-  # The `agent-stream` Cargo feature is off by default and in releases, so the
-  # shared jobs above never build it. This job tests and lints the feature
-  # build, then checks that the default binary still rejects `fabric
-  # agent-stream`. The shared `test` job already checks that through
-  # `the_default_build_does_not_know_agent_stream` in
-  # tests/agent_stream_feature.rs, and the last step here repeats it on
-  # purpose, so the release guarantee shows up as a check of its own. The
-  # shared workflows take no features input, so this job runs cargo directly,
-  # with the same toolchain and flags.
+  # The `agent-stream` Cargo feature is on by default, so the shared jobs above
+  # build, test, and measure coverage with `fabric agent-stream` in, as release
+  # builds have it. The shared `clippy` job lints only the library and binary,
+  # not the tests, so this job lints every target of the default build,
+  # including the Agent Stream tests. It then checks that the default binary,
+  # the one releases ship, knows `fabric agent-stream`, tests and lints every
+  # target of a `--no-default-features` build, which runs the tests marked
+  # `#[cfg(not(feature = "agent-stream"))]`, and checks that its binary rejects
+  # `fabric agent-stream`. The shared workflows take no features or targets
+  # input, so this job runs cargo directly, with the same toolchain and flags.
   agent-stream:
     runs-on: ubuntu-24.04
     env:
@@ -97,16 +98,25 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal --component clippy
           rustup default 1.96.0
 
-      - name: Test with the feature
-        run: cargo test --locked --features agent-stream
+      - name: Lint every target with default features
+        run: cargo clippy --locked --all-targets
 
-      - name: Lint with the feature
-        run: cargo clippy --locked --features agent-stream --all-targets
-
-      - name: Build without the feature
+      - name: Build with default features
         run: cargo build --locked
 
-      - name: The default binary rejects agent-stream
+      - name: The default binary knows agent-stream
+        run: target/debug/fabric agent-stream --help
+
+      - name: Test without default features
+        run: cargo test --locked --no-default-features
+
+      - name: Lint without default features
+        run: cargo clippy --locked --no-default-features --all-targets
+
+      - name: Build without default features
+        run: cargo build --locked --no-default-features
+
+      - name: The binary without default features rejects agent-stream
         run: |
           set +e
           stderr="$(target/debug/fabric agent-stream 2>&1 >/dev/null)"
