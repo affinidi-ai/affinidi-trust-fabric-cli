@@ -107,8 +107,9 @@ pub(super) fn add_usage_cells(
     row.insert("tokens".to_owned(), Value::String(tokens));
 }
 
-/// This month's spend against the monthly budget, such as `$1.20 / $50.00`,
-/// or `$1.20 / no limit` when there is no budget.
+/// The spend in the current period (the calendar month for a team, the
+/// budget period for a member) against the monthly budget, such as
+/// `$1.20 / $50.00`, or `$1.20 / no limit` when there is no budget.
 fn budget_cell(usage: &Value) -> String {
     let limit = usage
         .get("monthly_budget_usd")
@@ -125,8 +126,8 @@ fn budget_cell(usage: &Value) -> String {
     )
 }
 
-/// This month's tokens against the monthly token cap, such as `1200 / 10000`,
-/// or `1200 / no limit` when there is no cap.
+/// The tokens in the current period against the monthly token cap, such as
+/// `1200 / 10000`, or `1200 / no limit` when there is no cap.
 fn tokens_cell(usage: &Value) -> String {
     let used = usage
         .get("total_tokens")
